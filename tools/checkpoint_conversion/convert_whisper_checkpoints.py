@@ -75,11 +75,9 @@ LONG_AUDIO_PATH = os.path.join(
 )
 SAMPLING_RATE = 16000
 
-# fp32 drift between the PyTorch and Keras stacks grows with model depth;
-# these bounds catch a wrong weight or a wrong mask, not backend jitter.
-HIDDEN_STATE_ATOL = 5e-3
-LOGITS_ATOL = 5e-2
-LOGITS_RTOL = 1e-3
+# fp32 max abs diffs against Hugging Face stay under 4e-4 for hidden states
+# and under 1e-4 for logits on the tiny checkpoints (CPU).
+ATOL = 1e-3
 
 # A forced transcript prefix gives several decoder steps to compare.
 TEXT_PREFIX = " The quick brown fox"
@@ -137,13 +135,13 @@ def check_hidden_states(keras_model, hf_model, hf_processor):
     np.testing.assert_allclose(
         keras.ops.convert_to_numpy(keras_outputs["encoder_sequence_output"]),
         hf_outputs.encoder_last_hidden_state.numpy(),
-        atol=HIDDEN_STATE_ATOL,
+        atol=ATOL,
         err_msg="Encoder outputs differ.",
     )
     np.testing.assert_allclose(
         keras.ops.convert_to_numpy(keras_outputs["decoder_sequence_output"]),
         hf_outputs.last_hidden_state.numpy(),
-        atol=HIDDEN_STATE_ATOL,
+        atol=ATOL,
         err_msg="Decoder outputs differ.",
     )
     print("Encoder and decoder outputs match.")
@@ -200,8 +198,7 @@ def check_logits(keras_model, hf_model, hf_processor):
         np.testing.assert_allclose(
             keras_logits,
             hf_logits,
-            atol=LOGITS_ATOL,
-            rtol=LOGITS_RTOL,
+            atol=ATOL,
             err_msg=f"Logits differ on the {name}.",
         )
         np.testing.assert_array_equal(

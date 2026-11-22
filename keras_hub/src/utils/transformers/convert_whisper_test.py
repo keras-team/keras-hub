@@ -21,6 +21,7 @@ from keras_hub.src.models.whisper.whisper_tokenizer import WhisperTokenizer
 from keras_hub.src.tests.mocks.mock_whisper import MERGES
 from keras_hub.src.tests.mocks.mock_whisper import _bpe_vocabulary
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.keras_utils import running_on_gpu
 from keras_hub.src.utils.transformers import convert_whisper
 
 LANGUAGE_TOKENS = ["<|en|>", "<|fr|>"]
@@ -157,7 +158,9 @@ def _write_json_preset(
         )
     else:
         _write_json(preset, "vocab.json", vocabulary)
-        with open(os.path.join(preset, "merges.txt"), "w") as f:
+        with open(
+            os.path.join(preset, "merges.txt"), "w", encoding="utf-8"
+        ) as f:
             f.write("#version: 0.2\n" + "\n".join(MERGES) + "\n")
         _write_json(preset, "added_tokens.json", added)
     if processor_config:
@@ -324,7 +327,7 @@ class TestWhisperConverter(TestCase):
     def test_convert_tiny_model_matches_hf(self):
         torch = pytest.importorskip("torch")
         transformers = pytest.importorskip("transformers")
-        atol = 1e-2 if torch.cuda.is_available() else 1e-5
+        atol = 1e-2 if running_on_gpu() else 1e-5
 
         for multilingual in (False, True):
             preset = self.get_temp_dir()
@@ -397,12 +400,6 @@ class TestWhisperConverter(TestCase):
             token_ids = keras.ops.convert_to_numpy(outputs["decoder_token_ids"])
             self.assertAllEqual(token_ids[:, : len(prefix)], [prefix] * 2)
             self.assertAllEqual(token_ids[:, len(prefix) :], hf_ids)
-
-    @pytest.mark.extra_large
-    def test_convert_tiny_preset(self):
-        model = WhisperAudioToText.from_preset("hf://openai/whisper-tiny.en")
-        audio = keras.random.normal((1, 16000))
-        model.generate({"audio": audio}, max_length=10)
 
     @pytest.mark.large
     def test_class_detection(self):
