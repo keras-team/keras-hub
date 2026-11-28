@@ -68,30 +68,38 @@ class SinePositionEncoding(keras.layers.Layer):
         seq_length = shape[-2]
         hidden_size = shape[-1]
 
+        # Compute the encodings in float32 and cast at the end. Positions and
+        # timescales lose too much precision in float16/bfloat16 (bfloat16
+        # cannot represent integers above 256 exactly).
         if positions is None:
             positions = ops.arange(seq_length)
-            positions = ops.cast(positions + start_index, self.compute_dtype)
+            positions = ops.cast(positions + start_index, "float32")
+        else:
+            positions = ops.cast(positions, "float32")
 
         # Take care of unbatched `positions`.
         if len(ops.shape(positions)) == 1:
             positions = ops.expand_dims(positions, axis=0)
 
-        min_freq = ops.cast(1 / self.max_wavelength, dtype=self.compute_dtype)
+        min_freq = 1 / self.max_wavelength
         timescales = ops.power(
-            min_freq,
-            ops.cast(2 * (ops.arange(hidden_size) // 2), self.compute_dtype)
-            / ops.cast(hidden_size, self.compute_dtype),
+            ops.cast(min_freq, "float32"),
+            ops.cast(2 * (ops.arange(hidden_size) // 2), "float32")
+            / ops.cast(hidden_size, "float32"),
         )
         angles = ops.einsum("bi,j->bij", positions, timescales)
 
         # even indices are sine, odd are cosine
-        cos_mask = ops.cast(ops.arange(hidden_size) % 2, self.compute_dtype)
+        cos_mask = ops.cast(ops.arange(hidden_size) % 2, "float32")
         sin_mask = 1 - cos_mask
 
         # embedding shape is `[bsz (or 1), seq_length, hidden_size]`.
         positional_encodings = ops.einsum(
             "bij,j->bij", ops.sin(angles), sin_mask
         ) + ops.einsum("bij,j->bij", ops.cos(angles), cos_mask)
+        positional_encodings = ops.cast(
+            positional_encodings, self.compute_dtype
+        )
         return ops.broadcast_to(positional_encodings, shape)
 
     def get_config(self):
