@@ -68,6 +68,15 @@ class WordPieceTokenizerTest(TestCase):
             expected_detokenize_output=["quick brown @UNK@ @MASK@"],
         )
 
+    def test_unicode_space_separators_split_words(self):
+        vocab_data = ["[UNK]", "the", "quick", "brown"]
+        tokenizer = self.make_tokenizer(vocabulary=vocab_data, lowercase=True)
+        expected = [1, 2, 3]
+        # No-break space, ideographic space, em space and line separator.
+        for space in ["\u00a0", "\u3000", "\u2003", "\u2028"]:
+            output = tokenizer(f"the{space}quick{space}brown")
+            self.assertAllEqual(output, expected)
+
     def test_tokenize_scalar_dtype(self):
         # An unbatched sequence is dense, so it must come back with the
         # layer's `compute_dtype` rather than NumPy's default int64. This
