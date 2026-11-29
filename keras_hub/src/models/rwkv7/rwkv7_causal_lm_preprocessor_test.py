@@ -92,6 +92,8 @@ class RWKV7CausalLMPreprocessorRequiresTFTest(TestCase):
         preprocessor = RWKV7CausalLMPreprocessor(
             tokenizer=None, sequence_length=16
         )
+        # Without TensorFlow, `preprocessing_function` returns the undecorated
+        # method, which is what `inspect.unwrap` gives us here.
         generate_preprocess = inspect.unwrap(
             RWKV7CausalLMPreprocessor.generate_preprocess
         )

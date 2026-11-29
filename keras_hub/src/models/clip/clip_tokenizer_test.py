@@ -1,3 +1,5 @@
+from unittest import mock
+
 import pytest
 
 from keras_hub.src.models.clip.clip_tokenizer import CLIPTokenizer
@@ -60,6 +62,14 @@ class CLIPTokenizerTest(TestCase):
     def test_errors_missing_special_tokens(self):
         with self.assertRaises(ValueError):
             CLIPTokenizer(vocabulary={"foo": 0, "bar": 1}, merges=["fo o"])
+
+    def test_python_workflow_without_tensorflow(self):
+        if not self.init_kwargs.get("_allow_python_workflow", True):
+            self.skipTest("Python workflow only.")
+        with mock.patch("keras_hub.src.utils.tensor_utils.tf", None):
+            tokenizer = CLIPTokenizer(vocabulary=self.vocab, merges=self.merges)
+            output = tokenizer(self.input_data)
+        self.assertAllEqual(output, [[4, 14], [4, 16]])
 
     @pytest.mark.extra_large
     def test_smallest_preset(self):
