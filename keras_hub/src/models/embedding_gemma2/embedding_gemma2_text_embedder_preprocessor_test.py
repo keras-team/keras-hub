@@ -506,6 +506,7 @@ class EmbeddingGemma2TextEmbedderPreprocessorTest(
                     ops.convert_to_numpy(ragged_out[k]),
                 )
 
+    @pytest.mark.requires_tf
     @pytest.mark.tf_only
     def test_tf_data_map_matches_eager(self):
         # The TF path runs inside `tf.data.Dataset.map`, where every tensor
@@ -549,6 +550,7 @@ class EmbeddingGemma2TextEmbedderPreprocessorTest(
                 else:
                     self.assertAllEqual(got, want, msg=f"{name}: {key}")
 
+    @pytest.mark.requires_tf
     @pytest.mark.tf_only
     def test_tf_data_map_runs_validation(self):
         # The placeholder and truncation checks are `tf.debugging` asserts

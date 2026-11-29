@@ -66,6 +66,7 @@ class RougeNTest(TestCase):
             {"precision": 0.575, "recall": 0.4, "f1_score": 0.466666},
         )
 
+    @pytest.mark.requires_tf
     @pytest.mark.tf_only  # string model output only applies to tf.
     def test_model_compile(self):
         inputs = keras.Input(shape=(None,), dtype="string")

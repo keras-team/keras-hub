@@ -12,6 +12,7 @@ from keras_hub.src.models.qwen3_vl.qwen3_vl_vision_encoder import (
 )
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
+from keras_hub.src.utils.tensor_utils import tf
 from keras_hub.src.utils.transformers.convert_qwen3_vl import (
     convert_vision_weights,
 )
@@ -430,8 +431,6 @@ class Qwen3VLVisionEncoderTest(TestCase):
         self.assertEqual(tuple(layer(pixels[:, :0]).shape), (2, 0, 8))
         if keras.config.backend() == "tensorflow":
             # A time axis unknown while tracing takes one frame or two.
-            import tensorflow as tf
-
             traced = tf.function(
                 layer,
                 input_signature=[

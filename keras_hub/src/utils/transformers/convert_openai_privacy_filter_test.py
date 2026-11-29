@@ -196,9 +196,7 @@ class TestTask(TestCase):
         start_id = len(vocab)
         preset_dir = self.get_temp_dir()
         tokenizer = _convert_tokenizer_json(preset_dir)
-        for python_workflow in (True, False):
-            tokenizer._allow_python_workflow = python_workflow
-            self.assertAllEqual(tokenizer("<|startoftext|>"), [start_id])
+        self.assertAllEqual(tokenizer("<|startoftext|>"), [start_id])
         restored = OpenAIPrivacyFilterTokenizer.from_config(
             tokenizer.get_config()
         )
@@ -212,6 +210,16 @@ class TestTask(TestCase):
             preset_dir, unsplittable_tokens=["<|endoftext|>"]
         )
         self.assertEqual(tokenizer.unsplittable_tokens, ["<|endoftext|>"])
+
+    @pytest.mark.requires_tf
+    def test_convert_tokenizer_registers_added_tokens_tf(self):
+        vocab, _ = get_bpe_fixture()
+        start_id = len(vocab)
+        preset_dir = self.get_temp_dir()
+        tokenizer = _convert_tokenizer_json(
+            preset_dir, _allow_python_workflow=False
+        )
+        self.assertAllEqual(tokenizer("<|startoftext|>"), [start_id])
 
     def test_convert_tokenizer_merges_and_pre_tokenizer_errors(self):
         # `get_temp_dir` is one directory per test, so each file is
