@@ -546,7 +546,7 @@ class Qwen3VLCausalLMTest(TestCase):
         )
         self.assertAllEqual(x["image_grid_thw"][0], [[2, 4, 4]])
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_batched_inputs_are_decided_by_prompts(self):
         causal_lm = self._multimodal_model(self._media_preprocessor())
         video = np.zeros((4, 16, 16, 3), dtype="uint8")

@@ -34,6 +34,6 @@ class ImportTest(TestCase):
         self.assertEqual(
             offenders,
             [],
-            "Wrap these imports in `try: ... except ImportError: ... = None`, "
-            f"or move them inside the function that needs them: {offenders}",
+            "Import `tf`/`tf_text` from `keras_hub.src.utils.tensor_utils`, "
+            f"or inside the function that needs them: {offenders}",
         )

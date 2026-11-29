@@ -13,11 +13,7 @@ from keras_hub.src.models.qwen3_vl.qwen3_vl_video_converter import (
 from keras_hub.src.models.qwen3_vl.qwen3_vl_video_converter import smart_resize
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tests.test_case import assert_grain_safe_types
-
-try:
-    import tensorflow as tf
-except ImportError:
-    tf = None
+from keras_hub.src.utils.tensor_utils import tf
 
 try:
     import torch
@@ -108,7 +104,7 @@ class Qwen3VLVideoConverterTest(TestCase):
         self.assertEqual(floor._max_pixels(6), 537 * 6)
         self.assertEqual(floor._grid_thw(6, 48, 48), [3, 4, 4])
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_cap_pixels_per_frame_tf_dataset_map(self):
         converter = Qwen3VLVideoConverter(
             cap_pixels_per_frame=True,
@@ -155,7 +151,7 @@ class Qwen3VLVideoConverterTest(TestCase):
         with self.assertRaisesRegex(ValueError, "aspect ratio"):
             self.converter(np.ones((2, 8, 2000, 3), "float32"))
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_tf_dataset_map_invalid_size_raises(self):
         ds = tf.data.Dataset.from_tensor_slices([np.ones((2, 4, 48, 3))])
         with self.assertRaisesRegex(tf.errors.InvalidArgumentError, "factor"):
@@ -252,7 +248,7 @@ class Qwen3VLVideoConverterTest(TestCase):
             self.assertAllClose(element["patches"], expected["patches"])
             self.assertAllEqual(element["grid_thw"], [2, 8, 12])
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_tf_dataset_map(self):
         video = np.random.RandomState(0).randint(
             0, 256, (3, 70, 50, 3), dtype="uint8"
@@ -304,7 +300,7 @@ class Qwen3VLVideoConverterTest(TestCase):
         self.assertEqual(converter.max_frames, 768)
 
 
-@pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+@pytest.mark.requires_tf
 class Qwen3VLVideoConverterTFTest(Qwen3VLVideoConverterTest):
     """Run the eager calls through TensorFlow."""
 

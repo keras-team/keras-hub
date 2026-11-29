@@ -1,5 +1,6 @@
 from unittest import mock
 
+import pytest
 from keras import ops
 
 from keras_hub.src.tests.mocks.mock_gemma3_tokenizer import MockGemma3Tokenizer
@@ -12,6 +13,7 @@ from keras_hub.src.utils.tensor_utils import tf
 
 
 class MockGemmaTokenizersTest(TestCase):
+    @pytest.mark.requires_tf
     def test_gemma3_parity(self):
         self._test_tokenizer_parity(
             MockGemma3Tokenizer,
@@ -29,6 +31,7 @@ class MockGemmaTokenizersTest(TestCase):
             ],
         )
 
+    @pytest.mark.requires_tf
     def test_gemma3n_parity(self):
         self._test_tokenizer_parity(
             MockGemma3nTokenizer,
@@ -46,6 +49,7 @@ class MockGemmaTokenizersTest(TestCase):
             ],
         )
 
+    @pytest.mark.requires_tf
     def test_gemma4_parity(self):
         self._test_tokenizer_parity(
             MockGemma4Tokenizer,
@@ -66,10 +70,9 @@ class MockGemmaTokenizersTest(TestCase):
             ],
         )
 
+    @pytest.mark.requires_tf
     def test_leading_unk_quirk(self):
         # Pins the boundary `<unk>` quirk for Gemma3/Gemma3n.
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         tokenizer = MockGemma3Tokenizer()
 
         # Space-padded special tokens at a string boundary leave an empty
@@ -123,11 +126,10 @@ class MockGemmaTokenizersTest(TestCase):
                     tokenizer.detokenize(with_specials + [0]), text
                 )
 
+    @pytest.mark.requires_tf
     def test_tf_data_map_retraces(self):
         # Pins `tf.init_scope()` in `_maybe_initialized_tf`: without it the
         # lookup tables are captured by the first trace and the second fails.
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         tokenizer = MockGemma3Tokenizer()
         for _ in range(2):
             ds = tf.data.Dataset.from_tensor_slices(["the <img> fox"])
@@ -198,9 +200,6 @@ class MockGemmaTokenizersTest(TestCase):
     def _test_tokenizer_parity(
         self, tokenizer_cls, scalar_input, batched_input
     ):
-        # Nothing to compare against when there is no TF path to run.
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         for dtype in ["int32", "int64", "string"]:
             for add_bos in [True, False]:
                 for add_eos in [True, False]:

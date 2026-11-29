@@ -274,12 +274,11 @@ class WordPieceTokenizerTest(TestCase):
         call_output = tokenizer(input_data)
         self.assertAllEqual(call_output, [1, 2, 3, 4, 5, 6])
 
-    @pytest.mark.requires_tf
     def test_from_file(self):
         vocab_path = os.path.join(self.get_temp_dir(), "vocab.txt")
         input_data = ["the quick brown fox."]
         vocab_data = ["[UNK]", "the", "qu", "##ick", "br", "##own", "fox", "."]
-        with tf.io.gfile.GFile(vocab_path, "w") as file:
+        with open(vocab_path, "w", encoding="utf-8") as file:
             for piece in vocab_data:
                 file.write(piece + "\n")
         tokenizer = self.make_tokenizer(vocabulary=vocab_path)

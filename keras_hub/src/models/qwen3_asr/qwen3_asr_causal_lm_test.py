@@ -244,7 +244,7 @@ class Qwen3ASRCausalLMTest(TestCase):
             causal_lm.generate(inputs, max_length=20),
         )
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_generate_tf_dataset(self):
         causal_lm = Qwen3ASRCausalLM(**self.init_kwargs)
         ds = tf.data.Dataset.from_tensor_slices(

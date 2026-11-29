@@ -14,7 +14,6 @@ from keras_hub.src.utils.tensor_utils import tf
 
 
 class RandomDeletionTest(TestCase):
-    @pytest.mark.requires_tf
     def test_layer_basics(self):
         # `rate=1.0` always deletes every token, so the result doesn't
         # depend on the random draw. Int dtype avoids a numpy
@@ -23,7 +22,7 @@ class RandomDeletionTest(TestCase):
         self.run_preprocessing_layer_test(
             cls=RandomDeletion,
             init_kwargs={"rate": 1.0},
-            input_data=tf.constant([[1, 2], [3, 4]]),
+            input_data=[[1, 2], [3, 4]],
             expected_output=[[], []],
         )
 
@@ -52,13 +51,18 @@ class RandomDeletionTest(TestCase):
         exp_output = ["He I like", "Keras and Tensorflw"]
         self.assertAllEqual(output, exp_output)
 
-    @pytest.mark.requires_tf
     def test_with_integer_tokens(self):
-        inputs = tf.constant([[1, 2], [3, 4]])
+        inputs = [[1, 2], [3, 4]]
         augmenter = RandomDeletion(rate=0.4, max_deletions=4, seed=13)
         output = augmenter(inputs)
         exp_output = [[2], [3]]
         self.assertAllEqual(output, exp_output)
+
+    @pytest.mark.requires_tf
+    def test_dense_tf_tensor_input(self):
+        augmenter = RandomDeletion(rate=0.4, max_deletions=4, seed=13)
+        output = augmenter(tf.constant([[1, 2], [3, 4]]))
+        self.assertAllEqual(output, [[2], [3]])
 
     @pytest.mark.requires_tf
     def test_skip_options(self):

@@ -14,7 +14,6 @@ from keras_hub.src.utils.tensor_utils import tf
 
 
 class RandomSwapTest(TestCase):
-    @pytest.mark.requires_tf
     def test_layer_basics(self):
         # `rate=0.0` never swaps, so the result doesn't depend on the
         # random draw. Int dtype avoids a numpy dtype-promotion crash in
@@ -22,7 +21,7 @@ class RandomSwapTest(TestCase):
         self.run_preprocessing_layer_test(
             cls=RandomSwap,
             init_kwargs={"rate": 0.0},
-            input_data=tf.constant([[1, 2, 3], [4, 5, 6]]),
+            input_data=[[1, 2, 3], [4, 5, 6]],
             expected_output=[[1, 2, 3], [4, 5, 6]],
         )
 
@@ -53,13 +52,18 @@ class RandomSwapTest(TestCase):
         exp_output = ["H leIkyi e", "Kerasnanf eTosor ldw"]
         self.assertAllEqual(output, exp_output)
 
-    @pytest.mark.requires_tf
     def test_with_integer_tokens(self):
-        inputs = tf.constant([[1, 2, 3], [4, 5, 6]])
+        inputs = [[1, 2, 3], [4, 5, 6]]
         augmenter = RandomSwap(rate=0.7, max_swaps=6, seed=1)
         output = augmenter(inputs)
         exp_output = [[1, 3, 2], [5, 4, 6]]
         self.assertAllEqual(output, exp_output)
+
+    @pytest.mark.requires_tf
+    def test_dense_tf_tensor_input(self):
+        augmenter = RandomSwap(rate=0.7, max_swaps=6, seed=1)
+        output = augmenter(tf.constant([[1, 2, 3], [4, 5, 6]]))
+        self.assertAllEqual(output, [[1, 3, 2], [5, 4, 6]])
 
     @pytest.mark.requires_tf
     def test_skip_options(self):

@@ -1,5 +1,6 @@
 import keras
 import numpy as np
+import pytest
 
 from keras_hub.src.models.muse_glimmer.muse_glimmer_image_converter import (
     MuseGlimmerImageConverter,
@@ -36,10 +37,8 @@ class MuseGlimmerImageConverterTest(TestCase):
                 msg=f"size {(height, width)}",
             )
 
+    @pytest.mark.requires_tf
     def test_smart_resize_tf_matches_hf_tie_breaks(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
-
         @tf.function(
             input_signature=[
                 tf.TensorSpec([], tf.int32),
@@ -132,9 +131,8 @@ class MuseGlimmerImageConverterTest(TestCase):
         with self.assertRaisesRegex(ValueError, "rank 3"):
             converter(np.ones((2, 8, 8, 3), dtype="float32"))
 
+    @pytest.mark.requires_tf
     def test_batched_input_raises_in_tf_function(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         converter = MuseGlimmerImageConverter(
             patch_size=2, merge_size=1, max_image_tokens=16
         )
@@ -175,9 +173,8 @@ class MuseGlimmerImageConverterTest(TestCase):
         self.assertAllClose(output["patches"], expected["patches"])
         self.assertAllClose(output["grid_thw"], expected["grid_thw"])
 
+    @pytest.mark.requires_tf
     def test_channels_first_in_tf_data(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         kwargs = {
             "patch_size": 2,
             "merge_size": 1,
