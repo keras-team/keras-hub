@@ -173,6 +173,12 @@ class Qwen2_5VLCausalLMTest(TestCase):
         self.assertGreater(
             np.max(np.abs(hidden_states[0] - hidden_states[1])), 1e-3
         )
+        causal_lm.compile(sampler="greedy")
+        inputs = {"prompts": prompt, "images": image}
+        output = causal_lm.generate(
+            inputs, max_length=20, strip_prompt=True, stop_token_ids=None
+        )
+        self.assertIsInstance(output, str)
 
     def test_generate_with_video(self):
         """Video inputs flow through the shared image converter, with
@@ -199,6 +205,16 @@ class Qwen2_5VLCausalLMTest(TestCase):
         self.assertGreater(
             np.max(np.abs(hidden_states[0] - hidden_states[1])), 1e-3
         )
+        causal_lm.compile(sampler="greedy")
+        inputs = {
+            "prompts": prompt,
+            "videos": [video],
+            "second_per_grid_ts": [0.5],
+        }
+        output = causal_lm.generate(
+            inputs, max_length=36, strip_prompt=True, stop_token_ids=None
+        )
+        self.assertIsInstance(output, str)
 
     def test_fit_with_image(self):
         """fit() trains through the multimodal preprocessor path; all

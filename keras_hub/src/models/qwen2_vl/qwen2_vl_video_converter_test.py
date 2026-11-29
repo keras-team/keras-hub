@@ -141,6 +141,8 @@ class Qwen2VLVideoConverterTest(TestCase):
         clip = self._make_video(num_frames=4)
         result = converter(clip.tolist())
         self.assertAllEqual(result["grid_thw"], [[2, 4, 4]])
+        result = converter([[clip[0], clip[1]]])
+        self.assertAllEqual(result["grid_thw"], [[1, 4, 4]])
 
     def test_nested_list_with_cap(self):
         """Nested lists also work through the `cap_pixels_per_frame`
@@ -167,6 +169,8 @@ class Qwen2VLVideoConverterTest(TestCase):
             converter(())
         with self.assertRaisesRegex(ValueError, "empty clip"):
             converter([[]])
+        with self.assertRaisesRegex(ValueError, "empty clip"):
+            converter(((),))
 
     def test_default_video_bounds(self):
         """A default converter applies image bounds, matching HF

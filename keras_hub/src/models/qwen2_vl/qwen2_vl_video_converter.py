@@ -129,11 +129,6 @@ class Qwen2VLVideoConverter(VideoConverter):
                 )
             first = video[0]
             if isinstance(first, (list, tuple)):
-                if len(first) == 0:
-                    raise ValueError(
-                        "Expected at least one frame per video clip, got an "
-                        "empty clip."
-                    )
                 # structural rank check: no host copy of device tensors.
                 if _nested_rank(first) == 3:
                     return self._convert_clip(video)

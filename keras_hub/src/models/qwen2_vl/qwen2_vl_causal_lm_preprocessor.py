@@ -31,6 +31,28 @@ except ImportError:
     tf = None
 
 
+def _stack_node(node):
+    # whole-node conversion, falling back to per-element conversion for
+    # same-shape device tensors (e.g. CUDA) that can't convert as a list.
+    try:
+        arr = convert_to_numpy(node)
+    except (ValueError, TypeError, RuntimeError):
+        arr = None
+    if arr is not None and arr.dtype != object:
+        return arr
+    if (
+        node
+        and all(
+            not isinstance(e, (list, tuple))
+            and getattr(e, "shape", None) is not None
+            for e in node
+        )
+        and len({tuple(e.shape) for e in node}) == 1
+    ):
+        return np.stack([convert_to_numpy(e) for e in node])
+    return None
+
+
 def _flatten_media(node, leaf_ndim):
     """Recursively flatten arbitrarily nested media to leaf arrays.
 
@@ -57,20 +79,16 @@ def _flatten_media(node, leaf_ndim):
             for i in range(arr.shape[0])
             for leaf in _flatten_media(arr[i], leaf_ndim)
         ]
-    try:
-        arr = convert_to_numpy(node)
-    except (ValueError, TypeError, RuntimeError):
-        arr = None
-    if arr is not None and arr.dtype != object:
+    arr = _stack_node(node)
+    if arr is not None:
         if arr.ndim > leaf_ndim:
             return _flatten_media(arr, leaf_ndim)
-        if arr.ndim <= leaf_ndim and any(
-            isinstance(elem, (list, tuple)) for elem in node
-        ):
-            # A single leaf expressed as nested lists (e.g. a
-            # `RaggedTensor.to_list()` row), not a list of elements.
+        # one leaf: a video clip given as frames, or nested lists (e.g. a
+        # `RaggedTensor.to_list()` row).
+        if leaf_ndim == 4 or any(isinstance(e, (list, tuple)) for e in node):
             return [arr]
-    return [leaf for elem in node for leaf in _flatten_media(elem, leaf_ndim)]
+    items = node if arr is None else arr
+    return [leaf for elem in items for leaf in _flatten_media(elem, leaf_ndim)]
 
 
 def _empty_media(media):
@@ -609,6 +627,21 @@ class Qwen2VLCausalLMPreprocessor(
         converter = self.video_converter or self.image_converter
         return self._preprocess_media_items(videos, 4, converter)
 
+    @staticmethod
+    def _pop_raw_inputs(x, second_per_grid_ts):
+        # media and `second_per_grid_ts` skip input tensorization so dtypes
+        # and ragged structure survive.
+        keys = ("images", "videos", "second_per_grid_ts")
+        if not isinstance(x, dict) or not any(k in x for k in keys):
+            return x, None, None, second_per_grid_ts
+        x = dict(x)
+        images = x.pop("images", None)
+        videos = x.pop("videos", None)
+        dict_sgt = x.pop("second_per_grid_ts", None)
+        if second_per_grid_ts is None:
+            second_per_grid_ts = dict_sgt
+        return x, images, videos, second_per_grid_ts
+
     def call(
         self,
         x,
@@ -617,18 +650,9 @@ class Qwen2VLCausalLMPreprocessor(
         sequence_length=None,
         second_per_grid_ts=None,
     ):
-        # popped before input conversion so dtypes and ragged structure
-        # survive tensorization.
-        if second_per_grid_ts is None and isinstance(x, dict):
-            second_per_grid_ts = x.get("second_per_grid_ts")
-            if second_per_grid_ts is not None:
-                x = dict(x)
-                x.pop("second_per_grid_ts")
-        images = videos = None
-        if isinstance(x, dict) and ("images" in x or "videos" in x):
-            x = dict(x)
-            images = x.pop("images", None)
-            videos = x.pop("videos", None)
+        x, images, videos, second_per_grid_ts = self._pop_raw_inputs(
+            x, second_per_grid_ts
+        )
         return self._call(
             x,
             y=y,
@@ -735,17 +759,9 @@ class Qwen2VLCausalLMPreprocessor(
     def generate_preprocess(
         self, x, sequence_length=None, second_per_grid_ts=None
     ):
-        # Same pre-conversion capture as `call`.
-        if second_per_grid_ts is None and isinstance(x, dict):
-            second_per_grid_ts = x.get("second_per_grid_ts")
-            if second_per_grid_ts is not None:
-                x = dict(x)
-                x.pop("second_per_grid_ts")
-        images = videos = None
-        if isinstance(x, dict) and ("images" in x or "videos" in x):
-            x = dict(x)
-            images = x.pop("images", None)
-            videos = x.pop("videos", None)
+        x, images, videos, second_per_grid_ts = self._pop_raw_inputs(
+            x, second_per_grid_ts
+        )
         return self._generate_preprocess(
             x,
             sequence_length=sequence_length,

@@ -113,26 +113,115 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
         x, _, _ = preprocessor("<|image_pad|> air")
         self.assertNotIn("pixel_values", x)
 
-    def test_mixed_size_uint8_batch_pixels_match_single(self):
-        """Mixed-size uint8 batch converts exactly as each image alone."""
+    def _assert_uint8_batch_matches_alone(
+        self, media_key, converter_kwarg, converter, marker, shape_a, shape_b
+    ):
         preprocessor = Qwen2VLCausalLMPreprocessor(
             tokenizer=self.tokenizer,
-            image_converter=self._image_converter(),
-            sequence_length=64,
+            **{converter_kwarg: converter},
+            sequence_length=128,
         )
         rng = np.random.RandomState(0)
-        img_a = rng.randint(0, 256, (4, 4, 3)).astype("uint8")
-        img_b = rng.randint(0, 256, (6, 5, 3)).astype("uint8")
-        prompt = "<|vision_start|><|image_pad|><|vision_end|> air"
-        alone = preprocessor.generate_preprocess(
-            {"prompts": [prompt], "images": [img_a]}
+        item_a = rng.randint(0, 256, shape_a).astype("uint8")
+        item_b = rng.randint(0, 256, shape_b).astype("uint8")
+        prompt = f"<|vision_start|><|{marker}|><|vision_end|> air"
+        alone_a = preprocessor.generate_preprocess(
+            {"prompts": [prompt], media_key: [item_a]}
         )
-        batch = preprocessor.generate_preprocess(
-            {"prompts": [prompt, prompt], "images": [[img_a], [img_b]]}
+        alone_b = preprocessor.generate_preprocess(
+            {"prompts": [prompt], media_key: [item_b]}
         )
-        pa = ops.convert_to_numpy(alone["pixel_values"])
-        pb = ops.convert_to_numpy(batch["pixel_values"])
-        self.assertAllClose(pb[: pa.shape[0]], pa, atol=1e-6)
+        inputs = {
+            "prompts": [prompt, prompt],
+            media_key: [[item_a], [item_b]],
+        }
+        batch = preprocessor.generate_preprocess(inputs)
+        x, _, _ = preprocessor({**inputs, "responses": [" air"] * 2})
+        pa = ops.convert_to_numpy(alone_a["pixel_values"])
+        pb_alone = ops.convert_to_numpy(alone_b["pixel_values"])
+        na = pa.shape[0]
+        for pixel_values in (batch["pixel_values"], x["pixel_values"]):
+            pb = ops.convert_to_numpy(pixel_values)
+            self.assertAllClose(pb[:na], pa, atol=1e-6)
+            self.assertAllClose(pb[na:], pb_alone, atol=1e-6)
+
+    def test_mixed_size_uint8_batch_pixels_match_single(self):
+        """Mixed-size uint8 media convert exactly as each item alone."""
+        self._assert_uint8_batch_matches_alone(
+            "images",
+            "image_converter",
+            self._image_converter(),
+            "image_pad",
+            (4, 4, 3),
+            (6, 5, 3),
+        )
+
+    def test_mixed_size_uint8_video_batch_pixels_match_single(self):
+        self._assert_uint8_batch_matches_alone(
+            "videos",
+            "video_converter",
+            self._video_converter(),
+            "video_pad",
+            (2, 4, 4, 3),
+            (3, 6, 5, 3),
+        )
+
+    def test_video_clips_given_as_frame_lists(self):
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            video_converter=self._video_converter(),
+            sequence_length=128,
+        )
+        rng = np.random.RandomState(2)
+        frames = [
+            rng.randint(0, 256, (4, 4, 3)).astype("uint8") for _ in range(3)
+        ]
+        prompt = "<|vision_start|><|video_pad|><|vision_end|> air"
+        out = preprocessor.generate_preprocess(
+            {
+                "prompts": [prompt, prompt],
+                "videos": [[frames[0], frames[1]], [frames[2]]],
+            }
+        )
+        self.assertEqual(tuple(out["image_grid_thw"].shape), (2, 3))
+
+        tensor_frames = [ops.convert_to_tensor(f) for f in frames[:2]]
+        out = preprocessor.generate_preprocess(
+            {
+                "prompts": prompt,
+                "videos": [[tensor_frames[0], tensor_frames[1]]],
+            }
+        )
+        self.assertEqual(tuple(out["image_grid_thw"].shape), (1, 3))
+
+    def test_pop_raw_inputs(self):
+        x = {
+            "prompts": "air",
+            "images": "images",
+            "videos": "videos",
+            "second_per_grid_ts": [1.0],
+        }
+        original = dict(x)
+        out, images, videos, sgt = Qwen2VLCausalLMPreprocessor._pop_raw_inputs(
+            x, [2.0]
+        )
+        self.assertEqual(images, "images")
+        self.assertEqual(videos, "videos")
+        self.assertEqual(sgt, [2.0])
+        self.assertNotIn("images", out)
+        self.assertNotIn("videos", out)
+        self.assertNotIn("second_per_grid_ts", out)
+        self.assertEqual(x, original)
+
+        out, _, _, sgt = Qwen2VLCausalLMPreprocessor._pop_raw_inputs(x, None)
+        self.assertEqual(sgt, [1.0])
+        out, images, videos, sgt = Qwen2VLCausalLMPreprocessor._pop_raw_inputs(
+            "air", None
+        )
+        self.assertEqual(out, "air")
+        self.assertIsNone(images)
+        self.assertIsNone(videos)
+        self.assertIsNone(sgt)
 
     def test_generate_preprocess_nested_empty_images_text_only(self):
         """Empty media collections, including `generate()`'s nested wrap,
@@ -213,6 +302,34 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
         # After the vision span, text continues from max(h_m, w_m)=2.
         # vision_end at index 5 → pos 1+2=3.
         self.assertEqual(list(pos_ids[:, 5]), [3, 3, 3])
+
+        gray = np.ones((4, 4), dtype="float32")
+        gray_out = preprocessor.generate_preprocess(
+            {"prompts": prompt, "images": gray}
+        )
+        self.assertEqual(tuple(gray_out["image_grid_thw"].shape), (1, 3))
+
+        # Same-size gray lists stay separate images, one grid row each.
+        pair = preprocessor.generate_preprocess(
+            {
+                "prompts": "<|vision_start|><|image_pad|><|vision_end|>" * 2
+                + " air",
+                "images": [gray, gray + 1],
+            }
+        )
+        self.assertEqual(tuple(pair["image_grid_thw"].shape), (2, 3))
+        n = gray_out["pixel_values"].shape[0]
+        self.assertAllClose(
+            ops.convert_to_numpy(pair["pixel_values"])[:n],
+            ops.convert_to_numpy(gray_out["pixel_values"]),
+            atol=1e-6,
+        )
+
+        nested = preprocessor.generate_preprocess(
+            {"prompts": prompt, "images": image.tolist()}
+        )
+        self.assertAllClose(nested["pixel_values"], out["pixel_values"])
+        self.assertAllEqual(nested["image_grid_thw"], out["image_grid_thw"])
 
     def test_generate_preprocess_pixel_values_match_hf(self):
         """Pin `pixel_values` against HF-equivalent preprocessing output.
