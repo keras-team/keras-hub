@@ -2,6 +2,7 @@ import json
 
 import pytest
 from keras import ops
+from tokenizers import Tokenizer
 
 from keras_hub.src.models.openai_privacy_filter.openai_privacy_filter_tokenizer import (  # noqa: E501
     OpenAIPrivacyFilterTokenizer,
@@ -107,9 +108,7 @@ class OpenAIPrivacyFilterTokenizerTest(TestCase):
 
     def _assert_hf_tokenizer_parity(self, python_workflow):
         huggingface_hub = pytest.importorskip("huggingface_hub")
-        tokenizers = pytest.importorskip("tokenizers")
         hf_hub_download = huggingface_hub.hf_hub_download
-        Tokenizer = tokenizers.Tokenizer
 
         hf_repo = "yujiepan/openai-privacy-filter-tiny-random"
         tok_path = hf_hub_download(hf_repo, "tokenizer.json")
