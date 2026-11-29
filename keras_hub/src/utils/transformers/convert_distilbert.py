@@ -28,13 +28,13 @@ def convert_weights(backbone, loader, transformers_config):
         keras_variable=backbone.get_layer(
             "token_and_position_embedding"
         ).token_embedding.embeddings,
-        hf_weight_key="distilbert.embeddings.word_embeddings.weight",
+        hf_weight_key="embeddings.word_embeddings.weight",
     )
     loader.port_weight(
         keras_variable=backbone.get_layer(
             "token_and_position_embedding"
         ).position_embedding.position_embeddings,
-        hf_weight_key="distilbert.embeddings.position_embeddings.weight",
+        hf_weight_key="embeddings.position_embeddings.weight",
     )
 
     # Attention blocks
@@ -44,33 +44,33 @@ def convert_weights(backbone, loader, transformers_config):
         # Norm layers
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer_norm.gamma,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.sa_layer_norm.weight",
+            hf_weight_key=f"transformer.layer.{index}.sa_layer_norm.weight",
         )
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer_norm.beta,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.sa_layer_norm.bias",
+            hf_weight_key=f"transformer.layer.{index}.sa_layer_norm.bias",
         )
         loader.port_weight(
             keras_variable=decoder_layer._feedforward_layer_norm.gamma,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.output_layer_norm.weight",
+            hf_weight_key=f"transformer.layer.{index}.output_layer_norm.weight",
         )
         loader.port_weight(
             keras_variable=decoder_layer._feedforward_layer_norm.beta,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.output_layer_norm.bias",
+            hf_weight_key=f"transformer.layer.{index}.output_layer_norm.bias",
         )
 
         # Attention layers
         # Query
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer.query_dense.kernel,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.attention.q_lin.weight",
+            hf_weight_key=f"transformer.layer.{index}.attention.q_lin.weight",
             hook_fn=lambda hf_tensor, keras_shape: np.reshape(
                 np.transpose(hf_tensor), keras_shape
             ),
         )
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer.query_dense.bias,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.attention.q_lin.bias",
+            hf_weight_key=f"transformer.layer.{index}.attention.q_lin.bias",
             hook_fn=lambda hf_tensor, keras_shape: np.reshape(
                 hf_tensor, keras_shape
             ),
@@ -79,14 +79,14 @@ def convert_weights(backbone, loader, transformers_config):
         # Key
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer.key_dense.kernel,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.attention.k_lin.weight",
+            hf_weight_key=f"transformer.layer.{index}.attention.k_lin.weight",
             hook_fn=lambda hf_tensor, keras_shape: np.reshape(
                 np.transpose(hf_tensor), keras_shape
             ),
         )
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer.key_dense.bias,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.attention.k_lin.bias",
+            hf_weight_key=f"transformer.layer.{index}.attention.k_lin.bias",
             hook_fn=lambda hf_tensor, keras_shape: np.reshape(
                 hf_tensor, keras_shape
             ),
@@ -95,14 +95,14 @@ def convert_weights(backbone, loader, transformers_config):
         # Value
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer.value_dense.kernel,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.attention.v_lin.weight",
+            hf_weight_key=f"transformer.layer.{index}.attention.v_lin.weight",
             hook_fn=lambda hf_tensor, keras_shape: np.reshape(
                 np.transpose(hf_tensor), keras_shape
             ),
         )
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer.value_dense.bias,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.attention.v_lin.bias",
+            hf_weight_key=f"transformer.layer.{index}.attention.v_lin.bias",
             hook_fn=lambda hf_tensor, keras_shape: np.reshape(
                 hf_tensor, keras_shape
             ),
@@ -111,44 +111,44 @@ def convert_weights(backbone, loader, transformers_config):
         # Output
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer.output_dense.kernel,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.attention.out_lin.weight",
+            hf_weight_key=f"transformer.layer.{index}.attention.out_lin.weight",
             hook_fn=lambda hf_tensor, keras_shape: np.reshape(
                 np.transpose(hf_tensor), keras_shape
             ),
         )
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layer.output_dense.bias,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.attention.out_lin.bias",
+            hf_weight_key=f"transformer.layer.{index}.attention.out_lin.bias",
         )
 
         # MLP layers
         loader.port_weight(
             keras_variable=decoder_layer._feedforward_intermediate_dense.kernel,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.ffn.lin1.weight",
+            hf_weight_key=f"transformer.layer.{index}.ffn.lin1.weight",
             hook_fn=lambda hf_tensor, _: np.transpose(hf_tensor, axes=(1, 0)),
         )
         loader.port_weight(
             keras_variable=decoder_layer._feedforward_intermediate_dense.bias,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.ffn.lin1.bias",
+            hf_weight_key=f"transformer.layer.{index}.ffn.lin1.bias",
         )
         loader.port_weight(
             keras_variable=decoder_layer._feedforward_output_dense.kernel,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.ffn.lin2.weight",
+            hf_weight_key=f"transformer.layer.{index}.ffn.lin2.weight",
             hook_fn=lambda hf_tensor, _: np.transpose(hf_tensor, axes=(1, 0)),
         )
         loader.port_weight(
             keras_variable=decoder_layer._feedforward_output_dense.bias,
-            hf_weight_key=f"distilbert.transformer.layer.{index}.ffn.lin2.bias",
+            hf_weight_key=f"transformer.layer.{index}.ffn.lin2.bias",
         )
 
     # Normalization
     loader.port_weight(
         keras_variable=backbone.embeddings_layer_norm.gamma,
-        hf_weight_key="distilbert.embeddings.LayerNorm.weight",
+        hf_weight_key="embeddings.LayerNorm.weight",
     )
     loader.port_weight(
         keras_variable=backbone.embeddings_layer_norm.beta,
-        hf_weight_key="distilbert.embeddings.LayerNorm.bias",
+        hf_weight_key="embeddings.LayerNorm.bias",
     )
 
 

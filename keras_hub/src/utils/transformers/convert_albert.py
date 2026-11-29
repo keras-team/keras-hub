@@ -26,36 +26,36 @@ def convert_weights(backbone, loader, transformers_config):
     # Embeddings
     loader.port_weight(
         keras_variable=backbone.token_embedding.embeddings,
-        hf_weight_key="albert.embeddings.word_embeddings.weight",
+        hf_weight_key="embeddings.word_embeddings.weight",
     )
     loader.port_weight(
         keras_variable=backbone.position_embedding.position_embeddings,
-        hf_weight_key="albert.embeddings.position_embeddings.weight",
+        hf_weight_key="embeddings.position_embeddings.weight",
     )
     loader.port_weight(
         keras_variable=backbone.segment_embedding.embeddings,
-        hf_weight_key="albert.embeddings.token_type_embeddings.weight",
+        hf_weight_key="embeddings.token_type_embeddings.weight",
     )
 
     # Normalization
     loader.port_weight(
         keras_variable=backbone.embeddings_layer_norm.gamma,
-        hf_weight_key="albert.embeddings.LayerNorm.weight",
+        hf_weight_key="embeddings.LayerNorm.weight",
     )
     loader.port_weight(
         keras_variable=backbone.embeddings_layer_norm.beta,
-        hf_weight_key="albert.embeddings.LayerNorm.bias",
+        hf_weight_key="embeddings.LayerNorm.bias",
     )
 
     # Encoder Embeddings
     loader.port_weight(
         keras_variable=backbone.embeddings_projection.kernel,
-        hf_weight_key="albert.encoder.embedding_hidden_mapping_in.weight",
+        hf_weight_key="encoder.embedding_hidden_mapping_in.weight",
         hook_fn=lambda hf_tensor, _: np.transpose(hf_tensor, axes=(1, 0)),
     )
     loader.port_weight(
         keras_variable=backbone.embeddings_projection.bias,
-        hf_weight_key="albert.encoder.embedding_hidden_mapping_in.bias",
+        hf_weight_key="encoder.embedding_hidden_mapping_in.bias",
     )
 
     # Encoder Group Layers
@@ -65,7 +65,7 @@ def convert_weights(backbone, loader, transformers_config):
                 f"group_{group_idx}_inner_layer_{inner_layer_idx}"
             )
             hf_group_prefix = (
-                "albert.encoder.albert_layer_groups."
+                "encoder.albert_layer_groups."
                 f"{group_idx}.albert_layers.{inner_layer_idx}."
             )
 
@@ -167,12 +167,12 @@ def convert_weights(backbone, loader, transformers_config):
     # Pooler
     loader.port_weight(
         keras_variable=backbone.pooled_dense.kernel,
-        hf_weight_key="albert.pooler.weight",
+        hf_weight_key="pooler.weight",
         hook_fn=lambda hf_tensor, _: np.transpose(hf_tensor, axes=(1, 0)),
     )
     loader.port_weight(
         keras_variable=backbone.pooled_dense.bias,
-        hf_weight_key="albert.pooler.bias",
+        hf_weight_key="pooler.bias",
     )
 
 
