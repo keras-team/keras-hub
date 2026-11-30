@@ -234,7 +234,7 @@ class UnlimitedOCRCausalLMPreprocessorTest(TestCase):
         self.assertGreater(int((y == self.image_token_id).sum()), 0)
         self.assertEqual(int(sample_weight[y == self.image_token_id].sum()), 0)
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_sample_weight_skips_image_token_targets(self):
         preprocessor = UnlimitedOCRCausalLMPreprocessor(**self.init_kwargs)
         x = {
@@ -248,7 +248,7 @@ class UnlimitedOCRCausalLMPreprocessorTest(TestCase):
         self.assertGreater(int((y == self.image_token_id).sum()), 0)
         self.assertEqual(int(sample_weight[y == self.image_token_id].sum()), 0)
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_text_only_batch_has_static_zero_images(self):
         preprocessor = UnlimitedOCRCausalLMPreprocessor(**self.init_kwargs)
         dataset = tf.data.Dataset.from_tensor_slices(
@@ -268,7 +268,7 @@ class UnlimitedOCRCausalLMPreprocessorTest(TestCase):
         # The image inputs have no batch axis either.
         self.assertEqual(tuple(x["pixel_values"].shape), (1, 64, 64, 3))
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_data_matches_direct_call(self):
         preprocessor = UnlimitedOCRCausalLMPreprocessor(**self.init_kwargs)
         generate = preprocessor.generate_preprocess
@@ -302,7 +302,7 @@ class UnlimitedOCRCausalLMPreprocessorTest(TestCase):
                 mapped = next(iter(make_dataset(x).map(function)))
                 self.assert_outputs_match(direct, mapped)
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_data_empty_images_match_direct_call(self):
         # An empty image list means no images, as in the Python path.
         preprocessor = UnlimitedOCRCausalLMPreprocessor(**self.init_kwargs)
@@ -333,7 +333,7 @@ class UnlimitedOCRCausalLMPreprocessorTest(TestCase):
         assert_grain_safe_types(output)
         self.assert_outputs_match(direct, output)
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_data_two_images_in_one_prompt(self):
         # An unbatched element holds one prompt with two placeholders.
         preprocessor = UnlimitedOCRCausalLMPreprocessor(**self.init_kwargs)
@@ -349,7 +349,7 @@ class UnlimitedOCRCausalLMPreprocessorTest(TestCase):
         counts = (mapped_x["token_ids"].numpy() == self.image_token_id).sum()
         self.assertEqual(int(counts), 34)
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_data_invalid_images_raise(self):
         short = UnlimitedOCRCausalLMPreprocessor(
             **{**self.init_kwargs, "sequence_length": 10}
@@ -380,7 +380,7 @@ class UnlimitedOCRCausalLMPreprocessorTest(TestCase):
                 ):
                     next(iter(ds.map(preprocessor.generate_preprocess)))
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_image_rank_error_is_a_value_error(self):
         preprocessor = UnlimitedOCRCausalLMPreprocessor(**self.init_kwargs)
         for images in (np.zeros((50, 100), "float32"), tf.zeros((50,))):

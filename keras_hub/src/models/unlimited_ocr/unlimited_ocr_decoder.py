@@ -305,12 +305,7 @@ class UnlimitedOCRTransformerDecoder(keras.layers.Layer):
             return keras.KerasTensor(output_shape, dtype=self.compute_dtype)
         return (
             keras.KerasTensor(output_shape[0], dtype=self.compute_dtype),
-            keras.KerasTensor(
-                output_shape[1],
-                dtype=keras.backend.standardize_dtype(
-                    self_attention_cache.dtype
-                ),
-            ),
+            keras.KerasTensor(output_shape[1], dtype=self.compute_dtype),
         )
 
     def get_config(self):

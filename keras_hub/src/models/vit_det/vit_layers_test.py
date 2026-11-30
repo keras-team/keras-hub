@@ -215,6 +215,23 @@ class WindowedTransformerEncoderTest(TestCase):
             expected_num_trainable_weights=14,
         )
 
+    def test_windowed_layer_pads_a_grid_that_does_not_divide(self):
+        # A 5x4 grid with `window_size=3` needs one row and two columns of
+        # padding.
+        self.run_layer_test(
+            cls=WindowedTransformerEncoder,
+            init_kwargs={
+                **self.init_kwargs,
+                "window_size": 3,
+                "input_size": (5, 4),
+            },
+            input_data=ops.convert_to_tensor(
+                np.random.uniform(size=(2, 5, 4, 8)).astype("float32")
+            ),
+            expected_output_shape=(2, 5, 4, 8),
+            expected_num_trainable_weights=14,
+        )
+
     def test_global_layer_runs_on_a_smaller_grid(self):
         # The relative position tables have 11 rows. A 4x4 grid needs 7.
         layer = WindowedTransformerEncoder(

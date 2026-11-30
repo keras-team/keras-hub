@@ -122,7 +122,7 @@ class UnlimitedOCRImageConverterTest(TestCase):
         for inputs in ([], (), np.zeros((0, 20, 20, 3), "uint8")):
             self._assert_empty_outputs(self.converter(inputs))
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_path_empty_input_gives_empty_outputs(self):
         for inputs in ([], tf.zeros((0, 20, 20, 3))):
             self._assert_empty_outputs(self.converter._call_tf(inputs))
@@ -148,7 +148,7 @@ class UnlimitedOCRImageConverterTest(TestCase):
         for key in direct:
             self.assertAllClose(direct[key], output[key])
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_data_matches_direct_call(self):
         images = np.zeros((2, 16, 32, 3), dtype="float32")
         images[:, :, :16] = 255.0
@@ -158,7 +158,7 @@ class UnlimitedOCRImageConverterTest(TestCase):
         for key in direct:
             self.assertAllClose(direct[key], mapped[key].numpy())
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_grid_matches_python_grid(self):
         heights = (641, 700, 1000, 1280, 2000, 3001)
         widths = (641, 900, 1280, 1920, 4000)
@@ -171,7 +171,7 @@ class UnlimitedOCRImageConverterTest(TestCase):
             )
             self.assertEqual((int(columns), int(rows)), expected)
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_path_matches_python_path(self):
         rng = np.random.RandomState(0)
         images = [
@@ -195,7 +195,7 @@ class UnlimitedOCRImageConverterTest(TestCase):
                         expected[key], ops.convert_to_numpy(actual[key])
                     )
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_path_matches_python_path_for_a_batch(self):
         images = np.random.RandomState(2).randint(0, 256, (3, 45, 30, 3))
         images = images.astype("float32")
@@ -207,7 +207,7 @@ class UnlimitedOCRImageConverterTest(TestCase):
                 expected[key], ops.convert_to_numpy(actual[key])
             )
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_data_unknown_size_matches_python_path(self):
         image = np.random.RandomState(1).randint(0, 256, (45, 30, 3))
         image = image.astype("float32")
