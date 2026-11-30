@@ -1,5 +1,6 @@
 import unittest
 
+import keras
 import numpy as np
 
 import keras_hub
@@ -237,7 +238,8 @@ class NoTensorflow(unittest.TestCase):
         self.assertEqual(
             np.shape(outputs["pixel_values_local"]), (2, 40, 40, 3)
         )
-        self.assertEqual(np.asarray(outputs["patches_grid"]).tolist(), [[2, 1]])
+        patches_grid = keras.ops.convert_to_numpy(outputs["patches_grid"])
+        self.assertEqual(patches_grid.tolist(), [[2, 1]])
         image_token_id = tokenizer.image_token_id
-        token_ids = np.asarray(outputs["token_ids"])
+        token_ids = keras.ops.convert_to_numpy(outputs["token_ids"])
         self.assertEqual(int((token_ids == image_token_id).sum()), 17)

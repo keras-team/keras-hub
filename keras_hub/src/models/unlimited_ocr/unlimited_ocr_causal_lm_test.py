@@ -27,11 +27,13 @@ from keras_hub.src.models.unlimited_ocr.unlimited_ocr_vision_encoder import (
     UnlimitedOCRVisionEncoder,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.keras_utils import running_on_gpu
 from keras_hub.src.utils.tensor_utils import tf
 
 
 class UnlimitedOCRCausalLMTest(TestCase):
     def setUp(self):
+        super().setUp()
         merges = ["Ġ a", "Ġ t", "Ġ i", "Ġ b", "a i", "p l", "n e"]
         merges += ["Ġa t", "p o", "r t", "Ġt h", "ai r", "pl a", "po rt"]
         merges += ["Ġai r", "Ġa i", "pla ne"]
@@ -141,6 +143,16 @@ class UnlimitedOCRCausalLMTest(TestCase):
         )
         self.assertEqual(tuple(loss.shape), tuple(token_ids.shape))
         self.assertEqual(seen, [-1, *range(self.backbone.num_layers)])
+
+        logits = causal_lm(self.input_data)
+        expected = keras.losses.SparseCategoricalCrossentropy(
+            from_logits=True, reduction="none"
+        )(token_ids, logits)
+        self.assertAllClose(loss, expected, atol=1e-5, rtol=1e-5)
+        padding_mask = ops.convert_to_numpy(self.input_data["padding_mask"])
+        self.assertTrue((padding_mask == 0).any())
+        padded_loss = ops.convert_to_numpy(loss)[padding_mask == 0]
+        self.assertTrue((padded_loss > 0).all())
         with self.assertRaises(ValueError):
             causal_lm.score(self.input_data, scoring_mode="loss")
         with self.assertRaises(ValueError):
@@ -209,6 +221,20 @@ class UnlimitedOCRCausalLMTest(TestCase):
         self.assertEqual(tuple(cache.shape), (2, 2, 2, 5, 1, 8))
         self._assert_generate_matches_full_forward(causal_lm)
 
+    def _assert_tokens_are_near_argmax(self, logits, token_ids, prompt_lengths):
+        # The cached decode and the full forward pass differ by about 1e-2
+        # on a GPU, so a near tie can flip the `argmax`. Check that the logit
+        # of each generated token is within a tolerance of the row maximum.
+        tolerance = 5e-2 if running_on_gpu() else 1e-4
+        for row, length in enumerate(prompt_lengths):
+            positions = np.arange(length - 1, token_ids.shape[1] - 1)
+            row_logits = logits[row, positions]
+            chosen = row_logits[
+                np.arange(len(positions)), token_ids[row, positions + 1]
+            ]
+            gap = row_logits.max(axis=-1) - chosen
+            self.assertLessEqual(float(gap.max()), tolerance)
+
     def _assert_generate_matches_full_forward(
         self, causal_lm, prompt="<image>airplane"
     ):
@@ -237,11 +263,7 @@ class UnlimitedOCRCausalLMTest(TestCase):
         full_inputs["token_ids"] = ops.convert_to_tensor(token_ids)
         full_inputs["padding_mask"] = ops.ones_like(inputs["padding_mask"])
         logits = ops.convert_to_numpy(causal_lm(full_inputs))
-        predictions = logits.argmax(axis=-1)
-        generated = np.arange(prompt_length - 1, token_ids.shape[1] - 1)
-        self.assertAllEqual(
-            predictions[0, generated], token_ids[0, generated + 1]
-        )
+        self._assert_tokens_are_near_argmax(logits, token_ids, [prompt_length])
 
     def test_ragged_generate_keeps_image_cache_of_longer_row(self):
         # The short row sets the first decode index. The decode loop then
@@ -275,12 +297,8 @@ class UnlimitedOCRCausalLMTest(TestCase):
         full_inputs = dict(inputs)
         full_inputs["token_ids"] = ops.convert_to_tensor(token_ids)
         full_inputs["padding_mask"] = ops.ones_like(inputs["padding_mask"])
-        predictions = ops.convert_to_numpy(causal_lm(full_inputs)).argmax(-1)
-        for row, length in enumerate(prompt_lengths):
-            positions = np.arange(length - 1, token_ids.shape[1] - 1)
-            self.assertAllEqual(
-                predictions[row, positions], token_ids[row, positions + 1]
-            )
+        logits = ops.convert_to_numpy(causal_lm(full_inputs))
+        self._assert_tokens_are_near_argmax(logits, token_ids, prompt_lengths)
 
     def test_ragged_contrastive_generate_matches_single_row(self):
         # The contrastive sampler keeps the hidden states of all positions.
@@ -339,12 +357,8 @@ class UnlimitedOCRCausalLMTest(TestCase):
         full_inputs = dict(inputs)
         full_inputs["token_ids"] = ops.convert_to_tensor(token_ids)
         full_inputs["padding_mask"] = ops.ones_like(inputs["padding_mask"])
-        predictions = ops.convert_to_numpy(causal_lm(full_inputs)).argmax(-1)
-        for row, length in enumerate(prompt_lengths):
-            positions = np.arange(length - 1, token_ids.shape[1] - 1)
-            self.assertAllEqual(
-                predictions[row, positions], token_ids[row, positions + 1]
-            )
+        logits = ops.convert_to_numpy(causal_lm(full_inputs))
+        self._assert_tokens_are_near_argmax(logits, token_ids, prompt_lengths)
 
     def test_ragged_generate_matches_reference_window_mask(self):
         # The window (3) is shorter than the decode length. The prompts have
@@ -397,12 +411,7 @@ class UnlimitedOCRCausalLMTest(TestCase):
             for length in prompt_lengths
         ]
         logits = predictions(reference_masks)
-        for row, length in enumerate(prompt_lengths):
-            positions = np.arange(length - 1, sequence_length - 1)
-            self.assertAllEqual(
-                logits[row].argmax(axis=-1)[positions],
-                token_ids[row, positions + 1],
-            )
+        self._assert_tokens_are_near_argmax(logits, token_ids, prompt_lengths)
 
         # Guard against a window that never applies: full causal attention
         # must give other logits at the decoded positions.
@@ -410,7 +419,7 @@ class UnlimitedOCRCausalLMTest(TestCase):
         difference = np.abs(logits[:, -1] - causal_logits[:, -1]).max()
         self.assertGreater(float(difference), 1e-3)
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_text_only_predict_evaluate_and_fit(self):
         # A text-only batch has image inputs with a batch size of 0. They go
         # through the compiled `predict`, `evaluate` and `fit` functions.
