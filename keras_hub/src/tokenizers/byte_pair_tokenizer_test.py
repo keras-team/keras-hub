@@ -256,3 +256,14 @@ class BytePairTokenizerTFTest(BytePairTokenizerTest):
         # itself is dropped.
         pieces = split_strings_for_bpe(tf.constant(["a  \u096c"]))
         self.assertEqual(pieces.to_list(), [[b"a", b"  "]])
+
+
+class BytePairTokenizerPreSplitTest(TestCase):
+    def test_words_are_split_before_merging(self):
+        # "a  b" must be pre-split into "a", " " and " b". Merges must not
+        # cross these boundaries, so "ĠĠ" is never formed.
+        vocab = {"a": 0, "b": 1, "Ġ": 2, "ĠĠ": 3, "Ġb": 4}
+        merges = ["Ġ Ġ", "Ġ b"]
+        tokenizer = BytePairTokenizer(vocabulary=vocab, merges=merges)
+        self.assertAllEqual(tokenizer("a  b"), [0, 2, 4])
+        self.assertAllEqual(tokenizer("a b"), [0, 4])

@@ -412,7 +412,8 @@ class BytePairTokenizer(tokenizer.Tokenizer):
         self._tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
             [
                 pre_tokenizers.Split(
-                    pattern=SPLIT_PATTERN_TOKENIZERS, behavior="isolated"
+                    pattern=tokenizers.Regex(SPLIT_PATTERN_TOKENIZERS),
+                    behavior="isolated",
                 ),
                 pre_tokenizers.ByteLevel(
                     add_prefix_space=self.add_prefix_space, use_regex=False
