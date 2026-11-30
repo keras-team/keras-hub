@@ -241,7 +241,7 @@ class MobileBertBackboneTest(TestCase):
             "mobile_bert",
         )
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_smallest_preset(self):
         self.run_preset_test(
             cls=MobileBertBackbone,
@@ -253,7 +253,7 @@ class MobileBertBackboneTest(TestCase):
             },
         )
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_all_presets(self):
         for preset in MobileBertBackbone.presets:
             self.run_preset_test(

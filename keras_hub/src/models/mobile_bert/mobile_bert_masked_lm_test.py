@@ -67,7 +67,7 @@ class MobileBertMaskedLMTest(TestCase):
             input_data=self.input_data,
         )
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_all_presets(self):
         for preset in MobileBertMaskedLM.presets:
             self.run_preset_test(

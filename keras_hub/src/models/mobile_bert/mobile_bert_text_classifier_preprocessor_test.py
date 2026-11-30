@@ -71,7 +71,7 @@ class MobileBertTextClassifierPreprocessorTest(TestCase):
         with self.assertRaises(ValueError):
             preprocessor(ambiguous_input)
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_all_presets(self):
         for preset in MobileBertTextClassifierPreprocessor.presets:
             self.run_preset_test(

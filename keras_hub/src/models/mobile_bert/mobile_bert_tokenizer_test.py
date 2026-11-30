@@ -60,7 +60,7 @@ class MobileBertTokenizerTest(TestCase):
         with self.assertRaises(ValueError):
             MobileBertTokenizer(vocabulary=["a", "b", "c"])
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_smallest_preset(self):
         self.run_preset_test(
             cls=MobileBertTokenizer,
@@ -69,7 +69,7 @@ class MobileBertTokenizerTest(TestCase):
             expected_output=[[1996, 4248, 2829, 4419, 1012]],
         )
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_all_presets(self):
         for preset in MobileBertTokenizer.presets:
             self.run_preset_test(

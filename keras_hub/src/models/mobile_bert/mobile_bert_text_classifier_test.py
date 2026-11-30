@@ -69,7 +69,7 @@ class MobileBertTextClassifierTest(TestCase):
             input_data=self.input_data,
         )
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_smallest_preset(self):
         self.run_preset_test(
             cls=MobileBertTextClassifier,
@@ -79,7 +79,7 @@ class MobileBertTextClassifierTest(TestCase):
             expected_output_shape=(2, 2),
         )
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_all_presets(self):
         for preset in MobileBertTextClassifier.presets:
             self.run_preset_test(
