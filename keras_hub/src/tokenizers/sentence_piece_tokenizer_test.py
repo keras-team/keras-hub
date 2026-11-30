@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import grain
 import numpy as np
+import pytest
 from keras.src.saving import serialization_lib
 
 from keras_hub.src.tests.test_case import TestCase
@@ -198,6 +199,16 @@ class SentencePieceTokenizerTest(TestCase):
         output_data = tokenizer(["the quick brown fox."])
         self.assertAllEqual(output_data, [[6, 5, 3, 4]])
 
+    def test_attributes_match_revived_without_tensorflow(self):
+        with patch("keras_hub.src.utils.tensor_utils.tf", None):
+            tokenizer = SentencePieceTokenizer(
+                proto=self.proto,
+                _allow_python_workflow=self._allow_python_workflow,
+            )
+            revived = SentencePieceTokenizer.from_config(tokenizer.get_config())
+            self.assertEqual(tokenizer.id_to_token(4), "▁fox.")
+        self.assertEqual(set(dir(tokenizer)), set(dir(revived)))
+
     def test_safe_mode_proto_file_disallowed(self):
         temp_dir = self.get_temp_dir()
         proto_path = os.path.join(temp_dir, "model.spm")
@@ -260,6 +271,7 @@ class SentencePieceTokenizerTest(TestCase):
             )
 
 
+@pytest.mark.requires_tf
 class SentencePieceTokenizerTFTest(SentencePieceTokenizerTest):
     """Set `_allow_python_workflow=False` to test TF execution."""
 

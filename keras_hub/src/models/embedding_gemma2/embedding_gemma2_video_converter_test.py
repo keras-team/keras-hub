@@ -6,6 +6,7 @@ from keras_hub.src.models.embedding_gemma2.embedding_gemma2_video_converter impo
     EmbeddingGemma2VideoConverter,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class EmbeddingGemma2VideoConverterTest(TestCase):
@@ -73,10 +74,9 @@ class EmbeddingGemma2VideoConverterTest(TestCase):
                     got, expected, msg=f"{max_frames=} {total=}"
                 )
 
+    @pytest.mark.requires_tf
     @pytest.mark.tf_only
     def test_video_converter_indices_symbolic(self):
-        import tensorflow as tf
-
         converter = EmbeddingGemma2VideoConverter(
             patch_size=16, pooling_kernel_size=1, max_frames=4
         )

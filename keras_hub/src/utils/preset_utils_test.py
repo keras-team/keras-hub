@@ -143,6 +143,7 @@ class PresetUtilsTest(TestCase):
             BertBackbone.from_preset(preset_dir)
 
     @pytest.mark.large
+    @pytest.mark.requires_tf
     def test_tf_file_io(self):
         # Load a model from Kaggle to use as a test model.
         preset = "bert_tiny_en_uncased"

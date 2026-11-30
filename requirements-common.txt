@@ -24,5 +24,4 @@ rouge-score
 tensorflow-datasets
 safetensors
 pillow
-openvino
 transformers

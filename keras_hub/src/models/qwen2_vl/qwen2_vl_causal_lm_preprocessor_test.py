@@ -13,6 +13,7 @@ from keras_hub.src.models.qwen2_vl.qwen2_vl_video_converter import (
     Qwen2VLVideoConverter,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class Qwen2VLCausalLMPreprocessorTest(TestCase):
@@ -45,6 +46,14 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
             patch_size=2,
             temporal_patch_size=2,
             merge_size=1,
+            min_pixels=16,
+            max_pixels=100,
+        )
+
+    def _video_converter(self):
+        """Video converter with small bounds so test grids stay tiny."""
+        return Qwen2VLVideoConverter(
+            image_converter=self._image_converter(),
             min_pixels=16,
             max_pixels=100,
         )
@@ -93,6 +102,185 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
         x = preprocessor.generate_postprocess(input_data)
         self.assertAllEqual(x, "airplane at airport")
 
+    def test_plain_string_with_media_marker_uses_text_path(self):
+        """Markers in bare strings are plain text, as on the base class."""
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=self._image_converter(),
+            sequence_length=16,
+        )
+        out = preprocessor.generate_preprocess("<|image_pad|> air")
+        self.assertNotIn("pixel_values", out)
+        x, _, _ = preprocessor("<|image_pad|> air")
+        self.assertNotIn("pixel_values", x)
+
+    def _assert_uint8_batch_matches_alone(
+        self, media_key, converter_kwarg, converter, marker, shape_a, shape_b
+    ):
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            **{converter_kwarg: converter},
+            sequence_length=128,
+        )
+        rng = np.random.RandomState(0)
+        item_a = rng.randint(0, 256, shape_a).astype("uint8")
+        item_b = rng.randint(0, 256, shape_b).astype("uint8")
+        prompt = f"<|vision_start|><|{marker}|><|vision_end|> air"
+        alone_a = preprocessor.generate_preprocess(
+            {"prompts": [prompt], media_key: [item_a]}
+        )
+        alone_b = preprocessor.generate_preprocess(
+            {"prompts": [prompt], media_key: [item_b]}
+        )
+        inputs = {
+            "prompts": [prompt, prompt],
+            media_key: [[item_a], [item_b]],
+        }
+        batch = preprocessor.generate_preprocess(inputs)
+        x, _, _ = preprocessor({**inputs, "responses": [" air"] * 2})
+        pa = ops.convert_to_numpy(alone_a["pixel_values"])
+        pb_alone = ops.convert_to_numpy(alone_b["pixel_values"])
+        na = pa.shape[0]
+        for pixel_values in (batch["pixel_values"], x["pixel_values"]):
+            pb = ops.convert_to_numpy(pixel_values)
+            self.assertAllClose(pb[:na], pa, atol=1e-6)
+            self.assertAllClose(pb[na:], pb_alone, atol=1e-6)
+
+    def test_mixed_size_uint8_batch_pixels_match_single(self):
+        """Mixed-size uint8 media convert exactly as each item alone."""
+        self._assert_uint8_batch_matches_alone(
+            "images",
+            "image_converter",
+            self._image_converter(),
+            "image_pad",
+            (4, 4, 3),
+            (6, 5, 3),
+        )
+
+    def test_mixed_size_uint8_video_batch_pixels_match_single(self):
+        self._assert_uint8_batch_matches_alone(
+            "videos",
+            "video_converter",
+            self._video_converter(),
+            "video_pad",
+            (2, 4, 4, 3),
+            (3, 6, 5, 3),
+        )
+
+    def test_video_clips_given_as_frame_lists(self):
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            video_converter=self._video_converter(),
+            sequence_length=128,
+        )
+        rng = np.random.RandomState(2)
+        frames = [
+            rng.randint(0, 256, (4, 4, 3)).astype("uint8") for _ in range(3)
+        ]
+        prompt = "<|vision_start|><|video_pad|><|vision_end|> air"
+        out = preprocessor.generate_preprocess(
+            {
+                "prompts": [prompt, prompt],
+                "videos": [[frames[0], frames[1]], [frames[2]]],
+            }
+        )
+        self.assertEqual(tuple(out["image_grid_thw"].shape), (2, 3))
+
+        tensor_frames = [ops.convert_to_tensor(f) for f in frames[:2]]
+        out = preprocessor.generate_preprocess(
+            {
+                "prompts": prompt,
+                "videos": [[tensor_frames[0], tensor_frames[1]]],
+            }
+        )
+        self.assertEqual(tuple(out["image_grid_thw"].shape), (1, 3))
+
+    def test_mixed_media_and_text_only_batch(self):
+        """Empty per-prompt media entries drop out of mixed batches."""
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=self._image_converter(),
+            video_converter=self._video_converter(),
+            sequence_length=128,
+        )
+        rng = np.random.RandomState(0)
+        cases = (
+            ("images", "image_pad", rng.randint(0, 256, (4, 4, 3))),
+            ("videos", "video_pad", rng.randint(0, 256, (2, 4, 4, 3))),
+        )
+        for media_key, marker, item in cases:
+            item = item.astype("uint8")
+            prompts = [
+                f"<|vision_start|><|{marker}|><|vision_end|> air",
+                "air",
+            ]
+            inputs = {"prompts": prompts, media_key: [[item], []]}
+            out = preprocessor.generate_preprocess(inputs)
+            self.assertEqual(tuple(out["image_grid_thw"].shape), (1, 3))
+            x, _, _ = preprocessor({**inputs, "responses": [" air"] * 2})
+            self.assertEqual(tuple(x["image_grid_thw"].shape), (1, 3))
+
+    def test_pop_raw_inputs(self):
+        x = {
+            "prompts": "air",
+            "images": "images",
+            "videos": "videos",
+            "second_per_grid_ts": [1.0],
+        }
+        original = dict(x)
+        out, images, videos, sgt = Qwen2VLCausalLMPreprocessor._pop_raw_inputs(
+            x, [2.0]
+        )
+        self.assertEqual(images, "images")
+        self.assertEqual(videos, "videos")
+        self.assertEqual(sgt, [2.0])
+        self.assertNotIn("images", out)
+        self.assertNotIn("videos", out)
+        self.assertNotIn("second_per_grid_ts", out)
+        self.assertEqual(x, original)
+
+        out, _, _, sgt = Qwen2VLCausalLMPreprocessor._pop_raw_inputs(x, None)
+        self.assertEqual(sgt, [1.0])
+        out, images, videos, sgt = Qwen2VLCausalLMPreprocessor._pop_raw_inputs(
+            "air", None
+        )
+        self.assertEqual(out, "air")
+        self.assertIsNone(images)
+        self.assertIsNone(videos)
+        self.assertIsNone(sgt)
+
+    def test_generate_preprocess_nested_empty_images_text_only(self):
+        """Empty media collections, including `generate()`'s nested wrap,
+        behave like absent media."""
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=self._image_converter(),
+            sequence_length=16,
+        )
+        expected = preprocessor.generate_preprocess("air")
+        # `([],)` reaches the `_empty_media` recursion.
+        for images in ([], [[]], ([],)):
+            out = preprocessor.generate_preprocess(
+                {"prompts": "air", "images": images}
+            )
+            self.assertAllEqual(out["token_ids"], expected["token_ids"])
+            self.assertAllEqual(out["padding_mask"], expected["padding_mask"])
+            self.assertNotIn("pixel_values", out)
+
+    def test_generate_preprocess_marker_with_empty_images_raises(self):
+        """A marker with empty media gets the count error, not a
+        converter failure."""
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=self._image_converter(),
+            sequence_length=16,
+        )
+        for images in ([], [[]]):
+            with self.assertRaisesRegex(ValueError, "Found 1.*but 0 image"):
+                preprocessor.generate_preprocess(
+                    {"prompts": "<|image_pad|> air", "images": images}
+                )
+
     def test_generate_preprocess_with_image(self):
         """Image input: marker expansion, vision_indices, position_ids."""
         image_converter = self._image_converter()
@@ -140,6 +328,34 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
         # After the vision span, text continues from max(h_m, w_m)=2.
         # vision_end at index 5 → pos 1+2=3.
         self.assertEqual(list(pos_ids[:, 5]), [3, 3, 3])
+
+        gray = np.ones((4, 4), dtype="float32")
+        gray_out = preprocessor.generate_preprocess(
+            {"prompts": prompt, "images": gray}
+        )
+        self.assertEqual(tuple(gray_out["image_grid_thw"].shape), (1, 3))
+
+        # Same-size gray lists stay separate images, one grid row each.
+        pair = preprocessor.generate_preprocess(
+            {
+                "prompts": "<|vision_start|><|image_pad|><|vision_end|>" * 2
+                + " air",
+                "images": [gray, gray + 1],
+            }
+        )
+        self.assertEqual(tuple(pair["image_grid_thw"].shape), (2, 3))
+        n = gray_out["pixel_values"].shape[0]
+        self.assertAllClose(
+            ops.convert_to_numpy(pair["pixel_values"])[:n],
+            ops.convert_to_numpy(gray_out["pixel_values"]),
+            atol=1e-6,
+        )
+
+        nested = preprocessor.generate_preprocess(
+            {"prompts": prompt, "images": image.tolist()}
+        )
+        self.assertAllClose(nested["pixel_values"], out["pixel_values"])
+        self.assertAllEqual(nested["image_grid_thw"], out["image_grid_thw"])
 
     def test_generate_preprocess_pixel_values_match_hf(self):
         """Pin `pixel_values` against HF-equivalent preprocessing output.
@@ -216,10 +432,9 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
 
     def test_generate_preprocess_with_video(self):
         """Video input: temporal grid produces t*h*w tokens."""
-        image_converter = self._image_converter()
         preprocessor = Qwen2VLCausalLMPreprocessor(
             tokenizer=self.tokenizer,
-            image_converter=image_converter,
+            video_converter=self._video_converter(),
             sequence_length=32,
         )
 
@@ -249,9 +464,7 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
     def test_generate_preprocess_with_video_converter_only(self):
         """Videos work with `image_converter=None`; merge size comes from
         the video converter's inner image converter."""
-        video_converter = Qwen2VLVideoConverter(
-            image_converter=self._image_converter()
-        )
+        video_converter = self._video_converter()
         preprocessor = Qwen2VLCausalLMPreprocessor(
             tokenizer=self.tokenizer,
             video_converter=video_converter,
@@ -287,10 +500,9 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
         leaves a temporal max above the last text position, so pad
         positions must start at llm max + 1.
         """
-        image_converter = self._image_converter()
         preprocessor = Qwen2VLCausalLMPreprocessor(
             tokenizer=self.tokenizer,
-            image_converter=image_converter,
+            video_converter=self._video_converter(),
             sequence_length=32,
         )
 
@@ -358,6 +570,32 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
         with self.assertRaisesRegex(ValueError, "Found 1.*but 0 image"):
             preprocessor({"prompts": [pad + " air"], "images": []})
 
+    def test_video_falls_back_to_image_converter(self):
+        """`video_converter=None` stays None: videos defer to the shared
+        `image_converter` (HF's image-processor fallback for videos)."""
+        image_converter = self._image_converter()
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=image_converter,
+            sequence_length=32,
+        )
+        self.assertIsNone(preprocessor.video_converter)
+
+        video = np.ones((8, 2, 2, 3), dtype="float32")
+        tok = self.tokenizer
+        prompt = (
+            tok.vision_start_token
+            + tok.video_token
+            + tok.vision_end_token
+            + " air"
+        )
+        out = preprocessor.generate_preprocess(
+            {"prompts": prompt, "videos": [video]}
+        )
+        self.assertEqual(
+            list(ops.convert_to_numpy(out["image_grid_thw"])[0]), [4, 2, 2]
+        )
+
     def test_missing_image_converter_error(self):
         preprocessor = Qwen2VLCausalLMPreprocessor(
             tokenizer=self.tokenizer,
@@ -371,10 +609,9 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
                 }
             )
 
+    @pytest.mark.requires_tf
     def test_tf_data_map_text_only_dict(self):
         """Media-free dict inputs trace through `tf.data.Dataset.map`."""
-        import tensorflow as tf
-
         preprocessor = Qwen2VLCausalLMPreprocessor(**self.init_kwargs)
         ds = tf.data.Dataset.from_tensor_slices(
             {"prompts": ["air", "airport"]}
