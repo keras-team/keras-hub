@@ -193,6 +193,19 @@ class UnlimitedOCRDecoderTest(TestCase):
             self.assertEqual(output_spec.shape, (2, 6, 16))
             self.assertEqual(cache_spec.shape, (2, 2, 8, 2, 8))
 
+    def test_compute_output_spec_cache_uses_compute_dtype(self):
+        layer = UnlimitedOCRTransformerDecoder(
+            **self.init_kwargs, dtype="bfloat16"
+        )
+        cache = np.zeros((2, 2, 8, 2, 8), dtype="float32")
+        _, cache_spec = layer.compute_output_spec(
+            self.input_data,
+            self_attention_cache=cache,
+            self_attention_cache_update_index=0,
+            prefill_length=np.array([2, 4], dtype="int32"),
+        )
+        self.assertEqual(cache_spec.dtype, "bfloat16")
+
     def test_functional_model_with_cache(self):
         layer = UnlimitedOCRTransformerDecoder(**self.init_kwargs)
         inputs = keras.Input(shape=(6, 16))

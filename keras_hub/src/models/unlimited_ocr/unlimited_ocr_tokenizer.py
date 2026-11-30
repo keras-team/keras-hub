@@ -143,13 +143,21 @@ class UnlimitedOCRTokenizer(BytePairTokenizer):
             return [e.tokens for e in encodings]
         return [e.ids for e in encodings]
 
+    def _check_rank(self, rank, name):
+        if rank is not None and rank > 2:
+            raise ValueError(
+                f"`{name}()` inputs must have rank 1 or 2. "
+                f"Received rank: {rank}"
+            )
+
     def _tokenize_tokenizers(self, inputs):
         # The base class reads each row of a rank 2 input as a sentence pair.
-        # This method encodes each string of a rank 2 or higher input alone.
+        # This method encodes each string of a rank 2 input alone.
         if tf is not None and isinstance(inputs, tf.Tensor):
             array = inputs.numpy()
         else:
             array = np.asarray(inputs, dtype=object)
+        self._check_rank(array.ndim, "tokenize")
         if array.ndim < 2:
             return super()._tokenize_tokenizers(inputs)
         self._maybe_initialized_tokenizers()
@@ -197,6 +205,7 @@ class UnlimitedOCRTokenizer(BytePairTokenizer):
                 "`tokenize()` inputs must have a known rank. "
                 f"Received: {inputs}"
             )
+        self._check_rank(rank, "tokenize")
         # Flatten the input to one dimension for the backend.
         flat_inputs = tf.reshape(inputs, [-1])
         tokens = tf.py_function(
@@ -227,12 +236,33 @@ class UnlimitedOCRTokenizer(BytePairTokenizer):
             )
         return tokens
 
+    def _detokenize_tokenizers(self, inputs):
+        if isinstance(inputs, (list, tuple)):
+            # A ragged nested list has no array shape. Count the nesting of
+            # the first row at each level.
+            rank = 0
+            level = inputs
+            while isinstance(level, (list, tuple)):
+                rank += 1
+                level = level[0] if len(level) > 0 else None
+        elif tf is not None and isinstance(
+            inputs, (tf.Tensor, tf.RaggedTensor)
+        ):
+            rank = inputs.shape.rank
+        else:
+            rank = np.ndim(inputs)
+        self._check_rank(rank, "detokenize")
+        return super()._detokenize_tokenizers(inputs)
+
     @preprocessing_function
     def _detokenize_tf(self, inputs):
         # The base class maps ids to bytes with the GPT-2 table. That table
         # drops the characters `｜` and `▁`. This method calls the
         # `tokenizers` backend from the graph instead.
         self._maybe_initialized_tokenizers()
+        if not isinstance(inputs, (tf.Tensor, tf.RaggedTensor)):
+            inputs = tf.convert_to_tensor(inputs)
+        self._check_rank(inputs.shape.rank, "detokenize")
         inputs, unbatched, _ = convert_to_ragged_batch(inputs)
 
         def _decode(flat_values, row_splits):

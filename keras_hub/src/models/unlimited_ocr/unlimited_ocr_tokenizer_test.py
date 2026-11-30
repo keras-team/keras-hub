@@ -1,5 +1,6 @@
 import keras
 import numpy as np
+import pytest
 
 from keras_hub.src.models.unlimited_ocr.unlimited_ocr_tokenizer import (
     UnlimitedOCRTokenizer,
@@ -112,9 +113,8 @@ class UnlimitedOCRTokenizerTest(TestCase):
         tokenizer = UnlimitedOCRTokenizer(**self.init_kwargs)
         self.assertFalse(tokenizer.add_prefix_space)
 
+    @pytest.mark.requires_tf
     def test_detokenize_in_tf_data(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         tokenizer = UnlimitedOCRTokenizer(**self.init_kwargs)
         dataset = (
             tf.data.Dataset.from_tensor_slices(self.input_data)
@@ -126,6 +126,30 @@ class UnlimitedOCRTokenizerTest(TestCase):
         expected = tokenizer.detokenize(tokenizer(self.input_data))
         self.assertEqual(outputs, list(expected))
 
+    def test_inputs_above_rank_two_raise_on_the_python_path(self):
+        tokenizer = UnlimitedOCRTokenizer(**self.init_kwargs)
+        strings = [[self.input_data, self.input_data[::-1]]]
+        with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+            tokenizer.tokenize(strings)
+        ids = [[[3, 4], [5]], [[6], [7, 8]]]
+        with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+            tokenizer.detokenize(ids)
+        with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+            tokenizer.detokenize(np.zeros((1, 2, 2), dtype="int32"))
+
+    @pytest.mark.requires_tf
+    def test_inputs_above_rank_two_raise_in_tf_data(self):
+        for sequence_length in (None, 8):
+            tokenizer = UnlimitedOCRTokenizer(
+                **self.init_kwargs, sequence_length=sequence_length
+            )
+            data = [[self.input_data, self.input_data[::-1]]]
+            dataset = tf.data.Dataset.from_tensors(tf.constant(data))
+            with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+                dataset.map(tokenizer)
+            with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+                dataset.map(tokenizer.detokenize)
+
     def _to_lists(self, tokens):
         if hasattr(tokens, "to_list"):
             tokens = tokens.to_list()
@@ -135,9 +159,8 @@ class UnlimitedOCRTokenizerTest(TestCase):
             lambda x: x.decode("utf-8") if isinstance(x, bytes) else x, tokens
         )
 
+    @pytest.mark.requires_tf
     def test_string_dtype_tf_data_matches_direct_call(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         for sequence_length in (None, 10):
             tokenizer = UnlimitedOCRTokenizer(
                 **self.init_kwargs,
@@ -159,9 +182,8 @@ class UnlimitedOCRTokenizerTest(TestCase):
         # The padding token is a string, not an id.
         self.assertIn(tokenizer.pad_token, expected[1])
 
+    @pytest.mark.requires_tf
     def test_empty_batch_on_tf_path(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         for dtype in ("int32", "string"):
             for sequence_length in (None, 4):
                 tokenizer = UnlimitedOCRTokenizer(
@@ -193,9 +215,8 @@ class UnlimitedOCRTokenizerTest(TestCase):
                 if sequence_length and dtype == "int32":
                     self.assertEqual(tuple(eager.shape), (0, 2, 4))
 
+    @pytest.mark.requires_tf
     def test_rank_two_input_in_tf_data(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         data = [self.input_data, self.input_data[::-1]]
         for dtype in ("int32", "string"):
             for sequence_length in (None, 10):

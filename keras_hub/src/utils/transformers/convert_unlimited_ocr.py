@@ -146,10 +146,23 @@ def convert_backbone_config(transformers_config):
     }
 
 
+def _load_image_settings(preset):
+    # The original checkpoint has `preprocessor_config.json`.
+    # `UnlimitedOcrProcessor.save_pretrained` writes the image settings
+    # under `image_processor` in `processor_config.json` instead.
+    if check_file_exists(preset, "preprocessor_config.json"):
+        return load_json(preset, "preprocessor_config.json")
+    if check_file_exists(preset, "processor_config.json"):
+        processor_config = load_json(preset, "processor_config.json")
+        if "image_processor" in processor_config:
+            return processor_config["image_processor"]
+    return None
+
+
 def load_backbone_config(preset, transformers_config):
-    if not check_file_exists(preset, "preprocessor_config.json"):
+    preprocessor_config = _load_image_settings(preset)
+    if preprocessor_config is None:
         return {}
-    preprocessor_config = load_json(preset, "preprocessor_config.json")
     size = preprocessor_config["size"]
     return {
         "global_image_size": max(size["height"], size["width"]),
@@ -158,7 +171,12 @@ def load_backbone_config(preset, transformers_config):
 
 
 def load_image_converter_config(preset, transformers_config):
-    preprocessor_config = load_json(preset, "preprocessor_config.json")
+    preprocessor_config = _load_image_settings(preset)
+    if preprocessor_config is None:
+        raise FileNotFoundError(
+            "The preset has no `preprocessor_config.json` and no "
+            "`image_processor` entry in `processor_config.json`."
+        )
     size = preprocessor_config["size"]
     config = {
         # The native processor sizes the global view with the longer side.

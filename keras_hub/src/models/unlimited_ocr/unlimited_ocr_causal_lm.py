@@ -221,7 +221,9 @@ class UnlimitedOCRCausalLM(CausalLM):
                 method ignores this argument when `token_ids` is a dict that
                 has `"padding_mask"`.
             scoring_mode: `"logits"` or `"loss"`. `"logits"` returns the
-                logits. `"loss"` returns the per-token loss.
+                logits. `"loss"` returns the per-token loss. The loss has no
+                mask. The caller weights it, as `fit()` does with
+                `sample_weight`.
             layer_intercept_fn: A function, or `None`. The function takes
                 `(activations, layer_index)` and returns the new activations.
                 The index is `-1` for the embeddings.
@@ -284,8 +286,7 @@ class UnlimitedOCRCausalLM(CausalLM):
         per_token_loss_fn = keras.losses.SparseCategoricalCrossentropy(
             from_logits=True, reduction="none"
         )
-        per_token_loss = per_token_loss_fn(target_ids, logits)
-        return per_token_loss * ops.cast(padding_mask, per_token_loss.dtype)
+        return per_token_loss_fn(target_ids, logits)
 
     def generate_step(self, inputs, stop_token_ids=None):
         """A compilable generation function for a single batch of inputs.

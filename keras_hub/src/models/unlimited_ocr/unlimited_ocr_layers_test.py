@@ -1,5 +1,6 @@
 import keras
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.unlimited_ocr.unlimited_ocr_layers import (
@@ -286,9 +287,8 @@ class UnlimitedOCRResizeTest(TestCase):
                 rtol=1e-5,
             )
 
+    @pytest.mark.tf_only
     def test_bicubic_resize_with_tensor_size_matches_static_size(self):
-        if keras.config.backend() != "tensorflow":
-            self.skipTest("Only the TensorFlow path builds the matrices.")
         x = ops.convert_to_tensor(
             np.random.normal(size=(1, 16, 16, 3)).astype("float32")
         )

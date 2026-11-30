@@ -1,11 +1,13 @@
 import keras
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.unlimited_ocr.unlimited_ocr_vision_encoder import (
     UnlimitedOCRVisionEncoder,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.keras_utils import running_on_gpu
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -30,6 +32,11 @@ class UnlimitedOCRVisionEncoderTest(TestCase):
             "clip_patch_size": 16,
         }
         self.encoder = UnlimitedOCRVisionEncoder(**self.init_kwargs)
+        # A GPU runs the compiled and the eager call with different kernels.
+        if running_on_gpu():
+            self.atol, self.rtol = 2.5e-2, 2e-3
+        else:
+            self.atol, self.rtol = 1e-4, 1e-4
 
     def test_vision_encoder_layer(self):
         self.run_layer_test(
@@ -98,8 +105,9 @@ class UnlimitedOCRVisionEncoderTest(TestCase):
 
     def test_predict_at_two_image_sizes(self):
         # `predict` retraces at the second size with unknown height and width.
+        # Size 80 gives a 10x10 patch grid. The window of 4 pads it to 12.
         first = np.random.uniform(size=(2, 64, 64, 3)).astype("float32")
-        second = np.random.uniform(size=(2, 96, 96, 3)).astype("float32")
+        second = np.random.uniform(size=(2, 80, 80, 3)).astype("float32")
         first_output = self.encoder.predict(first, verbose=0)
         second_output = self.encoder.predict(second, verbose=0)
         self.assertEqual(first_output.shape, (2, 4, 32))
@@ -107,28 +115,27 @@ class UnlimitedOCRVisionEncoderTest(TestCase):
         self.assertAllClose(
             second_output,
             ops.convert_to_numpy(self.encoder(second)),
-            atol=1e-4,
-            rtol=1e-4,
+            atol=self.atol,
+            rtol=self.rtol,
         )
 
+    @pytest.mark.tf_only
     def test_xla_compiles_at_two_image_sizes(self):
         # One XLA function with unknown height and width serves both sizes.
-        if keras.config.backend() != "tensorflow":
-            self.skipTest("Only TensorFlow compiles with `tf.function`.")
         compiled = tf.function(
             self.encoder,
             jit_compile=True,
             input_signature=[tf.TensorSpec([None, None, None, 3], tf.float32)],
         )
-        for size in (64, 96):
+        for size in (64, 80):
             images = np.random.uniform(size=(2, size, size, 3)).astype(
                 "float32"
             )
             self.assertAllClose(
                 compiled(images),
                 self.encoder(images),
-                atol=1e-4,
-                rtol=1e-4,
+                atol=self.atol,
+                rtol=self.rtol,
             )
 
     def test_channels_first_raises(self):

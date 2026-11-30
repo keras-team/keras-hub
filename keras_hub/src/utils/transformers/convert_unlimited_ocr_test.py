@@ -8,6 +8,7 @@ import pytest
 from keras import ops
 
 from keras_hub.src.models.backbone import Backbone
+from keras_hub.src.models.causal_lm import CausalLM
 from keras_hub.src.models.unlimited_ocr.unlimited_ocr_backbone import (
     UnlimitedOCRBackbone,
 )
@@ -146,6 +147,8 @@ def _build_tiny_hf_model(transformers, num_key_value_heads=4):
     experts and a rotary base other than the default.
     """
     torch = pytest.importorskip("torch")
+    if not hasattr(transformers, "UnlimitedOcrForConditionalGeneration"):
+        pytest.skip("transformers has no Unlimited OCR model.")
     config = transformers.UnlimitedOcrConfig(
         vision_config={
             "sam_config": {
@@ -461,16 +464,9 @@ class TestUnlimitedOCRConverter(TestCase):
     def test_causal_lm_from_preset_without_weights(self):
         with tempfile.TemporaryDirectory() as preset_dir:
             self._write_tiny_preset(preset_dir)
-            task = UnlimitedOCRCausalLM.from_preset(
-                preset_dir, load_weights=False
-            )
-            expected = convert_unlimited_ocr.load_preprocessor_config(
-                preset_dir, TINY_NATIVE_CONFIG
-            )
+            task = CausalLM.from_preset(preset_dir, load_weights=False)
         self.assertIsInstance(task, UnlimitedOCRCausalLM)
-        self.assertEqual(
-            task.preprocessor.sequence_length, expected["sequence_length"]
-        )
+        self.assertEqual(task.preprocessor.sequence_length, 8192)
 
     def test_causal_lm_from_preset_reads_the_image_sizes_of_the_converter(
         self,
@@ -508,6 +504,44 @@ class TestUnlimitedOCRConverter(TestCase):
         # The global size comes from the SAM config in `config.json`.
         self.assertEqual(backbone.global_image_size, 128)
         self.assertEqual(backbone.local_image_size, 640)
+
+    def _make_processor_saved_preset(self, preset_dir):
+        # `UnlimitedOcrProcessor.save_pretrained` writes no
+        # `preprocessor_config.json`. The image settings sit under
+        # `image_processor` in `processor_config.json`.
+        self._write_tiny_preset(preset_dir)
+        os.remove(os.path.join(preset_dir, "preprocessor_config.json"))
+        _write_json(
+            preset_dir,
+            "processor_config.json",
+            {
+                "patch_size": 8,
+                "downsample_ratio": 4,
+                "image_processor": {
+                    **REAL_PREPROCESSOR_CONFIG,
+                    "size": {"height": 48, "width": 64},
+                    "tile_size": 40,
+                    "min_patches": 1,
+                    "max_patches": 2,
+                },
+            },
+        )
+
+    def test_backbone_from_preset_reads_processor_config(self):
+        with tempfile.TemporaryDirectory() as preset_dir:
+            self._make_processor_saved_preset(preset_dir)
+            backbone = Backbone.from_preset(preset_dir, load_weights=False)
+        self.assertEqual(backbone.global_image_size, 64)
+        self.assertEqual(backbone.local_image_size, 40)
+
+    def test_image_converter_from_preset_reads_processor_config(self):
+        with tempfile.TemporaryDirectory() as preset_dir:
+            self._make_processor_saved_preset(preset_dir)
+            converter = UnlimitedOCRImageConverter.from_preset(preset_dir)
+        self.assertEqual(converter.global_size, 64)
+        self.assertEqual(converter.tile_size, 40)
+        self.assertEqual(converter.max_tiles, 2)
+        self.assertEqual(converter.patch_size, 8)
 
     def test_convert_backbone_config_null_rope_parameters(self):
         config = json.loads(json.dumps(REAL_CONFIG))
