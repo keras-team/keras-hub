@@ -264,6 +264,25 @@ class Qwen3VLAttention(keras.layers.Layer):
             (batch_size, query_len, self.num_query_heads, self.head_dim),
         )
 
+    def compute_output_spec(
+        self,
+        hidden_states,
+        attention_mask=None,
+        cache=None,
+        cache_update_index=None,
+        position_ids=None,
+        rotary_embeddings=None,
+        training=None,
+    ):
+        output_spec = keras.KerasTensor(
+            hidden_states.shape, dtype=self.compute_dtype
+        )
+        if cache is not None:
+            return output_spec, keras.KerasTensor(
+                cache.shape, dtype=self.compute_dtype
+            )
+        return output_spec
+
     def get_config(self):
         config = super().get_config()
         config.update(
