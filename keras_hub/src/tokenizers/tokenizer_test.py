@@ -147,7 +147,7 @@ class TokenizerTest(TestCase):
         with (
             mock.patch(
                 "keras_hub.src.tokenizers.tokenizer.get_file",
-                return_value="/tmp/assets/tokenizer/vocabulary.txt",
+                return_value="C:\\tmp\\assets\\tokenizer\\vocabulary.txt",
             ) as mock_get_file,
             mock.patch("os.path", ntpath),
         ):
@@ -157,7 +157,9 @@ class TokenizerTest(TestCase):
             "kaggle://org/model/keras/preset",
             "assets/tokenizer/vocabulary.txt",
         )
-        self.assertEqual(tokenizer.loaded_assets_dir, "/tmp/assets/tokenizer")
+        self.assertEqual(
+            tokenizer.loaded_assets_dir, "C:\\tmp\\assets\\tokenizer"
+        )
 
     def test_load_preset_assets_without_file_assets(self):
         for file_assets in (None, []):

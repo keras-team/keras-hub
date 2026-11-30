@@ -21,6 +21,7 @@ from keras_hub.src.utils.preset_utils import CONFIG_FILE
 from keras_hub.src.utils.preset_utils import get_file
 from keras_hub.src.utils.preset_utils import tf_copy_gfile_to_cache
 from keras_hub.src.utils.preset_utils import upload_preset
+from keras_hub.src.utils.tensor_utils import tf
 
 try:
     from kagglehub.exceptions import KaggleApiHTTPError
@@ -281,10 +282,10 @@ class PresetUtilsTest(TestCase):
         tokenizer = Tokenizer(config_file="clip_l_tokenizer.json")
         self.assertEqual(tokenizer.config_file, "clip_l_tokenizer.json")
 
+    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed")
     def test_tf_copy_gfile_to_cache_uses_posix_url(self):
-        fake_tf = mock.MagicMock()
         with (
-            mock.patch.dict("sys.modules", {"tensorflow": fake_tf}),
+            mock.patch.object(tf.io.gfile, "copy") as mock_copy,
             mock.patch.dict("os.environ", {"KERAS_HOME": "C:\\keras"}),
             mock.patch("os.access", return_value=True),
             mock.patch("os.makedirs"),
@@ -295,7 +296,8 @@ class PresetUtilsTest(TestCase):
                 "gs://bucket/model", "assets/tokenizer/vocabulary.txt"
             )
 
-        copy_url = fake_tf.io.gfile.copy.call_args[0][0]
+        mock_copy.assert_called_once()
+        copy_url = mock_copy.call_args[0][0]
         self.assertEqual(
             copy_url, "gs://bucket/model/assets/tokenizer/vocabulary.txt"
         )
