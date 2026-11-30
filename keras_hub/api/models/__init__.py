@@ -677,6 +677,18 @@ from keras_hub.src.models.object_detector_preprocessor import (
 from keras_hub.src.models.object_detector_preprocessor import (
     ObjectDetectorPreprocessor as ObjectDetectorPreprocessor,
 )
+from keras_hub.src.models.openai_privacy_filter.openai_privacy_filter_backbone import (
+    OpenAIPrivacyFilterBackbone as OpenAIPrivacyFilterBackbone,
+)
+from keras_hub.src.models.openai_privacy_filter.openai_privacy_filter_token_classifier import (
+    OpenAIPrivacyFilterTokenClassifier as OpenAIPrivacyFilterTokenClassifier,
+)
+from keras_hub.src.models.openai_privacy_filter.openai_privacy_filter_token_classifier_preprocessor import (
+    OpenAIPrivacyFilterTokenClassifierPreprocessor as OpenAIPrivacyFilterTokenClassifierPreprocessor,
+)
+from keras_hub.src.models.openai_privacy_filter.openai_privacy_filter_tokenizer import (
+    OpenAIPrivacyFilterTokenizer as OpenAIPrivacyFilterTokenizer,
+)
 from keras_hub.src.models.opt.opt_backbone import OPTBackbone as OPTBackbone
 from keras_hub.src.models.opt.opt_causal_lm import OPTCausalLM as OPTCausalLM
 from keras_hub.src.models.opt.opt_causal_lm_preprocessor import (
@@ -826,6 +838,21 @@ from keras_hub.src.models.qwen3_moe.qwen3_moe_causal_lm_preprocessor import (
 )
 from keras_hub.src.models.qwen3_moe.qwen3_moe_tokenizer import (
     Qwen3MoeTokenizer as Qwen3MoeTokenizer,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_backbone import (
+    Qwen3VLBackbone as Qwen3VLBackbone,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm import (
+    Qwen3VLCausalLM as Qwen3VLCausalLM,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm_preprocessor import (
+    Qwen3VLCausalLMPreprocessor as Qwen3VLCausalLMPreprocessor,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_tokenizer import (
+    Qwen3VLTokenizer as Qwen3VLTokenizer,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_vision_encoder import (
+    Qwen3VLVisionEncoder as Qwen3VLVisionEncoder,
 )
 from keras_hub.src.models.qwen_moe.qwen_moe_backbone import (
     QwenMoeBackbone as QwenMoeBackbone,
@@ -1069,6 +1096,12 @@ from keras_hub.src.models.text_embedder_preprocessor import (
 from keras_hub.src.models.text_to_image import TextToImage as TextToImage
 from keras_hub.src.models.text_to_image_preprocessor import (
     TextToImagePreprocessor as TextToImagePreprocessor,
+)
+from keras_hub.src.models.token_classifier import (
+    TokenClassifier as TokenClassifier,
+)
+from keras_hub.src.models.token_classifier_preprocessor import (
+    TokenClassifierPreprocessor as TokenClassifierPreprocessor,
 )
 from keras_hub.src.models.vgg.vgg_backbone import VGGBackbone as VGGBackbone
 from keras_hub.src.models.vgg.vgg_image_classifier import (

@@ -101,6 +101,9 @@ from keras_hub.src.models.mpnet.mpnet_tokenizer import (
 from keras_hub.src.models.muse_glimmer.muse_glimmer_tokenizer import (
     MuseGlimmerTokenizer as MuseGlimmerTokenizer,
 )
+from keras_hub.src.models.openai_privacy_filter.openai_privacy_filter_tokenizer import (
+    OpenAIPrivacyFilterTokenizer as OpenAIPrivacyFilterTokenizer,
+)
 from keras_hub.src.models.opt.opt_tokenizer import OPTTokenizer as OPTTokenizer
 from keras_hub.src.models.pali_gemma.pali_gemma_tokenizer import (
     PaliGemmaTokenizer as PaliGemmaTokenizer,
@@ -134,6 +137,9 @@ from keras_hub.src.models.qwen3_asr.qwen3_asr_tokenizer import (
 )
 from keras_hub.src.models.qwen3_moe.qwen3_moe_tokenizer import (
     Qwen3MoeTokenizer as Qwen3MoeTokenizer,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_tokenizer import (
+    Qwen3VLTokenizer as Qwen3VLTokenizer,
 )
 from keras_hub.src.models.qwen_moe.qwen_moe_tokenizer import (
     QwenMoeTokenizer as QwenMoeTokenizer,

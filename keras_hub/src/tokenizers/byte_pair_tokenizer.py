@@ -119,14 +119,16 @@ def _merge_to_rank_2(tensor):
     return tensor
 
 
-def split_strings_for_bpe(inputs, unsplittable_tokens=None):
+def split_strings_for_bpe(
+    inputs, unsplittable_tokens=None, split_pattern_1=SPLIT_PATTERN_1
+):
     # We need to recreate the exact behavior of token presplitting in the
     # original gpt2 tokenizer which uses a lookahead. As re2 does not
     # support lookahead match, we are using an alternative insert a special
     # token "६" before leading space of non-space characters and after the
     # trailing space, e.g., " keras" will be "६ keras".
     inputs = tf.strings.regex_replace(
-        inputs, rf"( )([^\s{SPECIAL_WHITESPACES}])", r"६\1\2"
+        inputs, rf"( )([^\s६{SPECIAL_WHITESPACES}])", r"६\1\2"
     )
     inputs = tf.strings.regex_replace(
         inputs, rf"(\s{SPECIAL_WHITESPACES})$", r"\1६"
@@ -146,14 +148,14 @@ def split_strings_for_bpe(inputs, unsplittable_tokens=None):
             inputs = tf.strings.regex_replace(
                 inputs, f"^{re.escape(token)}$", alt
             )
-    raw_tokens = tf_text.regex_split(inputs, SPLIT_PATTERN_1, SPLIT_PATTERN_1)
+    raw_tokens = tf_text.regex_split(inputs, split_pattern_1, split_pattern_1)
     # Second pass splits out the last whilespace char or "६".
     raw_tokens = tf_text.regex_split(
         raw_tokens, SPLIT_PATTERN_2, SPLIT_PATTERN_2
     )
     if unsplittable_tokens:
         # Replace special tokens alternate with originals. Match whole
-        # elements only: an alternate such as "ĴC" is a prefix of "ĴCG", so
+        # elements only: an alternate such as "ĴB" is a prefix of "ĴBA", so
         # an unanchored match would corrupt tokens from the eleventh on.
         for token, alt in zip(unsplittable_tokens, alts):
             raw_tokens = tf.strings.regex_replace(
@@ -436,13 +438,17 @@ class BytePairTokenizer(tokenizer.Tokenizer):
 
         # Dummy attrs for serialization compatibility.
         if not hasattr(self, "cache"):
-            self.byte2unicode = None
-            self.unicode2byte = None
-            self.cache = None
-            self.id_to_token_map = None
-            self.token_to_id_map = None
-            self.merge_ranks_lookup_default = None
-            self.merge_ranks = None
+            self._clear_tf_state()
+
+    def _clear_tf_state(self):
+        """Reset the attributes built by `_set_vocabulary_and_merges_tf`."""
+        self.byte2unicode = None
+        self.unicode2byte = None
+        self.cache = None
+        self.id_to_token_map = None
+        self.token_to_id_map = None
+        self.merge_ranks_lookup_default = None
+        self.merge_ranks = None
 
     def set_vocabulary_and_merges(self, vocabulary, merges):
         """Set the vocabulary and merge rules from data or files."""
@@ -451,13 +457,7 @@ class BytePairTokenizer(tokenizer.Tokenizer):
             self.vocabulary = None
             self.merges = None
             # _set_vocabulary_and_merges_tf
-            self.byte2unicode = None
-            self.unicode2byte = None
-            self.cache = None
-            self.id_to_token_map = None
-            self.token_to_id_map = None
-            self.merge_ranks_lookup_default = None
-            self.merge_ranks = None
+            self._clear_tf_state()
             # _set_vocabulary_and_merges_tokenizers
             self._tokenizer = None
             return
@@ -509,12 +509,16 @@ class BytePairTokenizer(tokenizer.Tokenizer):
         # When using `BytePairTokenizer` with `tf.data`, it must be built
         # outside the `tf.data` pipeline. So we always call
         # `_set_vocabulary_and_merges_tf`.
+        self.vocabulary = vocabulary
+        self.merges = merges
         try:
             self._set_vocabulary_and_merges_tf(vocabulary, merges)
         except ImportError:
-            pass
+            self._clear_tf_state()
         if self._allow_python_workflow:
             self._set_vocabulary_and_merges_tokenizers(vocabulary, merges)
+        else:
+            self._tokenizer = None
 
         self._update_special_token_ids()
 
@@ -547,7 +551,6 @@ class BytePairTokenizer(tokenizer.Tokenizer):
         return len(self.vocabulary)
 
     def _id_to_token_tf(self, id):
-        self._maybe_initialized_tf()
         # This will be slow, but keep memory usage down compared to building a
         # dict. Assuming the main use case is looking up a few special tokens
         # early in the vocab, this should be fine.
@@ -570,29 +573,16 @@ class BytePairTokenizer(tokenizer.Tokenizer):
     def id_to_token(self, id):
         """Convert an integer id to a string token."""
         self._check_vocabulary()
-        if self._use_tf_workflow():
-            return self._id_to_token_tf(id)
-        else:
+        if self._tokenizer is not None:
             return self._id_to_token_tokenizers(id)
-
-    def _token_to_id_tf(self, token):
-        self._maybe_initialized_tf()
-        return self.vocabulary[token]
-
-    def _token_to_id_tokenizers(self, token):
-        self._maybe_initialized_tokenizers()
-        token_id = self._tokenizer.token_to_id(token)
-        if token_id is None:
-            raise ValueError(f"Token '{token}' is not in the vocabulary.")
-        return token_id
+        return self._id_to_token_tf(id)
 
     def token_to_id(self, token):
         """Convert a string token to an integer id."""
         self._check_vocabulary()
-        if self._use_tf_workflow():
-            return self._token_to_id_tf(token)
-        else:
-            return self._token_to_id_tokenizers(token)
+        if token not in self.vocabulary:
+            raise ValueError(f"Token '{token}' is not in the vocabulary.")
+        return self.vocabulary[token]
 
     def _bpe_merge_one_step_tf(self, words, mask):
         """Perform one step of byte-pair merge."""
@@ -717,6 +707,9 @@ class BytePairTokenizer(tokenizer.Tokenizer):
         )
         self.cache.insert(tokens, tokenized_words)
 
+    def _split_strings_tf(self, inputs):
+        return split_strings_for_bpe(inputs, self.unsplittable_tokens)
+
     @preprocessing_function
     def _tokenize_tf(self, inputs):
         self._maybe_initialized_tf()
@@ -732,7 +725,7 @@ class BytePairTokenizer(tokenizer.Tokenizer):
                 "`tokenize()` inputs should be a string, list of strings, or "
                 f"string tensor with rank < 2. Received: {inputs}"
             )
-        raw_tokens = split_strings_for_bpe(inputs, self.unsplittable_tokens)
+        raw_tokens = self._split_strings_tf(inputs)
         token_row_splits = raw_tokens.row_splits
         flat_tokens = raw_tokens.flat_values
 
