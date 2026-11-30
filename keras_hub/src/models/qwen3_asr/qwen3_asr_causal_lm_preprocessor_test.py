@@ -212,7 +212,7 @@ class Qwen3ASRCausalLMPreprocessorTest(TestCase):
             ),
         )
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_generate_preprocess_tf_data(self):
         preprocessor = Qwen3ASRCausalLMPreprocessor(**self.init_kwargs)
         ds = (
@@ -401,7 +401,7 @@ class Qwen3ASRCausalLMPreprocessorTest(TestCase):
                 }
             )
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_eager_tf_prompts_with_ragged_audio(self):
         preprocessor = Qwen3ASRCausalLMPreprocessor(**self.init_kwargs)
         output = preprocessor.generate_preprocess(
