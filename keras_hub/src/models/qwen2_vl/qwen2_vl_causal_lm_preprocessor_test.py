@@ -194,6 +194,31 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
         )
         self.assertEqual(tuple(out["image_grid_thw"].shape), (1, 3))
 
+    def test_mixed_media_and_text_only_batch(self):
+        """Empty per-prompt media entries drop out of mixed batches."""
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=self._image_converter(),
+            video_converter=self._video_converter(),
+            sequence_length=128,
+        )
+        rng = np.random.RandomState(0)
+        cases = (
+            ("images", "image_pad", rng.randint(0, 256, (4, 4, 3))),
+            ("videos", "video_pad", rng.randint(0, 256, (2, 4, 4, 3))),
+        )
+        for media_key, marker, item in cases:
+            item = item.astype("uint8")
+            prompts = [
+                f"<|vision_start|><|{marker}|><|vision_end|> air",
+                "air",
+            ]
+            inputs = {"prompts": prompts, media_key: [[item], []]}
+            out = preprocessor.generate_preprocess(inputs)
+            self.assertEqual(tuple(out["image_grid_thw"].shape), (1, 3))
+            x, _, _ = preprocessor({**inputs, "responses": [" air"] * 2})
+            self.assertEqual(tuple(x["image_grid_thw"].shape), (1, 3))
+
     def test_pop_raw_inputs(self):
         x = {
             "prompts": "air",

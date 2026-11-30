@@ -79,6 +79,8 @@ def _flatten_media(node, leaf_ndim):
             for i in range(arr.shape[0])
             for leaf in _flatten_media(arr[i], leaf_ndim)
         ]
+    if not node:
+        return []
     arr = _stack_node(node)
     if arr is not None:
         if arr.ndim > leaf_ndim:
