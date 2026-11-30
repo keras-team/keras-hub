@@ -135,7 +135,8 @@ class EditDistance(keras.metrics.Metric):
                 if isinstance(inputs, tf.RaggedTensor)
                 else inputs
             )
-            if int(tf.size(values)) != 0:
+            # Only inputs that are statically known to be empty are changed.
+            if values.shape.num_elements() != 0:
                 return inputs
             if isinstance(inputs, tf.RaggedTensor):
                 return tf.RaggedTensor.from_row_splits(
