@@ -84,7 +84,7 @@ class Mistral3ImageConverterTest(TestCase):
         self.assertAllEqual(image_sizes, np.array([[16, 16]], dtype="int32"))
         self.assertEqual(pixel_values.shape, (1, 3, 16, 16))
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_data_batched_unknown_height_and_width(self):
         images = np.zeros((2, 9, 6, 3), dtype="float32")
         ds = tf.data.Dataset.from_generator(
@@ -96,7 +96,7 @@ class Mistral3ImageConverterTest(TestCase):
         self.assertAllEqual(image_sizes, expected_sizes)
         self.assertAllClose(pixel_values, expected_pixel_values)
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_data_unbatched_unknown_height_and_width(self):
         image = np.zeros((9, 6, 3), dtype="float32")
         ds = tf.data.Dataset.from_generator(
@@ -144,7 +144,7 @@ class Mistral3ImageConverterTest(TestCase):
         )
         self.assertEqual(size, (16, 8))
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_compute_resize_size_tf_matches_python(self):
         for height, width in [(8, 8), (17, 5), (100, 33), (33, 100), (1, 1)]:
             expected = compute_resize_size(height, width, 16, 4)
@@ -166,7 +166,7 @@ class Mistral3ImageConverterTest(TestCase):
                 pixel_values[channel], np.full((12, 16), expected[channel])
             )
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_tf_path_matches_python_path(self):
         image = np.random.default_rng(0).integers(0, 256, (9, 13, 3))
         image = image.astype("float32")
