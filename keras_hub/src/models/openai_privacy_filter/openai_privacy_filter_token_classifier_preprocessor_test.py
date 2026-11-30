@@ -16,8 +16,10 @@ from keras_hub.src.models.token_classifier_preprocessor import (
 from keras_hub.src.models.token_classifier_preprocessor import _SHORT_Y_MESSAGE
 from keras_hub.src.tests.mocks.mock_bpe_vocabulary import get_bpe_fixture
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 SHORT_Y = re.escape(_SHORT_Y_MESSAGE)
+RANK_MISMATCH = "must have the same rank"
 
 
 def _row_count(name):
@@ -47,17 +49,39 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
             input_data=self.input_data,
         )
 
+    def _sample_weight_fixture(self):
+        pad = self.tokenizer.pad_token_id
+        ids = [4, 16, 26, 25, 18, pad, pad, pad]
+        mask = [True, True, True, True, True, False, False, False]
+        labels = [1, 2, 0, 0, 0, 0, 0, 0]
+        padded_half = [1.0, 0.5] + [0.0] * 6
+        return ids, mask, labels, padded_half
+
+    def _unbatched_sample_weight_cases(self):
+        ids, mask, labels, padded_half = self._sample_weight_fixture()
+        # Per-token and scalar per-sample weights for one unbatched string.
+        unbatched = [
+            ([1.0, 0.5], padded_half),
+            (2.0, [2.0] * 5 + [0.0] * 3),
+        ]
+        cases = []
+        for sw, expected_sw in unbatched:
+            sample = ("airplane at airport", [1, 2, 0, 0, 0], sw)
+            expected = (
+                {"token_ids": ids, "padding_mask": mask},
+                labels,
+                expected_sw,
+            )
+            cases.append((sample, expected))
+        return cases
+
     def test_sample_weight_handling(self):
         # An explicit `sample_weight` is aligned with the packed `y`: per-token
         # weights are padded or truncated to `sequence_length` (floats kept),
         # a per-sample weight is broadcast, and both are masked so padded
         # positions carry no weight. Each batched case runs on both the
         # Python and the TF workflow via `run_preprocessor_test`.
-        pad = self.tokenizer.pad_token_id
-        ids = [4, 16, 26, 25, 18, pad, pad, pad]
-        mask = [True, True, True, True, True, False, False, False]
-        labels = [1, 2, 0, 0, 0, 0, 0, 0]
-        padded_half = [1.0, 0.5] + [0.0] * 6
+        ids, mask, labels, padded_half = self._sample_weight_fixture()
         cases = [
             # (name, sample_weight, expected sample_weight)
             ("numpy_2d", np.array([[1.0, 0.5]]), [padded_half]),
@@ -82,27 +106,20 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
                         expected_sw,
                     ),
                 )
-        # Unbatched: `tf.data.Dataset.from_tensor_slices` cannot slice a
-        # scalar string, so check the Python call and a `from_tensors`
-        # pipeline directly.
-        import tensorflow as tf
-
         preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
             **self.init_kwargs
         )
-        # Per-token and scalar per-sample weights for one unbatched string.
-        unbatched = [
-            ([1.0, 0.5], padded_half),
-            (2.0, [2.0] * 5 + [0.0] * 3),
-        ]
-        for sw, expected_sw in unbatched:
-            sample = ("airplane at airport", [1, 2, 0, 0, 0], sw)
-            expected = (
-                {"token_ids": ids, "padding_mask": mask},
-                labels,
-                expected_sw,
-            )
+        for sample, expected in self._unbatched_sample_weight_cases():
             self.assertAllClose(preprocessor(*sample), expected)
+
+    @pytest.mark.requires_tf
+    def test_sample_weight_handling_tf_data(self):
+        # Unbatched: `tf.data.Dataset.from_tensor_slices` cannot slice a
+        # scalar string, so check a `from_tensors` pipeline directly.
+        preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
+            **self.init_kwargs
+        )
+        for sample, expected in self._unbatched_sample_weight_cases():
             ds = tf.data.Dataset.from_tensors(sample).map(preprocessor)
             self.assertAllClose(ds.get_single_element(), expected)
 
@@ -177,9 +194,7 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
 
     def test_short_y_raises(self):
         # A `y` row with fewer labels than its tokens would otherwise be
-        # padded with label 0 at weight 1. Both workflows refuse it.
-        import tensorflow as tf
-
+        # padded with label 0 at weight 1.
         preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
             **self.init_kwargs
         )
@@ -190,6 +205,11 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
         with self.assertRaisesRegex(ValueError, SHORT_Y):
             preprocessor(["airplane at airport", "at"], [[1, 2, 0, 0, 0], [1]])
 
+    @pytest.mark.requires_tf
+    def test_short_y_raises_tf(self):
+        preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
+            **self.init_kwargs
+        )
         ds = tf.data.Dataset.from_tensors(("airplane at airport", [1]))
         with self.assertRaisesRegex(tf.errors.InvalidArgumentError, SHORT_Y):
             ds.map(preprocessor).get_single_element()
@@ -209,6 +229,7 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
         with self.assertRaisesRegex(Exception, SHORT_Y):
             preprocessor(["airplane at airport"], [[1]])
 
+    @pytest.mark.requires_tf
     def test_eager_tf_workflow_ragged_batch(self):
         # Run eagerly, the TensorFlow workflow receives the tokenizer's Python
         # output: a list of lists for a ragged batch ("at" is 2 tokens). The
@@ -225,6 +246,7 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
             y, [[1, 2, 0, 0, 0, 0, 0, 0], [1, 1, 0, 0, 0, 0, 0, 0]]
         )
 
+    @pytest.mark.requires_tf
     def test_eager_tf_workflow_keeps_float_sample_weight(self):
         # Outside a graph, the TensorFlow workflow pads `sample_weight` by
         # hand like the Python workflow, so per-token float weights keep
@@ -241,11 +263,7 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
 
     def test_row_count_mismatch_raises(self):
         # Fewer `y` rows than `x` rows used to be truncated silently by `zip`
-        # on the Python workflow, which now raises. Inside `tf.data` the
-        # per-row length assert rejects the mismatch when the row counts
-        # cannot broadcast (a one-row `y` still broadcasts; see the PR body).
-        import tensorflow as tf
-
+        # on the Python workflow, which now raises.
         preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
             **self.init_kwargs
         )
@@ -254,17 +272,22 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
         with self.assertRaisesRegex(ValueError, _row_count("y")):
             preprocessor(texts, labels)
 
+    @pytest.mark.requires_tf
+    def test_row_count_mismatch_raises_tf(self):
         # Inside `tf.data`, the per-row length assert compares two different
-        # row counts and fails at run time.
+        # row counts and fails at run time (a one-row `y` still broadcasts).
+        preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
+            **self.init_kwargs
+        )
+        texts = ["airplane at airport"] * 3
+        labels = [[1, 2, 0, 0, 0]] * 2
         ds = tf.data.Dataset.from_tensors((texts, labels))
         with self.assertRaises(tf.errors.InvalidArgumentError):
             ds.map(preprocessor).get_single_element()
 
     def test_sample_weight_row_count_mismatch_raises(self):
         # A one-row `sample_weight` would otherwise broadcast over a 3-row
-        # batch, per-token or per-sample, on both workflows.
-        import tensorflow as tf
-
+        # batch, per-token or per-sample.
         preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
             **self.init_kwargs
         )
@@ -276,6 +299,16 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
                     ValueError, _row_count("sample_weight")
                 ):
                     preprocessor(texts, labels, sw)
+
+    @pytest.mark.requires_tf
+    def test_sample_weight_row_count_mismatch_raises_tf(self):
+        preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
+            **self.init_kwargs
+        )
+        texts = ["airplane at airport"] * 3
+        labels = [[1, 2, 0, 0, 0]] * 3
+        for name, sw in [("per_token", [[1.0] * 5]), ("per_sample", [1.0])]:
+            with self.subTest(name):
                 ds = tf.data.Dataset.from_tensors((texts, labels, sw))
                 with self.assertRaisesRegex(
                     tf.errors.InvalidArgumentError, _row_count("sample_weight")
@@ -283,8 +316,6 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
                     ds.map(preprocessor).get_single_element()
 
     def test_truncated_y_and_mismatched_batch_shapes(self):
-        import tensorflow as tf
-
         preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
             **self.init_kwargs
         )
@@ -295,6 +326,28 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
         _, y_out, _ = preprocessor(text, [1] * 8)
         self.assertAllEqual(y_out, [1] * 8)
 
+        with self.assertRaisesRegex(ValueError, SHORT_Y):
+            preprocessor(text, [1] * 7)
+
+        # A per-call `sequence_length` moves the truncation point, and the
+        # length check with it: 10 labels pass, 9 raise.
+        _, y_out, _ = preprocessor(text, [1] * 10, sequence_length=10)
+        self.assertAllEqual(y_out, [1] * 10)
+        with self.assertRaisesRegex(ValueError, SHORT_Y):
+            preprocessor(text, [1] * 9, sequence_length=10)
+
+        # Test T59 mismatched batched ranks
+        with self.assertRaisesRegex(ValueError, RANK_MISMATCH):
+            preprocessor(["!"], y=[1])
+        with self.assertRaisesRegex(ValueError, RANK_MISMATCH):
+            preprocessor(["!", "!"], y=[1, 2])
+
+    @pytest.mark.requires_tf
+    def test_truncated_y_and_mismatched_batch_shapes_tf(self):
+        preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(
+            **self.init_kwargs
+        )
+        text = "airplane at airport " * 3
         ds = tf.data.Dataset.from_tensors((text, [1] * 8))
         _, y_tf, _ = ds.map(preprocessor).get_single_element()
         self.assertAllEqual(y_tf, [1] * 8)
@@ -304,19 +357,9 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
         self.assertAllEqual(y_eager, [1] * 8)
         preprocessor._allow_python_workflow = True
 
-        with self.assertRaisesRegex(ValueError, SHORT_Y):
-            preprocessor(text, [1] * 7)
-
         ds = tf.data.Dataset.from_tensors((text, [1] * 7))
         with self.assertRaisesRegex(tf.errors.InvalidArgumentError, SHORT_Y):
             ds.map(preprocessor).get_single_element()
-
-        # A per-call `sequence_length` moves the truncation point, and the
-        # length check with it: 10 labels pass, 9 raise, on both workflows.
-        _, y_out, _ = preprocessor(text, [1] * 10, sequence_length=10)
-        self.assertAllEqual(y_out, [1] * 10)
-        with self.assertRaisesRegex(ValueError, SHORT_Y):
-            preprocessor(text, [1] * 9, sequence_length=10)
 
         def map_fn(x, y):
             return preprocessor(x, y, sequence_length=10)
@@ -328,16 +371,10 @@ class OpenAIPrivacyFilterTokenClassifierPreprocessorTest(TestCase):
         with self.assertRaisesRegex(tf.errors.InvalidArgumentError, SHORT_Y):
             ds.map(map_fn).get_single_element()
 
-        # Test T59 mismatched batched ranks
-        mismatch = "must have the same rank"
-        with self.assertRaisesRegex(ValueError, mismatch):
-            preprocessor(["!"], y=[1])
-        with self.assertRaisesRegex(ValueError, mismatch):
-            preprocessor(["!", "!"], y=[1, 2])
-
-        ds = tf.data.Dataset.from_tensors((["!", "!"], [1, 2]))
-        with self.assertRaisesRegex(ValueError, mismatch):
-            ds.map(preprocessor)
+        for x, y in [(["!"], [1]), (["!", "!"], [1, 2])]:
+            ds = tf.data.Dataset.from_tensors((x, y))
+            with self.assertRaisesRegex(ValueError, RANK_MISMATCH):
+                ds.map(preprocessor)
 
     def test_default_sample_weight(self):
         preprocessor = OpenAIPrivacyFilterTokenClassifierPreprocessor(

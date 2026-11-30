@@ -1,3 +1,5 @@
+import pytest
+
 from keras_hub.src.models.gpt_neo_x.gpt_neo_x_tokenizer import GPTNeoXTokenizer
 from keras_hub.src.tests.test_case import TestCase
 
@@ -314,6 +316,7 @@ class GPTNeoXTokenizerTest(TestCase):
             tokenizer([[" at"]])
 
 
+@pytest.mark.requires_tf
 class GPTNeoXTokenizerTFTest(GPTNeoXTokenizerTest):
     """Set `_allow_python_workflow=False` to test TF execution."""
 

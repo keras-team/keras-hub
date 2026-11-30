@@ -13,6 +13,7 @@ from keras_hub.src.models.qwen3_asr.qwen3_asr_backbone import Qwen3ASRBackbone
 from keras_hub.src.models.qwen3_asr.qwen3_asr_causal_lm import Qwen3ASRCausalLM
 from keras_hub.src.models.qwen3_asr.qwen3_asr_tokenizer import Qwen3ASRTokenizer
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 from keras_hub.src.utils.transformers.convert_qwen3_asr import (
     convert_backbone_config,
 )
@@ -36,8 +37,6 @@ def _full_precision_matmul():
         with jax.default_matmul_precision("highest"):
             yield
     elif backend == "tensorflow":
-        import tensorflow as tf
-
         enabled = tf.config.experimental.tensor_float_32_execution_enabled()
         tf.config.experimental.enable_tensor_float_32_execution(False)
         try:

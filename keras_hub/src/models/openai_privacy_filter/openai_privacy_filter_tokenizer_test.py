@@ -2,6 +2,7 @@ import json
 
 import pytest
 from keras import ops
+from tokenizers import Tokenizer
 
 from keras_hub.src.models.openai_privacy_filter.openai_privacy_filter_tokenizer import (  # noqa: E501
     OpenAIPrivacyFilterTokenizer,
@@ -44,19 +45,7 @@ class OpenAIPrivacyFilterTokenizerTest(TestCase):
                 vocabulary=self.vocab, merges=self.merges, add_prefix_space=True
             )
 
-    def test_python_workflow_uses_o200k_split(self):
-        # The o200k pattern splits digit runs into groups of at most three
-        # and keeps a run of spaces before a word separate from the word.
-        # Neither holds for the GPT-2 split, and neither holds when the
-        # pattern is not applied at all.
-        tokenizer = OpenAIPrivacyFilterTokenizer(
-            vocabulary=self.vocab, merges=self.merges
-        )
-        pre_tokenizer = tokenizer._tokenizer.pre_tokenizer
-        pieces = [p for p, _ in pre_tokenizer.pre_tokenize_str("4111  air")]
-        self.assertEqual(pieces, ["411", "1", "Ġ", "Ġair"])
-
-    def test_tf_workflow_uses_o200k_split(self):
+    def _assert_o200k_split(self, python_workflow):
         # `\p{N}{1,3}` splits "4111" into "411" + "1" before BPE, so with
         # these merge ranks it encodes as `4 11 | 1`; the GPT-2 split keeps
         # "4111" whole and BPE gives `4 111`. The TensorFlow path must agree
@@ -86,7 +75,9 @@ class OpenAIPrivacyFilterTokenizerTest(TestCase):
         ]:
             vocab.setdefault(piece, len(vocab))
         tokenizer = OpenAIPrivacyFilterTokenizer(
-            vocabulary=vocab, merges=merges
+            vocabulary=vocab,
+            merges=merges,
+            _allow_python_workflow=python_workflow,
         )
         cases = [
             ("4111  air", ["4", "11", "1", "Ġ", "Ġair"]),
@@ -96,18 +87,28 @@ class OpenAIPrivacyFilterTokenizerTest(TestCase):
         ]
         for text, pieces in cases:
             expected = [vocab[p] for p in pieces]
-            tokenizer._allow_python_workflow = True
-            self.assertAllEqual(tokenizer(text), expected)
-            tokenizer._allow_python_workflow = False
             self.assertAllEqual(tokenizer(text), expected)
 
-    @pytest.mark.large
-    def test_hf_tokenizer_parity(self):
-        try:
-            from huggingface_hub import hf_hub_download
-            from tokenizers import Tokenizer
-        except ImportError:
-            self.skipTest("Requires tokenizers and huggingface_hub")
+    def test_python_workflow_uses_o200k_split(self):
+        # The o200k pattern splits digit runs into groups of at most three
+        # and keeps a run of spaces before a word separate from the word.
+        # Neither holds for the GPT-2 split, and neither holds when the
+        # pattern is not applied at all.
+        tokenizer = OpenAIPrivacyFilterTokenizer(
+            vocabulary=self.vocab, merges=self.merges
+        )
+        pre_tokenizer = tokenizer._tokenizer.pre_tokenizer
+        pieces = [p for p, _ in pre_tokenizer.pre_tokenize_str("4111  air")]
+        self.assertEqual(pieces, ["411", "1", "Ġ", "Ġair"])
+        self._assert_o200k_split(python_workflow=True)
+
+    @pytest.mark.requires_tf
+    def test_tf_workflow_uses_o200k_split(self):
+        self._assert_o200k_split(python_workflow=False)
+
+    def _assert_hf_tokenizer_parity(self, python_workflow):
+        huggingface_hub = pytest.importorskip("huggingface_hub")
+        hf_hub_download = huggingface_hub.hf_hub_download
 
         hf_repo = "yujiepan/openai-privacy-filter-tiny-random"
         tok_path = hf_hub_download(hf_repo, "tokenizer.json")
@@ -172,24 +173,26 @@ class OpenAIPrivacyFilterTokenizerTest(TestCase):
             "x \u096c y",
         ]
 
-        saved_flag = kh_tok._allow_python_workflow
-        try:
-            for python_workflow in (True, False):
-                kh_tok._allow_python_workflow = python_workflow
-                path = "python" if python_workflow else "tf"
-                for text in corpus:
-                    hf_ids = hf_tok.encode(text, add_special_tokens=False).ids
-                    kh_ids = ops.convert_to_numpy(kh_tok(text)).tolist()
-                    if not python_workflow and text in tf_known_misses:
-                        self.assertNotEqual(
-                            hf_ids, kh_ids, f"[{path}] now matches {text!r}"
-                        )
-                        continue
-                    self.assertEqual(
-                        hf_ids, kh_ids, f"[{path}] mismatch on {text!r}"
-                    )
-        finally:
-            kh_tok._allow_python_workflow = saved_flag
+        kh_tok._allow_python_workflow = python_workflow
+        path = "python" if python_workflow else "tf"
+        for text in corpus:
+            hf_ids = hf_tok.encode(text, add_special_tokens=False).ids
+            kh_ids = ops.convert_to_numpy(kh_tok(text)).tolist()
+            if not python_workflow and text in tf_known_misses:
+                self.assertNotEqual(
+                    hf_ids, kh_ids, f"[{path}] now matches {text!r}"
+                )
+                continue
+            self.assertEqual(hf_ids, kh_ids, f"[{path}] mismatch on {text!r}")
+
+    @pytest.mark.large
+    def test_hf_tokenizer_parity(self):
+        self._assert_hf_tokenizer_parity(python_workflow=True)
+
+    @pytest.mark.large
+    @pytest.mark.requires_tf
+    def test_hf_tokenizer_parity_tf(self):
+        self._assert_hf_tokenizer_parity(python_workflow=False)
 
     @pytest.mark.large
     def test_from_preset(self):
