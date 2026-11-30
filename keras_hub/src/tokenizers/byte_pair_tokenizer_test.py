@@ -267,3 +267,11 @@ class BytePairTokenizerPreSplitTest(TestCase):
         tokenizer = BytePairTokenizer(vocabulary=vocab, merges=merges)
         self.assertAllEqual(tokenizer("a  b"), [0, 2, 4])
         self.assertAllEqual(tokenizer("a b"), [0, 4])
+
+    def test_digits_are_not_grouped(self):
+        # Digit runs are kept together (GPT-2 pre-tokenization), so the
+        # merges can build the 4-digit token.
+        vocab = {"1": 0, "2": 1, "3": 2, "4": 3, "12": 4, "123": 5, "1234": 6}
+        merges = ["1 2", "12 3", "123 4"]
+        tokenizer = BytePairTokenizer(vocabulary=vocab, merges=merges)
+        self.assertAllEqual(tokenizer("1234"), [6])

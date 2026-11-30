@@ -55,6 +55,13 @@ SPLIT_PATTERN_1 = SPLIT_PATTERN_1.replace(
 # SPLIT_PATTERN_2 = rf"""[\s६{SPECIAL_WHITESPACES}]$"""
 SPLIT_PATTERN_2 = rf"""[ \t\r\f\v६{SPECIAL_WHITESPACES}]$"""
 
+# GPT-2's pre-tokenization pattern, used with `tokenizers` (which supports
+# lookahead). This matches the pattern emulated by `SPLIT_PATTERN_1`.
+SPLIT_PATTERN_GPT2_TOKENIZERS = (
+    r"'s|'t|'re|'ve|'m|'ll|'d"
+    r"| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+)
+
 # From Llama3's tokenizer implementation.
 SPLIT_PATTERN_TOKENIZERS = (
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| "
@@ -289,6 +296,10 @@ class BytePairTokenizer(tokenizer.Tokenizer):
     ['butterfly']
     """
 
+    # Pre-tokenization regex used on the `tokenizers` path (without
+    # `tensorflow_text`). Subclasses for other model families can override it.
+    _tokenizers_split_pattern = SPLIT_PATTERN_GPT2_TOKENIZERS
+
     def __init__(
         self,
         vocabulary=None,
@@ -408,11 +419,11 @@ class BytePairTokenizer(tokenizer.Tokenizer):
         )
         if self.unsplittable_tokens:
             self._tokenizer.add_special_tokens(self.unsplittable_tokens)
-        # Ensure the implementation matches Llama3's tokenizer behavior.
+        # Pre-split with the pattern of the model family, as on the TF path.
         self._tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
             [
                 pre_tokenizers.Split(
-                    pattern=tokenizers.Regex(SPLIT_PATTERN_TOKENIZERS),
+                    pattern=tokenizers.Regex(self._tokenizers_split_pattern),
                     behavior="isolated",
                 ),
                 pre_tokenizers.ByteLevel(
