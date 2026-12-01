@@ -16,9 +16,11 @@ class DiagonalGaussianDistributionSamplerTest(TestCase):
             expected_num_non_trainable_variables=1,
         )
 
-    def test_method_is_serialized(self):
-        layer = DiagonalGaussianDistributionSampler(method="sample")
-        revived = DiagonalGaussianDistributionSampler.from_config(
-            layer.get_config()
+    def test_layer_basics_with_sample_method(self):
+        self.run_layer_test(
+            cls=DiagonalGaussianDistributionSampler,
+            init_kwargs={"method": "sample"},
+            input_data=ops.ones((2, 4, 4, 8)),
+            expected_output_shape=(2, 4, 4, 4),
+            expected_num_non_trainable_variables=1,
         )
-        self.assertEqual(revived.method, "sample")
