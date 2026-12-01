@@ -4,6 +4,7 @@ from keras import ops
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.flux2.flux2_backbone import Flux2Backbone
+from keras_hub.src.models.flux2.flux2_backbone import vae_downsampling_factor
 from keras_hub.src.models.flux2.flux2_scheduler import Flux2FlowMatchScheduler
 from keras_hub.src.models.flux2.flux2_text_to_image_preprocessor import (
     Flux2TextToImagePreprocessor,
@@ -86,32 +87,32 @@ class Flux2TextToImage(TextToImage):
 
     1. `Flux2TextToImagePreprocessor` wraps the prompt in the Qwen3 chat
        template and tokenizes it to 512 tokens.
-    2. The Qwen3 `text_encoder` runs up to its deepest requested layer, and
-       the Hugging Face `hidden_states` listed in `text_encoder_layers` (by
-       default `(9, 18, 27)`: the outputs of the 9th, 18th and 27th decoder
-       blocks) are concatenated along the feature axis: `3 * 2560 = 7680`
-       features for klein 4B.
+    2. The backbone's Qwen3 `text_encoder` runs up to its deepest requested
+       layer, and the Hugging Face `hidden_states` listed in
+       `text_encoder_layers` (by default `(9, 18, 27)`: the outputs of the
+       9th, 18th and 27th decoder blocks) are concatenated along the feature
+       axis: `3 * 2560 = 7680` features for klein 4B.
     3. Starting from Gaussian noise in the transformer's latent space, the
        `Flux2Backbone` velocity is integrated with Euler steps over the
        FLUX.2 flow-matching schedule (`Flux2FlowMatchScheduler`).
-    4. `Flux2VAE` decodes the latents to an image.
+    4. The backbone's `vae` decodes the latents to an image.
 
-    FLUX.2 [klein] is step-distilled (`is_distilled=True`): 4 steps, no
-    classifier-free guidance, and no negative prompts. The non-distilled
-    "base" variants use classifier-free guidance with negative prompts
-    (`is_distilled=False`).
+    The text encoder and the VAE are part of the `Flux2Backbone`, as for
+    Stable Diffusion 3, and must be set on it.
+
+    FLUX.2 [klein] is step-distilled (the backbone's `is_distilled=True`): 4
+    steps, no classifier-free guidance, and no negative prompts. The
+    non-distilled "base" variants use classifier-free guidance with negative
+    prompts (`is_distilled=False`).
 
     Args:
-        backbone: A `keras_hub.models.Flux2Backbone` instance.
+        backbone: A `keras_hub.models.Flux2Backbone` instance with a
+            `text_encoder` and a `vae`.
         preprocessor: A `keras_hub.models.Flux2TextToImagePreprocessor`
             instance.
-        text_encoder: A `keras_hub.models.Qwen3Backbone` instance.
-        vae: A `Flux2VAE` instance.
         text_encoder_layers: tuple of ints. The text encoder layers whose
             outputs are concatenated, as Hugging Face `hidden_states` indices
             (`0` is the embedding output). Defaults to `(9, 18, 27)`.
-        is_distilled: bool. Whether the model is step-distilled (no
-            classifier-free guidance). Defaults to `True`.
 
     The generated image size is the backbone's `image_shape`. Its height
     and width must be divisible by the VAE downsampling factor times the
@@ -136,10 +137,7 @@ class Flux2TextToImage(TextToImage):
         self,
         backbone,
         preprocessor,
-        text_encoder,
-        vae,
         text_encoder_layers=(9, 18, 27),
-        is_distilled=True,
         **kwargs,
     ):
         text_encoder_layers = tuple(int(i) for i in text_encoder_layers)
@@ -149,6 +147,15 @@ class Flux2TextToImage(TextToImage):
                 "guidance embedding. Received a backbone with "
                 "`guidance_embed=True` (FLUX.2 [dev])."
             )
+        for name in ("text_encoder", "vae"):
+            if getattr(backbone, name, None) is None:
+                raise ValueError(
+                    f"`Flux2TextToImage` needs the backbone's `{name}`, but "
+                    f"the backbone has `{name}=None`. Pass a `{name}` to "
+                    "`Flux2Backbone`."
+                )
+        text_encoder = backbone.text_encoder
+        vae = backbone.vae
         if not text_encoder_layers or not all(
             0 <= i <= text_encoder.num_layers for i in text_encoder_layers
         ):
@@ -164,30 +171,21 @@ class Flux2TextToImage(TextToImage):
                 f"features, but {len(text_encoder_layers)} text encoder layers "
                 f"of width {text_encoder.hidden_dim} give {text_dim}."
             )
-        latent_channels = vae.latent_channels * vae.patch_size**2
-        if backbone.input_channels != latent_channels:
-            raise ValueError(
-                f"The backbone expects {backbone.input_channels} latent "
-                f"channels, but the VAE produces {latent_channels}."
-            )
-        image_shape = backbone.image_shape
-        factor = 2 ** (len(vae.decoder_num_filters) - 1) * vae.patch_size
-        height, width = int(image_shape[0]), int(image_shape[1])
-        if height % factor != 0 or width % factor != 0:
-            raise ValueError(
-                f"The backbone's `image_shape` height and width must be "
-                f"divisible by {factor}. Received: image_shape={image_shape}"
-            )
-        latent_height, latent_width = height // factor, width // factor
-        self._latent_shape = (latent_height, latent_width, latent_channels)
+        # `Flux2Backbone` checks the VAE against its latent channels and
+        # `image_shape`.
+        factor = vae_downsampling_factor(vae)
+        latent_height = int(backbone.image_shape[0]) // factor
+        latent_width = int(backbone.image_shape[1]) // factor
+        self._latent_shape = (
+            latent_height,
+            latent_width,
+            backbone.input_channels,
+        )
         self.text_encoder_layers = text_encoder_layers
-        self.is_distilled = bool(is_distilled)
 
         # === Layers ===
         self.backbone = backbone
         self.preprocessor = preprocessor
-        self.text_encoder = text_encoder
-        self.vae = vae
         self.position_ids = Flux2PositionIds(
             latent_height, latent_width, dtype="float32", name="position_ids"
         )
@@ -257,6 +255,21 @@ class Flux2TextToImage(TextToImage):
     def image_shape(self):
         """The `(height, width, 3)` shape of the generated images."""
         return tuple(self.backbone.image_shape)
+
+    @property
+    def text_encoder(self):
+        """The backbone's Qwen3 text encoder."""
+        return self.backbone.text_encoder
+
+    @property
+    def vae(self):
+        """The backbone's `Flux2VAE`."""
+        return self.backbone.vae
+
+    @property
+    def is_distilled(self):
+        """Whether the backbone is step-distilled (no CFG)."""
+        return self.backbone.is_distilled
 
     @property
     def latent_shape(self):
@@ -411,10 +424,13 @@ class Flux2TextToImage(TextToImage):
         """Generate images from prompts.
 
         Args:
-            inputs: A string, a list of strings, or (for non-distilled
-                models) a dict with `"prompts"` and `"negative_prompts"`.
-                Step-distilled models do not use classifier-free guidance,
-                so passing `"negative_prompts"` to one is an error.
+            inputs: A string, a list of strings, or a dict with
+                `"prompts"`: strings, or pre-tokenized inputs when
+                `preprocessor=None`. Any model accepts a dict with
+                `"prompts"`. Only non-distilled models also accept
+                `"negative_prompts"`: step-distilled models do not use
+                classifier-free guidance, so passing `"negative_prompts"` to
+                one is an error.
             num_steps: int. Defaults to `4` for step-distilled models and
                 `50` otherwise.
             guidance_scale: float. The classifier-free guidance scale.
@@ -450,20 +466,5 @@ class Flux2TextToImage(TextToImage):
 
     def get_config(self):
         config = super().get_config()
-        config.update(
-            {
-                "text_encoder": layers.serialize(self.text_encoder),
-                "vae": layers.serialize(self.vae),
-                "text_encoder_layers": list(self.text_encoder_layers),
-                "is_distilled": self.is_distilled,
-            }
-        )
+        config.update({"text_encoder_layers": list(self.text_encoder_layers)})
         return config
-
-    @classmethod
-    def from_config(cls, config):
-        config = config.copy()
-        for key in ("text_encoder", "vae"):
-            if key in config and isinstance(config[key], dict):
-                config[key] = layers.deserialize(config[key])
-        return super().from_config(config)

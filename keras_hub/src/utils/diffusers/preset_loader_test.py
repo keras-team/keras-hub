@@ -22,6 +22,7 @@ from keras_hub.src.utils.diffusers.convert_flux2_test import (
 from keras_hub.src.utils.diffusers.preset_loader import (
     DiffusersSafetensorLoader,
 )
+from keras_hub.src.utils.transformers import safetensor_utils
 
 FLUX_TRANSFORMER_CONFIG = {
     "_class_name": "FluxTransformer2DModel",
@@ -206,6 +207,15 @@ class DiffusersSafetensorLoaderTest(TestCase):
         with self.assertRaisesRegex(FileNotFoundError, "`vae/`"):
             DiffusersSafetensorLoader(self.preset_dir, "vae")
 
+    def test_missing_safetensors_raises_before_download(self):
+        with mock.patch.object(safetensor_utils, "safetensors", None):
+            with mock.patch.object(
+                preset_utils, "get_file", wraps=preset_utils.get_file
+            ) as get_file:
+                with self.assertRaisesRegex(ImportError, "safetensors"):
+                    DiffusersSafetensorLoader(self.preset_dir, "transformer")
+        get_file.assert_not_called()
+
 
 class DiffusersPresetLoaderTest(TestCase):
     def test_unet_pipeline_raises(self):
@@ -274,12 +284,21 @@ class DiffusersPresetLoaderTest(TestCase):
                 # `get_temp_dir()` is the same for the whole test.
                 preset_dir = os.path.join(self.get_temp_dir(), f"repo_{i}")
                 write_flux2_repo(preset_dir, model_index)
+                # The backbone loads without a text encoder ...
+                backbone = Flux2Backbone.from_preset(
+                    preset_dir, load_weights=False, image_shape=(32, 32, 3)
+                )
+                self.assertIsNone(backbone.text_encoder)
+                self.assertIsInstance(backbone.vae, Flux2VAE)
+                # ... but the task needs one.
                 with self.assertRaisesRegex(
-                    ValueError,
-                    "`Qwen3ForCausalLM` as the `text_encoder`.*"
-                    "no `text_encoder` component",
+                    ValueError, "needs the backbone's `text_encoder`"
                 ):
-                    Flux2TextToImage.from_preset(preset_dir, load_weights=False)
+                    Flux2TextToImage.from_preset(
+                        preset_dir,
+                        load_weights=False,
+                        image_shape=(32, 32, 3),
+                    )
 
     def test_wrong_component_class_raises(self):
         preset_dir = self.get_temp_dir()
@@ -313,18 +332,37 @@ class DiffusersPresetLoaderTest(TestCase):
         preset_dir = self.get_temp_dir()
         write_flux2_repo(preset_dir, FLUX2_MODEL_INDEX)
         vae = Flux2VAE(**convert_flux2.convert_vae_config(FLUX2_VAE_CONFIG))
-        text_to_image = Flux2TextToImage.from_preset(
+        backbone = Flux2Backbone.from_preset(
             preset_dir,
             load_weights=False,
             image_shape=(32, 32, 3),
             is_distilled=False,
             vae=vae,
         )
-        self.assertFalse(text_to_image.is_distilled)
-        self.assertIs(text_to_image.vae, vae)
+        self.assertFalse(backbone.is_distilled)
+        self.assertIs(backbone.vae, vae)
+
+    def test_components_are_part_of_the_backbone(self):
+        preset_dir = self.get_temp_dir()
+        write_flux2_repo(preset_dir, FLUX2_MODEL_INDEX)
+        backbone = Flux2Backbone.from_preset(
+            preset_dir,
+            load_weights=False,
+            image_shape=(32, 32, 3),
+            dtype="bfloat16",
+        )
+        self.assertIsInstance(backbone.text_encoder, Qwen3Backbone)
+        self.assertIsInstance(backbone.vae, Flux2VAE)
+        # `from_preset(..., dtype=...)` reaches the components.
+        self.assertEqual(backbone.text_encoder.dtype_policy.name, "bfloat16")
+        self.assertEqual(backbone.vae.dtype_policy.name, "bfloat16")
+        weight_ids = set(id(weight) for weight in backbone.weights)
+        for model in (backbone.text_encoder, backbone.vae):
+            for weight in model.weights:
+                self.assertIn(id(weight), weight_ids)
 
     def test_converter_without_hooks_only_loads_the_backbone(self):
-        # `convert_flux` defines neither `load_task_config` nor
+        # `convert_flux` defines neither `load_components` nor
         # `convert_tokenizer`.
         preset_dir = self.get_temp_dir()
         write_json(

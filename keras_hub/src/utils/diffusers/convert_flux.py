@@ -63,10 +63,20 @@ class CheckedLoader:
         variable.assign(np.asarray(value).astype(variable.dtype))
         self.assigned[id(variable)] += 1
 
-    def check_complete(self, model, ignore=()):
-        """Fail unless the mapping was complete and one-to-one."""
-        never = [w.path for w in model.weights if id(w) not in self.assigned]
-        twice = [w.path for w in model.weights if self.assigned[id(w)] > 1]
+    def check_complete(self, model, ignore=(), exclude=()):
+        """Fail unless the mapping was complete and one-to-one.
+
+        Args:
+            model: The Keras model the checkpoint was loaded into.
+            ignore: Checkpoint tensor names that need not be read.
+            exclude: Sub-models of `model` whose weights this checkpoint
+                does not hold, e.g. the components a `Flux2Backbone` loads
+                from other folders.
+        """
+        excluded = {id(w) for sub_model in exclude for w in sub_model.weights}
+        weights = [w for w in model.weights if id(w) not in excluded]
+        never = [w.path for w in weights if id(w) not in self.assigned]
+        twice = [w.path for w in weights if self.assigned[id(w)] > 1]
         unused = sorted(self.keys - self.read - set(ignore))
         problems = []
         if never:

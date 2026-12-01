@@ -6,9 +6,10 @@ presets = {
             "description": (
                 "FLUX.2 [klein] 4B rectified flow transformer for "
                 "text-to-image generation and image editing, step-distilled "
-                "for 4-step sampling. Conditioned on Qwen3-4B hidden states."
+                "for 4-step sampling, with its Qwen3-4B text encoder and "
+                "VAE."
             ),
-            "params": 3875544576,
+            "params": 7982059043,
             "path": "flux2",
             "model_card": (
                 "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B"

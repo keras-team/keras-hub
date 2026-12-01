@@ -3,8 +3,9 @@
 This script builds a KerasHub `Flux2TextToImage` from the diffusers repo with
 the library converters (`from_preset("hf://...")` runs `convert_flux2.py` for
 the transformer and the VAE, and `convert_qwen3.py` for the text encoder and
-the tokenizer), checks it against diffusers' `Flux2KleinPipeline` starting
-from a raw prompt, and saves it as a KerasHub preset.
+the tokenizer; the text encoder and the VAE are part of the `Flux2Backbone`),
+checks it against diffusers' `Flux2KleinPipeline` starting from a raw prompt,
+and saves it as a KerasHub preset.
 
 Setup (from the root of a keras-hub checkout):
 ```shell
@@ -110,18 +111,44 @@ def reference_outputs(hf_id, dtype):
         "embeddings": embeddings[0].float().numpy(),
         # Quantized as `Flux2TextToImage.generate()` does.
         "image": np.round(np.clip(image, 0, 1) * 255).astype("uint8"),
-        "num_params": sum(p.numel() for p in pipe.transformer.parameters()),
+        "num_params": {
+            name: sum(p.numel() for p in getattr(pipe, name).parameters())
+            for name in ("transformer", "text_encoder", "vae")
+        },
     }
+    # `AutoencoderKLFlux2.bn` keeps its running statistics as buffers, which
+    # `Flux2VAE` holds as (non-trainable) weights.
+    outputs["num_params"]["vae"] += sum(
+        buffer.numel()
+        for name, buffer in pipe.vae.named_buffers()
+        if not name.endswith("num_batches_tracked")
+    )
     del pipe
     gc.collect()
     return outputs
 
 
 def check_parameter_count(keras_model, reference):
-    keras_params = keras_model.backbone.count_params()
-    print(f"diffusers transformer params: {reference['num_params']:>14,}")
-    print(f"KerasHub backbone params:     {keras_params:>14,}")
-    return keras_params == reference["num_params"]
+    """Compare each component the backbone holds with its diffusers model."""
+    backbone = keras_model.backbone
+    components = {
+        "text_encoder": backbone.text_encoder,
+        "vae": backbone.vae,
+    }
+    component_params = {
+        name: model.count_params() for name, model in components.items()
+    }
+    keras_params = {
+        "transformer": backbone.count_params() - sum(component_params.values()),
+        **component_params,
+    }
+    passed = True
+    for name, expected in reference["num_params"].items():
+        actual = keras_params[name]
+        print(f"{name:>12}: diffusers {expected:>14,}  KerasHub {actual:>14,}")
+        passed = passed and actual == expected
+    print(f"{'total':>12}: KerasHub backbone {backbone.count_params():>14,}")
+    return passed
 
 
 def check_tokenizer(keras_model, reference):

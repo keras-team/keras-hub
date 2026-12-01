@@ -5,6 +5,7 @@ from keras_hub.src.utils.diffusers import convert_flux2
 from keras_hub.src.utils.preset_utils import PresetLoader
 from keras_hub.src.utils.preset_utils import check_file_exists
 from keras_hub.src.utils.preset_utils import load_json
+from keras_hub.src.utils.transformers import safetensor_utils
 from keras_hub.src.utils.transformers.safetensor_utils import SafetensorLoader
 
 
@@ -28,6 +29,12 @@ class DiffusersSafetensorLoader(SafetensorLoader):
     """
 
     def __init__(self, preset, subfolder):
+        # Fail before `check_file_exists`, which downloads `hf://` files.
+        if safetensor_utils.safetensors is None:
+            raise ImportError(
+                "Loading a diffusers pipeline requires the safetensors "
+                "package. Please install with `pip install safetensors`."
+            )
         for name in ("diffusion_pytorch_model", "model"):
             config_file = f"{subfolder}/{name}.safetensors.index.json"
             if check_file_exists(preset, config_file):
@@ -64,15 +71,14 @@ class DiffusersPresetLoader(PresetLoader):
 
     - `backbone_cls`, `convert_backbone_config(transformer_config)` and
       `convert_weights(backbone, loader)` load the backbone.
-    - `load_task_config(loader, load_weights, **kwargs)`, if defined, returns
-      the task kwargs other than the backbone and the preprocessor, such as
-      the other pipeline components. It receives this loader to build them
-      with `load_component_config()` and `load_component_weights()`, and the
-      `from_preset()` kwargs, which take precedence over what it returns.
+    - `load_components(loader, load_weights, **kwargs)`, if defined, returns
+      the backbone kwargs that do not come from the transformer, such as the
+      other pipeline components the backbone holds. It receives this loader
+      to build them with `load_component_config()` and
+      `load_component_weights()`, and the `from_preset()` kwargs, which take
+      precedence over what it returns.
     - `convert_tokenizer(cls, preset, **kwargs)`, if defined, loads the
-      tokenizer.
-
-    Without the last two, only the backbone can be loaded.
+      tokenizer. Without it, only the backbone can be loaded.
     """
 
     def __init__(self, preset, config):
@@ -113,6 +119,10 @@ class DiffusersPresetLoader(PresetLoader):
         if isinstance(entry, (list, tuple)) and len(entry) == 2:
             return entry[1]
         return None
+
+    def has_component(self, name):
+        """Whether `model_index.json` lists the component `name`."""
+        return self._component_class(name) is not None
 
     def _check_component(self, name, expected_class):
         class_name = self._component_class(name)
@@ -169,6 +179,10 @@ class DiffusersPresetLoader(PresetLoader):
         keras_config = self.converter.convert_backbone_config(
             self.transformer_config
         )
+        if hasattr(self.converter, "load_components"):
+            keras_config.update(
+                self.converter.load_components(self, load_weights, **kwargs)
+            )
         backbone = cls(**{**keras_config, **kwargs})
         if load_weights:
             self.load_component_weights(
@@ -177,11 +191,9 @@ class DiffusersPresetLoader(PresetLoader):
         return backbone
 
     def load_task(self, cls, load_weights, load_task_weights, **kwargs):
-        self._check_converter_has("load_task_config", cls)
-        task_config = self.converter.load_task_config(
-            self, load_weights, **kwargs
-        )
-        kwargs = {**task_config, **kwargs}
+        # A task needs at least the tokenizer, so fail before the backbone
+        # is loaded (and its weights downloaded) if it cannot be built.
+        self._check_converter_has("convert_tokenizer", cls)
         return super().load_task(cls, load_weights, load_task_weights, **kwargs)
 
     def load_tokenizer(self, cls, config_file=None, **kwargs):

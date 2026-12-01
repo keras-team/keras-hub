@@ -8,6 +8,36 @@ from keras_hub.src.models.flux.flux_maths import rope
 from keras_hub.src.utils.keras_utils import gelu_approximate
 
 
+def standardize_latent_shape(latent_shape, input_channels):
+    """Default `latent_shape` to `(None, input_channels)` and validate it.
+
+    Shared by `FluxBackbone` and `Flux2Backbone`, whose `image` input is a
+    sequence of packed latent tokens with `input_channels` features each.
+
+    Args:
+        latent_shape: tuple or `None`. The shape of the packed latent tokens,
+            excluding the batch axis.
+        input_channels: int. The number of features of each latent token.
+
+    Returns:
+        The latent shape as a tuple.
+
+    Raises:
+        ValueError: If the last axis of `latent_shape` is not
+            `input_channels`.
+    """
+    if latent_shape is None:
+        return (None, input_channels)
+    latent_shape = tuple(latent_shape)
+    if latent_shape[-1] != input_channels:
+        raise ValueError(
+            "The last axis of `latent_shape` must equal `input_channels`. "
+            f"Received: latent_shape={latent_shape}, "
+            f"input_channels={input_channels}"
+        )
+    return latent_shape
+
+
 class StripTextTokens(layers.Layer):
     """Drop the leading text tokens from a fused `[text, image]` sequence.
 
@@ -137,6 +167,9 @@ class MLPEmbedder(keras.layers.Layer):
         x = self.input_layer(x)
         x = self.silu(x)
         return self.output_layer(x)
+
+    def compute_output_shape(self, input_shape):
+        return (*input_shape[:-1], self.hidden_dim)
 
     def get_config(self):
         config = super().get_config()
@@ -691,6 +724,12 @@ class LastLayer(keras.layers.Layer):
         x = (1 + scale[:, None, :]) * self.norm_final(x) + shift[:, None, :]
         x = self.linear(x)
         return x
+
+    def compute_output_shape(self, x_shape, modulation_encoding_shape):
+        return (
+            *x_shape[:-1],
+            self.patch_size * self.patch_size * self.output_channels,
+        )
 
     def get_config(self):
         config = super().get_config()

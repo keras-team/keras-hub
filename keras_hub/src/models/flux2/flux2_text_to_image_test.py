@@ -61,8 +61,6 @@ class Flux2TextToImageTest(TestCase):
         self.init_kwargs = {
             "backbone": self.backbone,
             "preprocessor": self.preprocessor,
-            "text_encoder": self.text_encoder,
-            "vae": self.vae,
             # Two hidden states of width 16 give the backbone's 32 features.
             "text_encoder_layers": (1, 2),
         }
@@ -86,6 +84,8 @@ class Flux2TextToImageTest(TestCase):
             "latent_shape": (None, 16),
             "text_shape": (None, 32),
             "image_shape": (32, 32, 3),
+            "text_encoder": self.text_encoder,
+            "vae": self.vae,
         }
         config.update(kwargs)
         return Flux2Backbone(**config)
@@ -129,7 +129,12 @@ class Flux2TextToImageTest(TestCase):
             )
 
     def test_generate_with_negative_prompts(self):
-        text_to_image = Flux2TextToImage(**self.init_kwargs, is_distilled=False)
+        text_to_image = Flux2TextToImage(
+            **{
+                **self.init_kwargs,
+                "backbone": self.make_backbone(is_distilled=False),
+            }
+        )
         self.assertTrue(text_to_image.support_negative_prompts)
         seed = 42
         prompts = ["airplane"]
@@ -248,7 +253,10 @@ class Flux2TextToImageTest(TestCase):
         token_ids = np.where(padding_mask == 1, token_ids, 0).astype("int32")
 
         text_to_image = Flux2TextToImage(
-            **{**self.init_kwargs, "text_encoder": text_encoder}
+            **{
+                **self.init_kwargs,
+                "backbone": self.make_backbone(text_encoder=text_encoder),
+            }
         )
         positive, _ = text_to_image.encode_text_step(
             {"token_ids": token_ids, "padding_mask": padding_mask}
@@ -280,22 +288,16 @@ class Flux2TextToImageTest(TestCase):
             Flux2TextToImage(
                 **{**self.init_kwargs, "text_encoder_layers": (1,)}
             )
-        with self.assertRaisesRegex(ValueError, "latent channels"):
-            Flux2TextToImage(
-                **{
-                    **self.init_kwargs,
-                    "backbone": self.make_backbone(
-                        input_channels=32, latent_shape=(None, 32)
-                    ),
-                }
-            )
-        with self.assertRaisesRegex(ValueError, "divisible"):
-            Flux2TextToImage(
-                **{
-                    **self.init_kwargs,
-                    "backbone": self.make_backbone(image_shape=(30, 32, 3)),
-                }
-            )
+        for name in ("text_encoder", "vae"):
+            with self.assertRaisesRegex(
+                ValueError, f"needs the backbone's `{name}`"
+            ):
+                Flux2TextToImage(
+                    **{
+                        **self.init_kwargs,
+                        "backbone": self.make_backbone(**{name: None}),
+                    }
+                )
 
     def test_serialization(self):
         self.run_serialization_test(Flux2TextToImage(**self.init_kwargs))

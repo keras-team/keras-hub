@@ -1,5 +1,4 @@
 import keras
-
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.flux.flux_layers import DoubleStreamBlock
@@ -8,6 +7,7 @@ from keras_hub.src.models.flux.flux_layers import LastLayer
 from keras_hub.src.models.flux.flux_layers import MLPEmbedder
 from keras_hub.src.models.flux.flux_layers import SingleStreamBlock
 from keras_hub.src.models.flux.flux_layers import StripTextTokens
+from keras_hub.src.models.flux.flux_layers import standardize_latent_shape
 from keras_hub.src.models.flux.flux_maths import TimestepEmbedding
 
 
@@ -91,14 +91,7 @@ class FluxBackbone(Backbone):
         dtype=None,
         **kwargs,
     ):
-        if latent_shape is None:
-            latent_shape = (None, input_channels)
-        if latent_shape[-1] != input_channels:
-            raise ValueError(
-                "The last axis of `latent_shape` must equal `input_channels`. "
-                f"Received: latent_shape={latent_shape}, "
-                f"input_channels={input_channels}"
-            )
+        latent_shape = standardize_latent_shape(latent_shape, input_channels)
 
         # === Layers ===
         self.positional_embedder = EmbedND(

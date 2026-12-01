@@ -1,16 +1,27 @@
 import keras
+from keras import layers
 from keras import ops
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.flux.flux_layers import EmbedND
 from keras_hub.src.models.flux.flux_layers import StripTextTokens
+from keras_hub.src.models.flux.flux_layers import standardize_latent_shape
 from keras_hub.src.models.flux.flux_maths import TimestepEmbedding
 from keras_hub.src.models.flux2.flux2_layers import Flux2DoubleStreamBlock
 from keras_hub.src.models.flux2.flux2_layers import Flux2LastLayer
 from keras_hub.src.models.flux2.flux2_layers import Flux2MLPEmbedder
 from keras_hub.src.models.flux2.flux2_layers import Flux2Modulation
 from keras_hub.src.models.flux2.flux2_layers import Flux2SingleStreamBlock
+
+
+def vae_downsampling_factor(vae):
+    """The image size divided by the transformer's latent grid size.
+
+    Every VAE stage but the last halves the resolution, and the latents are
+    then packed into `patch_size x patch_size` patches: `16` for FLUX.2.
+    """
+    return 2 ** (len(vae.decoder_num_filters) - 1) * vae.patch_size
 
 
 @keras_hub_export("keras_hub.models.Flux2Backbone")
@@ -36,8 +47,12 @@ class Flux2Backbone(Backbone):
     is the output of Qwen3-4B layers 9, 18 and 27, so `text_shape[-1]` is
     `3 * 2560 = 7680`.
 
-    This backbone covers the transformer only; the text encoder, the VAE and
-    the sampler are separate. Ported from
+    The functional graph of this backbone is the transformer only. As for
+    `keras_hub.models.StableDiffusion3Backbone`, the other models of the
+    pipeline, the Qwen3 `text_encoder` and the `vae`, are attached to the
+    backbone, so their weights are saved, sharded and loaded with it, and
+    `from_preset(..., dtype=...)` reaches them. They are used by
+    `keras_hub.models.Flux2TextToImage`; the sampler lives there. Ported from
     https://github.com/black-forest-labs/flux2.
 
     Args:
@@ -71,6 +86,18 @@ class Flux2Backbone(Backbone):
             tokens; as for Stable Diffusion 3, this is the generated image
             size, which `from_preset(..., image_shape=...)` overrides.
             Defaults to `(1024, 1024, 3)`.
+        text_encoder: optional `keras_hub.models.Qwen3Backbone`. The text
+            encoder whose hidden states condition the transformer. Required
+            by `keras_hub.models.Flux2TextToImage`. Defaults to `None`.
+        vae: optional `Flux2VAE`. The autoencoder between pixel space and
+            the transformer's latent space. Its latent channels times
+            `patch_size**2` must equal `input_channels`, and the height and
+            width of `image_shape` must be divisible by its downsampling
+            factor. Required by `keras_hub.models.Flux2TextToImage`.
+            Defaults to `None`.
+        is_distilled: bool. Whether the transformer is step-distilled (no
+            classifier-free guidance), as FLUX.2 [klein] is. Defaults to
+            `True`.
         dtype: string or `keras.mixed_precision.DTypePolicy`. The dtype to use
             for the model's computations and weights.
         **kwargs: other keyword arguments passed to `keras.Model`, including
@@ -140,6 +167,9 @@ class Flux2Backbone(Backbone):
         image_ids_shape=(None, 4),
         text_ids_shape=(None, 4),
         image_shape=(1024, 1024, 3),
+        text_encoder=None,
+        vae=None,
+        is_distilled=True,
         dtype=None,
         **kwargs,
     ):
@@ -155,14 +185,7 @@ class Flux2Backbone(Backbone):
                 f"(`hidden_size // num_heads` = {head_dim}). Received: "
                 f"axes_dim={axes_dim} (sum {sum(axes_dim)})"
             )
-        if latent_shape is None:
-            latent_shape = (None, input_channels)
-        if latent_shape[-1] != input_channels:
-            raise ValueError(
-                "The last axis of `latent_shape` must equal `input_channels`. "
-                f"Received: latent_shape={latent_shape}, "
-                f"input_channels={input_channels}"
-            )
+        latent_shape = standardize_latent_shape(latent_shape, input_channels)
         for name, shape in (
             ("image_ids_shape", image_ids_shape),
             ("text_ids_shape", text_ids_shape),
@@ -172,6 +195,23 @@ class Flux2Backbone(Backbone):
                     f"The last axis of `{name}` must equal "
                     f"`len(axes_dim)` = {len(axes_dim)}, one position per "
                     f"RoPE axis. Received: {name}={shape}"
+                )
+        image_shape = tuple(image_shape)
+        if vae is not None:
+            vae_channels = vae.latent_channels * vae.patch_size**2
+            if vae_channels != input_channels:
+                raise ValueError(
+                    f"The backbone expects {input_channels} latent channels, "
+                    f"but the VAE produces {vae_channels} "
+                    f"(`latent_channels * patch_size**2` = "
+                    f"{vae.latent_channels} * {vae.patch_size}**2)."
+                )
+            factor = vae_downsampling_factor(vae)
+            if image_shape[0] % factor != 0 or image_shape[1] % factor != 0:
+                raise ValueError(
+                    "The height and width of `image_shape` must be divisible "
+                    f"by the VAE downsampling factor, {factor}. Received: "
+                    f"image_shape={image_shape}"
                 )
 
         # === Layers ===
@@ -334,7 +374,13 @@ class Flux2Backbone(Backbone):
         self.text_shape = text_shape
         self.image_ids_shape = image_ids_shape
         self.text_ids_shape = text_ids_shape
-        self.image_shape = tuple(image_shape)
+        self.image_shape = image_shape
+        self.is_distilled = bool(is_distilled)
+        # Not part of the functional graph, which is the transformer only.
+        # Set after `super().__init__()` so that they are tracked on every
+        # backend: their weights are saved and loaded with the backbone.
+        self.text_encoder = text_encoder
+        self.vae = vae
 
     def get_config(self):
         config = super().get_config()
@@ -354,6 +400,42 @@ class Flux2Backbone(Backbone):
                 "image_ids_shape": self.image_ids_shape,
                 "text_ids_shape": self.text_ids_shape,
                 "image_shape": self.image_shape,
+                "text_encoder": (
+                    None
+                    if self.text_encoder is None
+                    else layers.serialize(self.text_encoder)
+                ),
+                "vae": None if self.vae is None else layers.serialize(self.vae),
+                "is_distilled": self.is_distilled,
             }
         )
         return config
+
+    @classmethod
+    def from_config(cls, config):
+        config = config.copy()
+        dtype = config.get("dtype")
+        if isinstance(dtype, dict):
+            dtype = keras.dtype_policies.get(dtype)
+        for key in ("text_encoder", "vae"):
+            component = config.get(key)
+            if not isinstance(component, dict):
+                continue
+            # `from_preset(..., dtype=...)` only sets the dtype of the
+            # backbone, so pass it on to the components. A quantized
+            # (`DTypePolicyMap`) dtype is specific to each model, so it is
+            # neither passed on nor overridden.
+            component = {**component, "config": dict(component["config"])}
+            component_dtype = component["config"].get("dtype")
+            is_policy_map = isinstance(
+                dtype, keras.dtype_policies.DTypePolicyMap
+            ) or (
+                isinstance(component_dtype, dict)
+                and "DTypePolicyMap" in component_dtype.get("class_name", "")
+            )
+            if dtype is not None and not is_policy_map:
+                component["config"]["dtype"] = keras.dtype_policies.serialize(
+                    keras.dtype_policies.get(dtype)
+                )
+            config[key] = layers.deserialize(component)
+        return super().from_config(config)

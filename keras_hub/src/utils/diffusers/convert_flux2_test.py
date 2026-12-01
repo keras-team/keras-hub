@@ -9,12 +9,26 @@ from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.flux2.flux2_backbone import Flux2Backbone
 from keras_hub.src.models.flux2.flux2_text_to_image import Flux2TextToImage
 from keras_hub.src.models.flux2.flux2_vae import Flux2VAE
+from keras_hub.src.models.qwen3.qwen3_backbone import Qwen3Backbone
 from keras_hub.src.models.text_to_image import TextToImage
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.diffusers import convert_flux2
 from keras_hub.src.utils.diffusers.preset_loader import (
     DiffusersSafetensorLoader,
 )
+from keras_hub.src.utils.keras_utils import running_on_gpu
+
+
+def transformer_tolerance():
+    # The diffusers reference runs in float32 on the CPU, while Keras uses
+    # reduced precision matmuls on the GPU.
+    return 5e-2 if running_on_gpu() else 1e-3
+
+
+def vae_tolerance():
+    # As `transformer_tolerance`, for the GPU's reduced precision convolutions.
+    return 1e-2 if running_on_gpu() else 1e-3
+
 
 # `black-forest-labs/FLUX.2-klein-4B/transformer/config.json`.
 KLEIN_4B_CONFIG = {
@@ -232,7 +246,8 @@ class ConvertFlux2WeightsTest(TestCase):
         transformer = save_tiny_transformer(preset_dir)
         backbone = Flux2Backbone.from_preset(preset_dir)
         actual, expected = run_both(backbone, transformer)
-        self.assertAllClose(actual, expected, atol=1e-3, rtol=1e-3)
+        tolerance = transformer_tolerance()
+        self.assertAllClose(actual, expected, atol=tolerance, rtol=tolerance)
 
     def test_guidance_embed(self):
         preset_dir = self.get_temp_dir()
@@ -240,7 +255,8 @@ class ConvertFlux2WeightsTest(TestCase):
         backbone = Flux2Backbone.from_preset(preset_dir)
         self.assertIn("guidance", backbone.input)
         actual, expected = run_both(backbone, transformer, guidance=True)
-        self.assertAllClose(actual, expected, atol=1e-3, rtol=1e-3)
+        tolerance = transformer_tolerance()
+        self.assertAllClose(actual, expected, atol=tolerance, rtol=tolerance)
 
     def test_bfloat16_checkpoint(self):
         # The released checkpoints are bfloat16.
@@ -252,7 +268,8 @@ class ConvertFlux2WeightsTest(TestCase):
         backbone = Flux2Backbone.from_preset(preset_dir)
         # The reference runs in float32 on the same bfloat16 values.
         actual, expected = run_both(backbone, transformer.float())
-        self.assertAllClose(actual, expected, atol=1e-3, rtol=1e-3)
+        tolerance = transformer_tolerance()
+        self.assertAllClose(actual, expected, atol=tolerance, rtol=tolerance)
 
     def test_class_detection(self):
         preset_dir = self.get_temp_dir()
@@ -344,7 +361,8 @@ class ConvertFlux2VAETest(TestCase):
             x = Flux2KleinPipeline._unpatchify_latents(x)
             expected = self.reference.decode(x, return_dict=False)[0]
         expected = expected.permute(0, 2, 3, 1).numpy()
-        self.assertAllClose(actual, expected, atol=1e-3, rtol=1e-3)
+        tolerance = vae_tolerance()
+        self.assertAllClose(actual, expected, atol=tolerance, rtol=tolerance)
 
     def test_encode_matches_diffusers(self):
         import torch
@@ -365,7 +383,8 @@ class ConvertFlux2VAETest(TestCase):
             )
             expected = (x - bn.running_mean.view(1, -1, 1, 1)) / std
         expected = expected.permute(0, 2, 3, 1).numpy()
-        self.assertAllClose(actual, expected, atol=1e-3, rtol=1e-3)
+        tolerance = vae_tolerance()
+        self.assertAllClose(actual, expected, atol=tolerance, rtol=tolerance)
 
 
 # Byte-level BPE vocabulary for the tiny tokenizer, and the chat template's
@@ -420,29 +439,64 @@ def save_tiny_text_encoder(preset_dir):
     model.save_pretrained(os.path.join(preset_dir, "text_encoder"))
 
 
+def save_tiny_klein_repo(preset_dir):
+    """Save a tiny `Flux2KleinPipeline` repo, with every component."""
+    # Three Qwen3 hidden states of width 16 give 48 text features.
+    save_tiny_transformer(preset_dir, joint_attention_dim=48)
+    save_tiny_vae(preset_dir)
+    save_tiny_text_encoder(preset_dir)
+    write_model_index(
+        preset_dir,
+        is_distilled=True,
+        scheduler=["diffusers", "FlowMatchEulerDiscreteScheduler"],
+        text_encoder=["transformers", "Qwen3ForCausalLM"],
+        tokenizer=["transformers", "Qwen2TokenizerFast"],
+        transformer=["diffusers", "Flux2Transformer2DModel"],
+        vae=["diffusers", "AutoencoderKLFlux2"],
+    )
+
+
 class ConvertFlux2PipelineTest(TestCase):
     def test_text_to_image_from_diffusers_repo(self):
         preset_dir = self.get_temp_dir()
-        # Three Qwen3 hidden states of width 16 give 48 text features.
-        save_tiny_transformer(preset_dir, joint_attention_dim=48)
-        save_tiny_vae(preset_dir)
-        save_tiny_text_encoder(preset_dir)
-        write_model_index(
-            preset_dir,
-            is_distilled=True,
-            scheduler=["diffusers", "FlowMatchEulerDiscreteScheduler"],
-            text_encoder=["transformers", "Qwen3ForCausalLM"],
-            tokenizer=["transformers", "Qwen2TokenizerFast"],
-            transformer=["diffusers", "Flux2Transformer2DModel"],
-            vae=["diffusers", "AutoencoderKLFlux2"],
-        )
+        save_tiny_klein_repo(preset_dir)
         for cls in (Flux2TextToImage, TextToImage):
             text_to_image = cls.from_preset(preset_dir, image_shape=(32, 32, 3))
             self.assertIsInstance(text_to_image, Flux2TextToImage)
             self.assertTrue(text_to_image.is_distilled)
             self.assertEqual(text_to_image.latent_shape, (None, 8, 8, 16))
+        # The text encoder and the VAE are part of the backbone, so the
+        # task has no weights of its own.
+        backbone = text_to_image.backbone
+        self.assertIsInstance(backbone.text_encoder, Qwen3Backbone)
+        self.assertIsInstance(backbone.vae, Flux2VAE)
+        self.assertIs(text_to_image.text_encoder, backbone.text_encoder)
+        self.assertIs(text_to_image.vae, backbone.vae)
+        self.assertFalse(text_to_image.has_task_weights())
         image = text_to_image.generate("airplane", num_steps=2, seed=0)
         self.assertEqual(image.shape, (32, 32, 3))
+
+        # Saved as a KerasHub preset, everything is in the backbone weights.
+        save_dir = os.path.join(self.get_temp_dir(), "saved")
+        text_to_image.save_to_preset(save_dir)
+        self.assertFalse(
+            os.path.exists(os.path.join(save_dir, "task.weights.h5"))
+        )
+        restored = Flux2TextToImage.from_preset(save_dir)
+        self.assertTrue(restored.is_distilled)
+        restored_image = restored.generate("airplane", num_steps=2, seed=0)
+        self.assertAllClose(image, restored_image)
+
+    def test_dtype_reaches_components(self):
+        preset_dir = self.get_temp_dir()
+        save_tiny_klein_repo(preset_dir)
+        backbone = Flux2Backbone.from_preset(
+            preset_dir, dtype="bfloat16", image_shape=(32, 32, 3)
+        )
+        for model in (backbone, backbone.text_encoder, backbone.vae):
+            self.assertEqual(model.dtype_policy.name, "bfloat16")
+            for weight in model.weights:
+                self.assertEqual(weight.dtype, "bfloat16")
 
     def test_flux1_repo_has_no_task(self):
         preset_dir = self.get_temp_dir()
@@ -451,7 +505,7 @@ class ConvertFlux2PipelineTest(TestCase):
         )
 
         save_tiny_flux(preset_dir)
-        # `convert_flux` defines no `load_task_config` hook.
+        # `convert_flux` defines no `convert_tokenizer` hook.
         with self.assertRaisesRegex(ValueError, "only load the backbone"):
             TextToImage.from_preset(preset_dir)
 

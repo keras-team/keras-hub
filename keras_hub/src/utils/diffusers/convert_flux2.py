@@ -6,9 +6,9 @@ through `DiffusersPresetLoader`. Only the key maps that differ from FLUX.1
 live here: the shared modulation projections, the fused single-block
 projection, the SwiGLU feed-forward layers, the missing biases and the VAE.
 
-The `load_task_config` and `convert_tokenizer` hooks load the rest of a
-`Flux2KleinPipeline` (the Qwen3 text encoder and tokenizer, and the VAE) for
-`Flux2TextToImage`.
+The `load_components` hook loads the rest of a `Flux2KleinPipeline` that
+`Flux2Backbone` holds (the Qwen3 text encoder and the VAE), and
+`convert_tokenizer` loads the tokenizer for `Flux2TextToImage`.
 """
 
 import functools
@@ -174,7 +174,15 @@ def convert_weights(backbone, loader):
         loader, backbone.final_layer.adaLN_modulation, "norm_out.linear"
     )
     port_dense(loader, backbone.final_layer.linear, "proj_out")
-    loader.check_complete(backbone)
+    # The text encoder and the VAE load from their own folders.
+    loader.check_complete(
+        backbone,
+        exclude=[
+            model
+            for model in (backbone.text_encoder, backbone.vae)
+            if model is not None
+        ],
+    )
 
 
 # === VAE (`AutoencoderKLFlux2`) ===
@@ -354,7 +362,9 @@ def _load_text_encoder(loader, load_weights, dtype):
     """Build the Qwen3 text encoder from the `text_encoder/` folder."""
     hf_config = loader.load_component_config("text_encoder", "Qwen3ForCausalLM")
     text_encoder = convert_qwen3.backbone_cls(
-        **convert_qwen3.convert_backbone_config(hf_config), dtype=dtype
+        **convert_qwen3.convert_backbone_config(hf_config),
+        dtype=dtype,
+        name="text_encoder",
     )
     if load_weights:
         loader.load_component_weights(
@@ -370,18 +380,19 @@ def _load_text_encoder(loader, load_weights, dtype):
 def _load_vae(loader, load_weights, dtype):
     """Build the VAE from the `vae/` folder."""
     hf_config = loader.load_component_config("vae", "AutoencoderKLFlux2")
-    vae = Flux2VAE(**convert_vae_config(hf_config), dtype=dtype)
+    vae = Flux2VAE(**convert_vae_config(hf_config), dtype=dtype, name="vae")
     if load_weights:
         loader.load_component_weights("vae", vae, convert_vae_weights)
     return vae
 
 
-def load_task_config(loader, load_weights, **kwargs):
-    """Load the `Flux2TextToImage` kwargs other than its backbone.
+def load_components(loader, load_weights, **kwargs):
+    """Load the `Flux2Backbone` kwargs that do not come from the transformer.
 
-    Called by `DiffusersPresetLoader.load_task`. The text encoder and the VAE
-    are built from their folders of the diffusers repo, unless they are
-    passed to `from_preset()`.
+    Called by `DiffusersPresetLoader.load_backbone`. The text encoder and the
+    VAE are built from their folders of the diffusers repo when its
+    `model_index.json` lists them, unless they are passed to `from_preset()`.
+    A repo without them gives a transformer-only backbone.
 
     Args:
         loader: The `DiffusersPresetLoader` of the repo.
@@ -389,17 +400,17 @@ def load_task_config(loader, load_weights, **kwargs):
         **kwargs: The kwargs passed to `from_preset()`.
     """
     dtype = kwargs.get("dtype")
-    task_config = {
+    components = {
         # `Flux2KleinPipeline` defaults to `is_distilled=False` too.
         "is_distilled": loader.config.get("is_distilled", False),
     }
-    if "text_encoder" not in kwargs:
-        task_config["text_encoder"] = _load_text_encoder(
+    if "text_encoder" not in kwargs and loader.has_component("text_encoder"):
+        components["text_encoder"] = _load_text_encoder(
             loader, load_weights, dtype
         )
-    if "vae" not in kwargs:
-        task_config["vae"] = _load_vae(loader, load_weights, dtype)
-    return task_config
+    if "vae" not in kwargs and loader.has_component("vae"):
+        components["vae"] = _load_vae(loader, load_weights, dtype)
+    return components
 
 
 def convert_tokenizer(cls, preset, **kwargs):

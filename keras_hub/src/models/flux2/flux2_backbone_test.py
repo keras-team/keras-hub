@@ -3,6 +3,8 @@ from keras import backend
 from keras import ops
 
 from keras_hub.src.models.flux2.flux2_backbone import Flux2Backbone
+from keras_hub.src.models.flux2.flux2_vae import Flux2VAE
+from keras_hub.src.models.qwen3.qwen3_backbone import Qwen3Backbone
 from keras_hub.src.tests.test_case import TestCase
 
 
@@ -86,6 +88,92 @@ class Flux2BackboneTest(TestCase):
     def test_rejects_ids_axes_mismatch(self):
         with self.assertRaisesRegex(ValueError, "image_ids_shape"):
             Flux2Backbone(**{**self.init_kwargs, "image_ids_shape": (12, 3)})
+
+    def make_components(self):
+        text_encoder = Qwen3Backbone(
+            vocabulary_size=32,
+            num_layers=2,
+            num_query_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            hidden_dim=16,
+            intermediate_dim=32,
+            name="text_encoder",
+        )
+        # 4 latent channels in 2x2 patches give the 16 `input_channels`.
+        vae = Flux2VAE(
+            [32, 32], [1, 1], [32, 32], [1, 1], latent_channels=4, name="vae"
+        )
+        return text_encoder, vae
+
+    def test_components(self):
+        text_encoder, vae = self.make_components()
+        init_kwargs = {
+            **self.init_kwargs,
+            "image_shape": (32, 32, 3),
+            "text_encoder": text_encoder,
+            "vae": vae,
+            "is_distilled": False,
+        }
+        backbone = Flux2Backbone(**init_kwargs)
+        self.assertIs(backbone.text_encoder, text_encoder)
+        self.assertIs(backbone.vae, vae)
+        self.assertFalse(backbone.is_distilled)
+        # Their weights are the backbone's: saved, sharded and counted with
+        # it. The functional graph is still the transformer only.
+        bare = Flux2Backbone(**self.init_kwargs)
+        self.assertEqual(
+            backbone.count_params(),
+            bare.count_params()
+            + text_encoder.count_params()
+            + vae.count_params(),
+        )
+        output = backbone(self.input_data)
+        self.assertEqual(tuple(ops.shape(output)), (2, 12, 16))
+
+        # Serialized with the backbone, and `dtype` reaches them.
+        self.run_serialization_test(backbone)
+        config = backbone.get_config()
+        restored = Flux2Backbone.from_config({**config, "dtype": "bfloat16"})
+        self.assertIsInstance(restored.text_encoder, Qwen3Backbone)
+        self.assertIsInstance(restored.vae, Flux2VAE)
+        self.assertFalse(restored.is_distilled)
+        for model in (restored, restored.text_encoder, restored.vae):
+            self.assertEqual(model.dtype_policy.name, "bfloat16")
+
+    def test_components_saved_to_preset(self):
+        text_encoder, vae = self.make_components()
+        backbone = Flux2Backbone(
+            **{
+                **self.init_kwargs,
+                "image_shape": (32, 32, 3),
+                "text_encoder": text_encoder,
+                "vae": vae,
+            }
+        )
+        save_dir = self.get_temp_dir()
+        backbone.save_to_preset(save_dir)
+        restored = Flux2Backbone.from_preset(save_dir)
+        self.assertEqual(len(restored.weights), len(backbone.weights))
+        for weight, restored_weight in zip(backbone.weights, restored.weights):
+            self.assertAllClose(weight, restored_weight)
+
+    def test_rejects_vae_mismatch(self):
+        text_encoder, vae = self.make_components()
+        with self.assertRaisesRegex(ValueError, "latent channels"):
+            Flux2Backbone(
+                **{
+                    **self.init_kwargs,
+                    "input_channels": 32,
+                    "latent_shape": (12, 32),
+                    "image_shape": (32, 32, 3),
+                    "vae": vae,
+                }
+            )
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            Flux2Backbone(
+                **{**self.init_kwargs, "image_shape": (30, 32, 3), "vae": vae}
+            )
 
     @pytest.mark.large
     def test_saved_model(self):

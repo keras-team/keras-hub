@@ -10,6 +10,7 @@ from keras_hub.src.models.flux.flux_layers import MLPEmbedder
 from keras_hub.src.models.flux.flux_layers import Modulation
 from keras_hub.src.models.flux.flux_layers import QKNorm
 from keras_hub.src.models.flux.flux_layers import SingleStreamBlock
+from keras_hub.src.models.flux.flux_layers import standardize_latent_shape
 from keras_hub.src.models.flux.flux_maths import FluxRoPEAttention
 from keras_hub.src.models.flux.flux_maths import TimestepEmbedding
 from keras_hub.src.models.flux.flux_maths import apply_rope
@@ -420,6 +421,21 @@ class SupportLayersTest(TestCase):
         out = layer(ops.ones((BATCH, 16)))
         self.assertEqual(tuple(out.shape), (BATCH, HIDDEN_SIZE))
 
+    def test_mlp_embedder_symbolic_output_follows_compute_dtype(self):
+        layer = MLPEmbedder(hidden_dim=HIDDEN_SIZE, dtype="mixed_bfloat16")
+        self.assertEqual(
+            layer.compute_output_shape((BATCH, 16)), (BATCH, HIDDEN_SIZE)
+        )
+        out = layer(keras.KerasTensor((BATCH, 16)))
+        self.assertEqual(tuple(out.shape), (BATCH, HIDDEN_SIZE))
+        self.assertEqual(out.dtype, "bfloat16")
+
+    def test_standardize_latent_shape(self):
+        self.assertEqual(standardize_latent_shape(None, 16), (None, 16))
+        self.assertEqual(standardize_latent_shape([12, 16], 16), (12, 16))
+        with self.assertRaisesRegex(ValueError, "latent_shape"):
+            standardize_latent_shape((12, 128), 16)
+
     def test_embed_nd_shape(self):
         ids = ops.ones((BATCH, IMG_LEN, 3))
         out = EmbedND(theta=10_000, axes_dim=AXES_DIM)(ids)
@@ -444,6 +460,24 @@ class LastLayerTest(TestCase):
         out = layer(x, modulation)
 
         self.assertEqual(tuple(out.shape), (BATCH, IMG_LEN, 2 * 2 * 3))
+
+    def test_symbolic_output_follows_compute_dtype(self):
+        layer = LastLayer(
+            HIDDEN_SIZE,
+            patch_size=2,
+            output_channels=3,
+            dtype="mixed_bfloat16",
+        )
+        x_shape = (BATCH, IMG_LEN, HIDDEN_SIZE)
+        self.assertEqual(
+            layer.compute_output_shape(x_shape, (BATCH, HIDDEN_SIZE)),
+            (BATCH, IMG_LEN, 2 * 2 * 3),
+        )
+        out = layer(
+            keras.KerasTensor(x_shape), keras.KerasTensor((BATCH, HIDDEN_SIZE))
+        )
+        self.assertEqual(tuple(out.shape), (BATCH, IMG_LEN, 2 * 2 * 3))
+        self.assertEqual(out.dtype, "bfloat16")
 
     def test_build_creates_all_weights(self):
         """`build` must create every weight up front, without `call`."""
@@ -591,26 +625,3 @@ class DTypeTest(TestCase):
         self.assertAllClose(
             ops.cast(out_k, "float32"), expected_k, atol=5e-2, rtol=5e-2
         )
-
-
-class ActivationTest(TestCase):
-    """FLUX's double-stream MLPs use the tanh approximation of GELU.
-
-    The reference is `nn.GELU(approximate="tanh")` (`"gelu-approximate"` in
-    diffusers). Keras's `Activation("gelu")` is the exact, erf-based
-    formulation -- a genuinely different function. The discrepancy is small
-    per-layer, which is exactly why it survived review: it does not change
-    shapes and looks plausible in isolation.
-
-    `DoubleStreamBlockTest.test_mlps_use_approximate_gelu` checks the block.
-    """
-
-    def test_approximate_and_exact_gelu_actually_differ(self):
-        # Guards the block test from passing vacuously: if the two
-        # formulations were interchangeable there would be nothing to fix.
-        x = np.linspace(-4.0, 4.0, 128).astype("float32")
-        gap = np.abs(
-            ops.convert_to_numpy(keras.activations.gelu(x, approximate=True))
-            - ops.convert_to_numpy(keras.activations.gelu(x, approximate=False))
-        ).max()
-        self.assertGreater(gap, 1e-4)

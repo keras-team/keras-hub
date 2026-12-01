@@ -12,6 +12,14 @@ from keras_hub.src.utils.diffusers import convert_flux
 from keras_hub.src.utils.diffusers.preset_loader import (
     DiffusersSafetensorLoader,
 )
+from keras_hub.src.utils.keras_utils import running_on_gpu
+
+
+def transformer_tolerance():
+    # The diffusers reference runs in float32 on the CPU, while Keras uses
+    # reduced precision matmuls on the GPU.
+    return 2e-2 if running_on_gpu() else 1e-3
+
 
 # `black-forest-labs/FLUX.1-schnell/transformer/config.json`.
 SCHNELL_CONFIG = {
@@ -146,7 +154,8 @@ class ConvertFluxWeightsTest(TestCase):
         transformer = save_tiny_flux(preset_dir)
         backbone = FluxBackbone.from_preset(preset_dir)
         actual, expected = run_both(backbone, transformer)
-        self.assertAllClose(actual, expected, atol=1e-3, rtol=1e-3)
+        tolerance = transformer_tolerance()
+        self.assertAllClose(actual, expected, atol=tolerance, rtol=tolerance)
 
     def test_matches_diffusers_sharded(self):
         preset_dir = self.get_temp_dir()
@@ -162,7 +171,8 @@ class ConvertFluxWeightsTest(TestCase):
         )
         backbone = FluxBackbone.from_preset(preset_dir)
         actual, expected = run_both(backbone, transformer)
-        self.assertAllClose(actual, expected, atol=1e-3, rtol=1e-3)
+        tolerance = transformer_tolerance()
+        self.assertAllClose(actual, expected, atol=tolerance, rtol=tolerance)
 
     def test_guidance_embed(self):
         preset_dir = self.get_temp_dir()
@@ -170,7 +180,8 @@ class ConvertFluxWeightsTest(TestCase):
         backbone = FluxBackbone.from_preset(preset_dir)
         self.assertIn("guidance", backbone.input)
         actual, expected = run_both(backbone, transformer, guidance=True)
-        self.assertAllClose(actual, expected, atol=1e-3, rtol=1e-3)
+        tolerance = transformer_tolerance()
+        self.assertAllClose(actual, expected, atol=tolerance, rtol=tolerance)
 
     def test_class_detection(self):
         preset_dir = self.get_temp_dir()
