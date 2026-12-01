@@ -239,12 +239,15 @@ class UnlimitedOCRTokenizer(BytePairTokenizer):
     def _detokenize_tokenizers(self, inputs):
         if isinstance(inputs, (list, tuple)):
             # A ragged nested list has no array shape. Count the nesting of
-            # the first row at each level.
+            # the first non-empty row at each level.
             rank = 0
             level = inputs
             while isinstance(level, (list, tuple)):
                 rank += 1
-                level = level[0] if len(level) > 0 else None
+                level = next(
+                    (x for x in level if isinstance(x, (list, tuple)) and x),
+                    level[0] if len(level) > 0 else None,
+                )
         elif tf is not None and isinstance(
             inputs, (tf.Tensor, tf.RaggedTensor)
         ):

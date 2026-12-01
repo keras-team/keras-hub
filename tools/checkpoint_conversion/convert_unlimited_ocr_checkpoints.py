@@ -20,6 +20,8 @@ import numpy as np
 import torch
 from absl import app
 from absl import flags
+from checkpoint_conversion_utils import save_preset
+from checkpoint_conversion_utils import test_parameter_count
 from huggingface_hub import hf_hub_download
 from keras import ops
 from PIL import Image
@@ -124,17 +126,6 @@ def precompute_hf_outputs(hf_preset, cases):
     del model, processor
     gc.collect()
     return results
-
-
-def test_parameter_count(keras_model, hf_results):
-    keras_params = keras_model.backbone.count_params()
-    hf_params = hf_results["num_parameters"]
-    print(f"KerasHub params: {keras_params:,}")
-    print(f"HF params:       {hf_params:,}")
-    np.testing.assert_equal(
-        keras_params, hf_params, err_msg="parameter counts differ"
-    )
-    print("✓ Parameter count matches.")
 
 
 def make_keras_prompt(case):
@@ -397,8 +388,8 @@ def validate_output(keras_model, cases, hf_results, skip_generate=False):
         failures,
         "parameter count",
         test_parameter_count,
-        keras_model,
-        hf_results,
+        keras_model.backbone,
+        hf_results["num_parameters"],
     )
 
     print("\n--- Token IDs ---")
@@ -504,14 +495,13 @@ def main(_):
     keras_model = keras_hub.models.UnlimitedOCRCausalLM.from_preset(
         f"hf://{hf_preset}", dtype="bfloat16"
     )
-    keras_model.save_to_preset(f"./{preset}")
-    print(f"-> Saved the preset to ./{preset}")
+    preset_path = save_preset(keras_model, preset)
 
     if not FLAGS.skip_generate:
         del keras_model
         keras.backend.clear_session()
         gc.collect()
-        test_saved_preset_generation(f"./{preset}", cases, hf_results)
+        test_saved_preset_generation(preset_path, cases, hf_results)
 
 
 if __name__ == "__main__":

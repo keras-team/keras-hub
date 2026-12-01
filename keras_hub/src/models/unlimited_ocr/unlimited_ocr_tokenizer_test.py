@@ -136,6 +136,9 @@ class UnlimitedOCRTokenizerTest(TestCase):
             tokenizer.detokenize(ids)
         with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
             tokenizer.detokenize(np.zeros((1, 2, 2), dtype="int32"))
+        # The first entry is empty. The rank comes from a later entry.
+        with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+            tokenizer.detokenize([[], [[3, 4]]])
 
     @pytest.mark.requires_tf
     def test_inputs_above_rank_two_raise_in_tf_data(self):
@@ -147,8 +150,17 @@ class UnlimitedOCRTokenizerTest(TestCase):
             dataset = tf.data.Dataset.from_tensors(tf.constant(data))
             with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
                 dataset.map(tokenizer)
+            # `detokenize` takes token ids, not strings.
+            dense_ids = tf.data.Dataset.from_tensors(
+                tf.zeros((1, 2, 2), dtype="int32")
+            )
             with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
-                dataset.map(tokenizer.detokenize)
+                dense_ids.map(tokenizer.detokenize)
+            ragged_ids = tf.data.Dataset.from_tensors(
+                tf.ragged.constant([[[3, 4], [5]], [[6]]], ragged_rank=2)
+            )
+            with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+                ragged_ids.map(tokenizer.detokenize)
 
     def _to_lists(self, tokens):
         if hasattr(tokens, "to_list"):
