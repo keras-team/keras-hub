@@ -167,7 +167,7 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
         self.assertEqual(x["vision_indices"].shape, (2, 0))
         self.assertEqual(x["position_ids"].shape, (2, 64, 3))
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_text_path_in_tf_data(self):
         ds = tf.data.Dataset.from_tensor_slices(["air at", "air"]).batch(2)
         x = next(iter(ds.map(self.preprocessor.generate_preprocess)))
@@ -179,7 +179,7 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
         self.assertEqual(x["position_ids"].shape, (2, 64, 3))
         self.assertEqual(y.shape, (2, 64))
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_media_path_in_tf_data(self):
         cases = [
             ("images", IMAGE_PROMPT, self.image, {}),
@@ -200,7 +200,7 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
             expected = self.preprocessor(batch)
             self.assertAllClose(next(iter(ds.map(self.preprocessor))), expected)
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_video_fps_list_in_tf_data(self):
         sample = {
             "prompts": VIDEO_PROMPT + VIDEO_PROMPT,
@@ -239,7 +239,7 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
                 x = self.preprocessor.generate_preprocess(sample)
             self.assertAllClose(x, expected)
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_media_prompts_as_bytes_and_string_tensors(self):
         expected = self.preprocessor.generate_preprocess(
             {"prompts": [IMAGE_PROMPT] * 2, "images": [self.image] * 2}
@@ -535,7 +535,7 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
         )
         self.assertAllClose(x["pixel_values"], rgb["pixel_values"])
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_ragged_images(self):
         small = self.image[:4]
         ragged = tf.ragged.constant([[self.image, small]], ragged_rank=2)

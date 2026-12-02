@@ -13,11 +13,7 @@ from keras_hub.src.models.qwen3_vl.qwen3_vl_image_converter import (
 from keras_hub.src.models.qwen3_vl.qwen3_vl_image_converter import smart_resize
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tests.test_case import assert_grain_safe_types
-
-try:
-    import tensorflow as tf
-except ImportError:
-    tf = None
+from keras_hub.src.utils.tensor_utils import tf
 
 try:
     import torch
@@ -130,7 +126,7 @@ class Qwen3VLImageConverterTest(TestCase):
             [1, 8, 8],
         )
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_tf_dataset_map_invalid_size_raises(self):
         ds = tf.data.Dataset.from_tensor_slices([np.ones((2, 500, 3))])
         with self.assertRaisesRegex(tf.errors.InvalidArgumentError, "aspect"):
@@ -204,7 +200,7 @@ class Qwen3VLImageConverterTest(TestCase):
             self.assertAllClose(element["patches"], expected["patches"])
             self.assertAllEqual(element["grid_thw"], [1, 22, 10])
 
-    @pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+    @pytest.mark.requires_tf
     def test_tf_dataset_map(self):
         image = np.random.RandomState(0).randint(
             0, 256, (200, 100, 3), dtype="uint8"
@@ -266,7 +262,7 @@ class Qwen3VLImageConverterTest(TestCase):
             self._assert_matches_hf(hf, image, converter, atol=4 / 255 + 1e-6)
 
 
-@pytest.mark.skipif(tf is None, reason="Requires tensorflow.")
+@pytest.mark.requires_tf
 class Qwen3VLImageConverterTFTest(Qwen3VLImageConverterTest):
     """Run the eager calls through TensorFlow."""
 

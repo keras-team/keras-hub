@@ -33,6 +33,7 @@ from keras_hub.src.samplers.top_k_sampler import TopKSampler
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
 from keras_hub.src.utils.tensor_utils import convert_to_numpy
+from keras_hub.src.utils.tensor_utils import tf
 
 # TF32 matmuls on GPU drift by up to 1e-3 between cached and full passes.
 _CACHE_TOL = 5e-3 if running_on_gpu() else 1e-4
@@ -53,8 +54,6 @@ def _full_precision_matmul():
         with jax.default_matmul_precision("highest"):
             yield
     elif backend == "tensorflow":
-        import tensorflow as tf
-
         enabled = tf.config.experimental.tensor_float_32_execution_enabled()
         tf.config.experimental.enable_tensor_float_32_execution(False)
         try:
