@@ -6,6 +6,7 @@ import json
 import os
 import posixpath
 import re
+import time
 
 import keras
 from absl import logging
@@ -19,6 +20,8 @@ from keras_hub.src.utils.tensor_utils import get_tensor_size_in_bits
 try:
     import kagglehub
     from kagglehub.exceptions import KaggleApiHTTPError
+    from requests.exceptions import ConnectionError as RequestsConnectionError
+    from requests.exceptions import Timeout as RequestsTimeout
 except ImportError as e:
     if getattr(e, "name", None) == "kagglehub":
         kagglehub = None
@@ -165,14 +168,35 @@ def get_file(preset, path):
                 f"version). Received: preset={preset}"
             )
         try:
+            # Allow up to four retries for transient Kaggle download failures.
+            for delay in (1, 2, 4, 8):
+                try:
+                    return kagglehub.model_download(kaggle_handle, path)
+                except KaggleApiHTTPError as e:
+                    if e.response is None:
+                        http_error = re.search(
+                            r"\b(?:4[0-9]{2} Client|5[0-9]{2} Server) Error\b",
+                            str(e),
+                        )
+                        is_server_error = (
+                            http_error is not None
+                            and http_error.group().startswith("5")
+                        )
+                    else:
+                        is_server_error = 500 <= e.response.status_code < 600
+                    if not is_server_error:
+                        raise
+                except (RequestsConnectionError, RequestsTimeout):
+                    pass
+                time.sleep(delay)
             return kagglehub.model_download(kaggle_handle, path)
         except KaggleApiHTTPError as e:
             message = str(e)
             # Kaggle serves a missing file as a 404 and a gated file as a
             # 403. Both raise FileNotFoundError so `check_file_exists` can
             # probe optional preset files, but the 403 message points at
-            # the real fix. Anything else is an API error and surfaces
-            # as-is.
+            # the real fix. Other Kaggle API errors raise ValueError with
+            # the original message.
             if "404 Client Error" in message:
                 raise FileNotFoundError(
                     f"`{path}` doesn't exist in preset directory `{preset}`."
