@@ -1,5 +1,3 @@
-import re
-
 import numpy as np
 
 from keras_hub.src.models.whisper.whisper_backbone import WhisperBackbone
@@ -9,8 +7,6 @@ from keras_hub.src.utils.preset_utils import load_json
 
 backbone_cls = WhisperBackbone
 
-# Timestamp tokens: `<|0.00|>`, `<|0.02|>`, ..., `<|30.00|>`.
-_TIMESTAMP_TOKEN_RE = re.compile(r"^<\|\d+\.\d+\|>$")
 # The control tokens that `WhisperTokenizer` exposes as `special_tokens`.
 _CONTROL_TOKENS = (
     "<|endoftext|>",
@@ -332,14 +328,19 @@ def load_audio_converter_config(preset, transformers_config):
 def load_preprocessor_config(preset, transformers_config):
     """Return `WhisperAudioToTextPreprocessor` kwargs.
 
-    `decoder_sequence_length` follows `max_target_positions`, and the language
-    and task come from `forced_decoder_ids` in `generation_config.json` when
+    `decoder_sequence_length` follows `max_target_positions`.
+    `return_timestamps` comes from `generation_config.json` when it is set
+    there, and the language and task come from its `forced_decoder_ids` when
     it pins them.
     """
     config = {
         "decoder_sequence_length": transformers_config["max_target_positions"],
     }
     generation_config = _load_generation_config(preset)
+    if generation_config.get("return_timestamps") is not None:
+        config["return_timestamps"] = bool(
+            generation_config["return_timestamps"]
+        )
     if not _is_multilingual(
         generation_config, transformers_config["vocab_size"]
     ):

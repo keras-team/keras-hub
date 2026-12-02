@@ -72,6 +72,24 @@ class WhisperBackboneTest(TestCase):
             )._cross_attention_layer._key_dense.bias
         )
 
+    def test_from_config_without_decoder_args(self):
+        # Configs saved before the decoder arguments existed (e.g. the
+        # Kaggle presets) fall back to the encoder values.
+        backbone = WhisperBackbone(**self.init_kwargs)
+        config = backbone.get_config()
+        for key in (
+            "decoder_num_layers",
+            "decoder_num_heads",
+            "decoder_intermediate_dim",
+        ):
+            del config[key]
+        restored = WhisperBackbone.from_config(config)
+        self.assertEqual(restored.decoder_num_layers, 2)
+        self.assertEqual(restored.decoder_num_heads, 2)
+        self.assertEqual(restored.decoder_intermediate_dim, 4)
+        self.assertLen(restored.decoder_transformer_layers, 2)
+        self.assertEqual(restored.count_params(), backbone.count_params())
+
     @pytest.mark.large
     def test_saved_model(self):
         self.run_model_saving_test(

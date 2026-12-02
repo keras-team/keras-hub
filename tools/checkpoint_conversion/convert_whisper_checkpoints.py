@@ -147,6 +147,22 @@ def check_hidden_states(keras_model, hf_model, hf_processor):
     print("Encoder and decoder outputs match.")
 
 
+def hf_decoder_ids(preprocessor, hf_processor, text):
+    """Hugging Face's decoder ids for `text`, with the same control prefix."""
+    hf_tokenizer = hf_processor.tokenizer
+    prefix_kwargs = {"predict_timestamps": preprocessor.return_timestamps}
+    if preprocessor.tokenizer.language_tokens is not None:
+        language = preprocessor.language or "en"
+        prefix_kwargs["language"] = language.strip("<|>")
+        prefix_kwargs["task"] = preprocessor.task
+    hf_tokenizer.set_prefix_tokens(**prefix_kwargs)
+    token_ids = hf_tokenizer(text).input_ids
+    # Hugging Face appends `<|endoftext|>`; `generate_preprocess` does not.
+    if token_ids[-1] == hf_tokenizer.eos_token_id:
+        token_ids = token_ids[:-1]
+    return token_ids
+
+
 def check_logits(keras_model, hf_model, hf_processor):
     """Compare logits end to end, from raw audio, for several decoder steps.
 
@@ -186,6 +202,13 @@ def check_logits(keras_model, hf_model, hf_processor):
         ).input_features
         decoder_token_ids = keras.ops.convert_to_numpy(
             inputs["decoder_token_ids"]
+        )
+        # The control prefix and the prompt tokens must match Hugging Face's
+        # own tokenizer, not only the logits for the ids Keras produced.
+        np.testing.assert_array_equal(
+            decoder_token_ids,
+            [hf_decoder_ids(preprocessor, hf_processor, text)] * len(clips),
+            err_msg=f"Decoder ids differ on the {name}.",
         )
         with torch.no_grad():
             hf_logits = hf_model(

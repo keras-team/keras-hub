@@ -16,6 +16,7 @@ from keras_hub.src.tests.mocks.mock_whisper import mock_whisper_audio_converter
 from keras_hub.src.tests.mocks.mock_whisper import mock_whisper_tokenizer
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
+from keras_hub.src.utils.tensor_utils import tf
 
 # Control token ids of the mock tokenizer. Every other id (`0..29`) is a
 # regular BPE token.
@@ -65,11 +66,16 @@ class WhisperAudioToTextTest(TestCase):
         )
 
     def test_causal_lm_basics(self):
+        # The Python and `tf.data` audio paths differ by ~7e-7 at the input,
+        # which some random initialisations amplify to ~5e-5 on GPU.
+        tol = 1e-4 if running_on_gpu() else 1e-6
         self.run_task_test(
             cls=WhisperAudioToText,
             init_kwargs=self.init_kwargs,
             train_data=self.train_data,
             expected_output_shape=(2, 8, self.tokenizer.vocabulary_size()),
+            atol=tol,
+            rtol=tol,
         )
 
     def test_default_sampler_is_greedy(self):
@@ -118,6 +124,51 @@ class WhisperAudioToTextTest(TestCase):
         )
         self.assertIsInstance(output, str)
         self.assertTrue(output.startswith(" air"))
+
+    def test_generate_input_formats(self):
+        seq_2_seq_lm = self._model_that_always_extends()
+
+        # A bare waveform that is not wrapped in a dict.
+        output = seq_2_seq_lm.generate(mock_audio((16000,)))
+        self.assertIsInstance(output, str)
+        self.assertGreater(len(output), 0)
+        output = seq_2_seq_lm.generate(mock_audio((2, 16000)))
+        self.assertIsInstance(output, list)
+        self.assertLen(output, 2)
+
+        # A backend tensor waveform.
+        output = seq_2_seq_lm.generate(
+            {"audio": ops.convert_to_tensor(mock_audio((16000,)))}
+        )
+        self.assertIsInstance(output, str)
+        self.assertGreater(len(output), 0)
+
+        # A list of waveforms with different lengths is a batch.
+        output = seq_2_seq_lm.generate(
+            {"audio": [mock_audio((16000,)), mock_audio((8000,), seed=1)]}
+        )
+        self.assertIsInstance(output, list)
+        self.assertLen(output, 2)
+
+        # `"text": None` on unbatched audio means no prompt.
+        self.assertEqual(
+            seq_2_seq_lm.generate(
+                {"audio": mock_audio((16000,)), "text": None}
+            ),
+            seq_2_seq_lm.generate({"audio": mock_audio((16000,))}),
+        )
+
+    @pytest.mark.requires_tf
+    def test_generate_tf_dataset(self):
+        seq_2_seq_lm = self._model_that_always_extends()
+        ds = tf.data.Dataset.from_tensor_slices(
+            {"audio": mock_audio((2, 16000)), "text": [" air", " airport"]}
+        ).batch(2)
+        output = seq_2_seq_lm.generate(ds)
+        self.assertLen(output, 2)
+        for prompt, generated in zip([" air", " airport"], output):
+            self.assertTrue(generated.startswith(prompt))
+            self.assertGreater(len(generated), len(prompt))
 
     def test_generate_does_not_mutate_inputs(self):
         seq_2_seq_lm = self._model_that_always_extends()
@@ -235,6 +286,7 @@ class WhisperAudioToTextTest(TestCase):
         self.assertLen(output, 2)
         for prompt, generated in zip(prompts, output):
             self.assertTrue(generated.startswith(prompt))
+            self.assertGreater(len(generated), len(prompt))
 
     def test_cached_decoding_matches_uncached_forward_pass(self):
         """Decoding a token at a time must match a single forward pass."""
@@ -337,10 +389,14 @@ class WhisperAudioToTextTest(TestCase):
         )
         self.assertLen(backbone.decoder_transformer_layers, 1)
         seq_2_seq_lm = WhisperAudioToText(
-            backbone=backbone, preprocessor=self.preprocessor
+            backbone=backbone,
+            preprocessor=self.preprocessor,
+            suppress_tokens=CONTROL_TOKEN_IDS[1:],
+            begin_suppress_tokens=[EOS],
         )
         output = seq_2_seq_lm.generate({"audio": mock_audio((1, 16000))})
         self.assertLen(output, 1)
+        self.assertGreater(len(output[0]), 0)
 
     @pytest.mark.large
     def test_saved_model(self):
@@ -372,6 +428,11 @@ class WhisperAudioToTextTest(TestCase):
             preset="whisper_tiny_en",
             input_data=self.input_data,
         )
-        seq_2_seq_lm = WhisperAudioToText.from_preset("whisper_tiny_en")
+        # Suppress the space and `<|endoftext|>` at the first step, as
+        # Hugging Face does, so the model has to emit text.
+        seq_2_seq_lm = WhisperAudioToText.from_preset(
+            "whisper_tiny_en", begin_suppress_tokens=[220, 50256]
+        )
         output = seq_2_seq_lm.generate({"audio": mock_audio((16000,))})
         self.assertIsInstance(output, str)
+        self.assertGreater(len(output.strip()), 0)

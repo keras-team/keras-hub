@@ -113,7 +113,20 @@ class BytePairTokenizerTest(TestCase):
         expected = [[5, 14, 0], [3, 103, 1, 16], [4]]
         self.assertAllEqual(tokenizer(inputs), expected)
 
+    @pytest.mark.requires_tf
+    def test_tokenize_with_many_unsplittable_tokens_tf_data(self):
         # Tracing under `tf.data` stays fast with many unsplittable tokens.
+        special_tokens = [f"<|t{i}|>" for i in range(100)]
+        vocab = {"a": 0, "b": 1, "Ġ": 2, "Ġa": 3}
+        vocab.update({token: 4 + i for i, token in enumerate(special_tokens)})
+        tokenizer = BytePairTokenizer(
+            vocabulary=vocab,
+            merges=["Ġ a"],
+            unsplittable_tokens=special_tokens,
+            _allow_python_workflow=self._allow_python_workflow,
+        )
+        inputs = ["<|t1|><|t10|>a", " a<|t99|>b<|t12|>", "<|t0|>"]
+        expected = [[5, 14, 0], [3, 103, 1, 16], [4]]
         ds = tf.data.Dataset.from_tensor_slices(inputs).batch(3)
         output = ds.map(tokenizer).get_single_element()
         self.assertAllEqual(output, expected)
