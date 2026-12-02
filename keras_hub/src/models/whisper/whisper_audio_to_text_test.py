@@ -143,9 +143,20 @@ class WhisperAudioToTextTest(TestCase):
         self.assertIsInstance(output, str)
         self.assertGreater(len(output), 0)
 
-        # A list of waveforms with different lengths is a batch.
+        # A list of waveforms with different lengths is a batch, and so is
+        # a list of backend tensors.
         output = seq_2_seq_lm.generate(
             {"audio": [mock_audio((16000,)), mock_audio((8000,), seed=1)]}
+        )
+        self.assertIsInstance(output, list)
+        self.assertLen(output, 2)
+        output = seq_2_seq_lm.generate(
+            {
+                "audio": [
+                    ops.convert_to_tensor(mock_audio((16000,))),
+                    ops.convert_to_tensor(mock_audio((16000,), seed=1)),
+                ]
+            }
         )
         self.assertIsInstance(output, list)
         self.assertLen(output, 2)
