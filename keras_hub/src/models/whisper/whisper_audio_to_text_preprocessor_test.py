@@ -9,7 +9,13 @@ from keras_hub.src.tests.mocks.mock_whisper import mock_audio
 from keras_hub.src.tests.mocks.mock_whisper import mock_whisper_audio_converter
 from keras_hub.src.tests.mocks.mock_whisper import mock_whisper_tokenizer
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.tests.test_case import assert_grain_safe_types
 from keras_hub.src.utils.tensor_utils import tf
+
+try:
+    import grain
+except ImportError:
+    grain = None
 
 # Token ids of the mock tokenizer.
 EOS = 30  # Also the pad token.
@@ -113,6 +119,34 @@ class WhisperAudioToTextPreprocessorTest(TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown `language`"):
             preprocessor.decoder_prefix_ids
 
+    def test_invalid_prefix_config_through_setters(self):
+        preprocessor = WhisperAudioToTextPreprocessor(
+            audio_converter=self.audio_converter,
+            tokenizer=mock_whisper_tokenizer(multilingual=True),
+            language="fr",
+        )
+        preprocessor.build(None)
+        prefix = [BOS, FR, TRANSCRIBE, NO_TIMESTAMPS]
+        with self.assertRaisesRegex(ValueError, "`task` must be one of"):
+            preprocessor.task = "caption"
+        # An invalid language leaves the old value, config, and packer.
+        with self.assertRaisesRegex(ValueError, "Unknown `language`"):
+            preprocessor.language = "xx"
+        self.assertEqual(preprocessor.language, "fr")
+        self.assertEqual(preprocessor.task, "transcribe")
+        self.assertEqual(preprocessor.get_config()["language"], "fr")
+        self.assertEqual(preprocessor.decoder_packer.start_value, prefix)
+
+        # On an English-only tokenizer, a translate task is rejected.
+        preprocessor = WhisperAudioToTextPreprocessor(**self.init_kwargs)
+        preprocessor.build(None)
+        with self.assertRaisesRegex(ValueError, "English-only"):
+            preprocessor.task = "translate"
+        self.assertEqual(preprocessor.task, "transcribe")
+        self.assertEqual(
+            preprocessor.decoder_packer.start_value, [BOS, NO_TIMESTAMPS]
+        )
+
     def test_generate_preprocess(self):
         preprocessor = WhisperAudioToTextPreprocessor(**self.init_kwargs)
         output = preprocessor.generate_preprocess(self.input_data[0])
@@ -196,7 +230,33 @@ class WhisperAudioToTextPreprocessorTest(TestCase):
                 }
             )
 
-    @pytest.mark.skipif(tf is None, reason="Requires TensorFlow.")
+    def test_generate_preprocess_bytes_and_array_text(self):
+        preprocessor = WhisperAudioToTextPreprocessor(**self.init_kwargs)
+        expected = [
+            [BOS, NO_TIMESTAMPS, AIR] + [EOS] * 5,
+            [BOS, NO_TIMESTAMPS, AIR, PORT] + [EOS] * 4,
+        ]
+        for text in [
+            [b" air", b" airport"],
+            np.array([" air", " airport"]),
+            np.array([b" air", b" airport"]),
+        ]:
+            output = preprocessor._generate_preprocess_python(
+                {"audio": mock_audio((2, 16000)), "text": text}
+            )
+            self.assertAllEqual(output["decoder_token_ids"], expected)
+
+    @pytest.mark.skipif(grain is None, reason="Requires Grain.")
+    def test_grain_pipeline_generate_preprocess(self):
+        preprocessor = WhisperAudioToTextPreprocessor(**self.init_kwargs)
+        inputs = {"audio": mock_audio((16000,)), "text": " air"}
+        expected = preprocessor.generate_preprocess(inputs)
+        ds = grain.MapDataset.source([inputs])
+        (output,) = list(ds.map(preprocessor.generate_preprocess))
+        assert_grain_safe_types(output)
+        self.assertAllClose(output, expected)
+
+    @pytest.mark.requires_tf
     def test_generate_preprocess_in_tf_data(self):
         # Under `tf.data.Dataset.map`, `generate_preprocess` is traced in graph
         # mode and the batch dimension is symbolic, so it runs the TensorFlow
@@ -232,6 +292,21 @@ class WhisperAudioToTextPreprocessorTest(TestCase):
             [[True] * 3 + [False] * 5, [True] * 4 + [False] * 4],
         )
 
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_in_tf_data(self):
+        preprocessor = WhisperAudioToTextPreprocessor(**self.init_kwargs)
+        ds = tf.data.Dataset.from_tensor_slices(
+            {
+                "decoder_token_ids": [
+                    [BOS, NO_TIMESTAMPS, AIR, PORT, EOS],
+                    [BOS, NO_TIMESTAMPS, AIR, AIR, EOS],
+                ],
+                "decoder_padding_mask": [[True] * 4 + [False]] * 2,
+            }
+        ).batch(2)
+        output = ds.map(preprocessor.generate_postprocess).get_single_element()
+        self.assertAllEqual(output, [b" airport", b" air air"])
+
     def test_generate_postprocess(self):
         preprocessor = WhisperAudioToTextPreprocessor(
             audio_converter=self.audio_converter,
@@ -262,7 +337,7 @@ class WhisperAudioToTextPreprocessorTest(TestCase):
         )
         self.assertEqual(output, " airport")
 
-    @pytest.mark.skipif(tf is None, reason="Requires TensorFlow.")
+    @pytest.mark.requires_tf
     def test_python_matches_tf(self):
         preprocessor = WhisperAudioToTextPreprocessor(
             audio_converter=self.audio_converter,
@@ -273,6 +348,12 @@ class WhisperAudioToTextPreprocessorTest(TestCase):
             {"audio": mock_audio((2, 16000))},
             {"audio": mock_audio((2, 16000)), "text": " air"},
             {"audio": mock_audio((2, 16000)), "text": [" air", " airport"]},
+            # A one element prompt list is broadcast to the batch.
+            {"audio": mock_audio((2, 16000)), "text": [" air"]},
+            {
+                "audio": mock_audio((2, 16000)),
+                "text": np.array([" air", " airport"]),
+            },
             {"audio": mock_audio((16000,)), "text": " airport"},
         ]:
             python_output = preprocessor._generate_preprocess_python(inputs)
@@ -286,6 +367,13 @@ class WhisperAudioToTextPreprocessorTest(TestCase):
             )
             tf_text = preprocessor._generate_postprocess_tf(tf_output)
             self.assertEqual(python_text, tf_text)
+
+        # Both paths reject mismatched batch sizes.
+        inputs = {"audio": mock_audio((3, 16000)), "text": [" air", " airport"]}
+        with self.assertRaisesRegex(ValueError, "Batch size mismatch"):
+            preprocessor._generate_preprocess_python(inputs)
+        with self.assertRaisesRegex(ValueError, "Batch size mismatch"):
+            preprocessor._generate_preprocess_tf(inputs)
 
     def test_serialization(self):
         preprocessor = WhisperAudioToTextPreprocessor(

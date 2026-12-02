@@ -140,8 +140,8 @@ def split_strings_for_bpe(
         # under `tf.data.Dataset.map`) then slows down superlinearly with the
         # number of unsplittable tokens.
         pattern = "|".join(re.escape(token) for token in unsplittable_tokens)
+        # The inputs are rank 1, so this gives `(batch, None)`.
         inputs = tf_text.regex_split(inputs, pattern, pattern)
-        inputs = _merge_to_rank_2(inputs)
         # After the split, each unsplittable token is a whole element, so
         # match whole elements only.
         for token, alt in zip(unsplittable_tokens, alts):

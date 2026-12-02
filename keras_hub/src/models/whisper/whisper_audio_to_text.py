@@ -169,7 +169,7 @@ class WhisperAudioToText(AudioToText):
         input_is_scalar = _rank(audio) == 1
         if input_is_scalar:
             inputs["audio"] = _add_batch_dim(audio)
-            if "text" in inputs:
+            if inputs.get("text") is not None:
                 text = inputs["text"]
                 if isinstance(text, (str, bytes)):
                     inputs["text"] = [text]
@@ -219,15 +219,17 @@ class WhisperAudioToText(AudioToText):
             self_attention_cache: Self-attention cache of shape
                 `(batch_size, num_layers, 2, max_length, num_heads, head_dim)`,
                 or `None` to run the decoder without caches. Must be set
-                together with `cross_attention_cache`.
+                together with `cross_attention_cache`. Defaults to `None`.
             self_attention_cache_update_index: Index at which to update the
-                self-attention cache.
+                self-attention cache. Defaults to `None`.
             cross_attention_cache: Cross-attention cache of shape
                 `(batch_size, num_layers, 2, encoder_seq_len, num_heads,
                 head_dim)`, or `None` to run the decoder without caches.
+                Defaults to `None`.
             cross_attention_cache_update_index: Index at which to update the
                 cross-attention cache. Pass `0` to compute the full cache from
                 scratch, or `None` to reuse a previously computed cache.
+                Defaults to `None`.
 
         Returns:
             A tuple `(logits, hidden_states, self_attention_cache,
@@ -367,21 +369,23 @@ class WhisperAudioToText(AudioToText):
         mask[np.asarray(token_ids, dtype="int64")] = True
         return ops.convert_to_tensor(mask)
 
-    def _suppress_logits(self, logits, index, row_lengths):
+    def _suppress_logits(
+        self, logits, index, row_lengths, suppress_mask, begin_suppress_mask
+    ):
         """Mask out Whisper's suppressed tokens.
 
-        `suppress_tokens` are masked at every step and `begin_suppress_tokens`
-        at the first generated step of each sequence, i.e. where `index` is
-        the length of that sequence's prompt.
+        `suppress_mask` is applied at every step and `begin_suppress_mask` at
+        the first generated step of each sequence, i.e. where `index` is the
+        length of that sequence's prompt. Either mask may be `None`.
         """
         neg_inf = ops.cast(-1e9, logits.dtype)
-        if self.suppress_tokens:
-            mask = self._suppress_mask(self.suppress_tokens)
-            logits = ops.where(mask[None, :], neg_inf, logits)
-        if self.begin_suppress_tokens:
-            mask = self._suppress_mask(self.begin_suppress_tokens)
+        if suppress_mask is not None:
+            logits = ops.where(suppress_mask[None, :], neg_inf, logits)
+        if begin_suppress_mask is not None:
             is_first_step = ops.equal(index, row_lengths)
-            mask = ops.logical_and(is_first_step[:, None], mask[None, :])
+            mask = ops.logical_and(
+                is_first_step[:, None], begin_suppress_mask[None, :]
+            )
             logits = ops.where(mask, neg_inf, logits)
         return logits
 
@@ -423,6 +427,17 @@ class WhisperAudioToText(AudioToText):
         )
         row_lengths = ops.sum(ops.cast(decoder_padding_mask, "int32"), axis=-1)
         index = ops.min(row_lengths)
+        # Build the suppression masks once, not on every decoding step.
+        suppress_mask = (
+            self._suppress_mask(self.suppress_tokens)
+            if self.suppress_tokens
+            else None
+        )
+        begin_suppress_mask = (
+            self._suppress_mask(self.begin_suppress_tokens)
+            if self.begin_suppress_tokens
+            else None
+        )
 
         def next(prompt, cache, index):
             # Carry encoder tensors (and the prompt lengths used for
@@ -449,7 +464,9 @@ class WhisperAudioToText(AudioToText):
                 )
             )
             logits = ops.squeeze(logits, axis=1)
-            logits = self._suppress_logits(logits, index, row_lengths)
+            logits = self._suppress_logits(
+                logits, index, row_lengths, suppress_mask, begin_suppress_mask
+            )
             return (
                 logits,
                 ops.squeeze(hidden_states, axis=1),
@@ -504,7 +521,11 @@ def _rank(x):
         return len(x.shape)
     if isinstance(x, (str, bytes)):
         return 0
-    return np.ndim(x)
+    try:
+        return np.ndim(x)
+    except ValueError:
+        # A list of waveforms with different lengths.
+        return 2
 
 
 def _add_batch_dim(x):

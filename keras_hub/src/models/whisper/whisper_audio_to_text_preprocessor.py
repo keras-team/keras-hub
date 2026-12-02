@@ -11,6 +11,9 @@ from keras_hub.src.models.whisper.whisper_audio_converter import (
 )
 from keras_hub.src.models.whisper.whisper_backbone import WhisperBackbone
 from keras_hub.src.models.whisper.whisper_tokenizer import WhisperTokenizer
+from keras_hub.src.utils.tensor_utils import (
+    convert_preprocessing_outputs_python,
+)
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import strip_to_ragged
 from keras_hub.src.utils.tensor_utils import strip_to_ragged_python
@@ -184,9 +187,23 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
             prefix.append(tokenizer.no_timestamps_token_id)
         return prefix
 
-    def _update_prefix(self):
-        if self.decoder_packer is not None:
-            self.decoder_packer.start_value = self.decoder_prefix_ids
+    def _set_prefix_option(self, name, value):
+        """Set a prefix option, keeping the old value if it is invalid.
+
+        On a built preprocessor the new control prefix is computed before
+        anything is changed, so an invalid value raises and leaves the
+        option, `get_config()`, and the packer prefix untouched.
+        """
+        old_value = getattr(self, name)
+        setattr(self, name, value)
+        if self.decoder_packer is None:
+            return
+        try:
+            prefix = self.decoder_prefix_ids
+        except ValueError:
+            setattr(self, name, old_value)
+            raise
+        self.decoder_packer.start_value = prefix
 
     @property
     def language(self):
@@ -194,8 +211,7 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
 
     @language.setter
     def language(self, value):
-        self._language = value
-        self._update_prefix()
+        self._set_prefix_option("_language", value)
 
     @property
     def task(self):
@@ -207,8 +223,7 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
             raise ValueError(
                 f"`task` must be one of {TASKS}. Received: task={value}"
             )
-        self._task = value
-        self._update_prefix()
+        self._set_prefix_option("_task", value)
 
     @property
     def return_timestamps(self):
@@ -216,8 +231,7 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
 
     @return_timestamps.setter
     def return_timestamps(self, value):
-        self._return_timestamps = value
-        self._update_prefix()
+        self._set_prefix_option("_return_timestamps", value)
 
     @preprocessing_function
     def call(
@@ -232,10 +246,8 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
             self.build(None)
         if isinstance(x, tuple) and len(x) == 1:
             x = x[0]
-        decoder_sequence_length = (
-            decoder_sequence_length
-            or sequence_length
-            or self.decoder_sequence_length
+        decoder_sequence_length = self._resolve_decoder_sequence_length(
+            decoder_sequence_length, sequence_length
         )
         encoder_features = self.audio_converter(x["audio"])
         decoder_inputs = self.tokenizer(x["text"])
@@ -299,6 +311,11 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
                 decoder_text = decoder_text.tolist()
             else:
                 decoder_text = list(decoder_text)
+            # `tf.data` iterators and string tensors yield `bytes`.
+            decoder_text = [
+                t.decode("utf-8") if isinstance(t, bytes) else t
+                for t in decoder_text
+            ]
             if len(decoder_text) == 1 and batch_size != 1:
                 decoder_text = decoder_text * batch_size
             if len(decoder_text) != batch_size:
@@ -321,7 +338,8 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
             outputs = keras.tree.map_structure(
                 lambda t: keras.ops.squeeze(t, 0), outputs
             )
-        return outputs
+        # Inside a Grain pipeline this returns NumPy arrays.
+        return convert_preprocessing_outputs_python(outputs)
 
     @preprocessing_function
     def _generate_preprocess_tf(
@@ -440,10 +458,10 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
     def _generate_postprocess_tf(self, x):
         if not self.built:
             self.build(None)
-        token_ids = keras.ops.convert_to_numpy(x["decoder_token_ids"])
-        padding_mask = keras.ops.convert_to_numpy(x["decoder_padding_mask"])
         token_ids = strip_to_ragged(
-            token_ids, padding_mask, self._ids_to_strip()
+            x["decoder_token_ids"],
+            x["decoder_padding_mask"],
+            self._ids_to_strip(),
         )
         return self.tokenizer.detokenize(token_ids)
 

@@ -290,6 +290,43 @@ class TestWhisperConverter(TestCase):
             },
         )
 
+    def test_load_preprocessor_config_return_timestamps(self):
+        preset = self.get_temp_dir()
+        _write_json_preset(preset)
+        generation_config = _generation_config(multilingual=False)
+        generation_config["return_timestamps"] = True
+        _write_json(preset, "generation_config.json", generation_config)
+        config = convert_whisper.load_preprocessor_config(
+            preset, _hf_config(multilingual=False)
+        )
+        self.assertEqual(
+            config, {"decoder_sequence_length": 10, "return_timestamps": True}
+        )
+
+    def test_multilingual_fallback_without_generation_config(self):
+        # Without `generation_config.json`, a vocabulary of 51865 or more
+        # tokens is multilingual and one of 51864 is English-only, as in
+        # Hugging Face.
+        for vocab_size, multilingual in ((51864, False), (51865, True)):
+            preset = self.get_temp_dir()
+            _write_json_preset(preset, multilingual=True)
+            os.remove(os.path.join(preset, "generation_config.json"))
+            hf_config = _hf_config(multilingual=True, vocab_size=vocab_size)
+            _write_json(preset, "config.json", hf_config)
+            tokenizer = convert_whisper.convert_tokenizer(
+                WhisperTokenizer, preset
+            )
+            config = convert_whisper.load_preprocessor_config(preset, hf_config)
+            # Without `forced_decoder_ids` the language and task stay unset.
+            self.assertEqual(config, {"decoder_sequence_length": 10})
+            if multilingual:
+                # The language tokens come from the vocabulary layout.
+                self.assertEqual(
+                    sorted(tokenizer.language_tokens), LANGUAGE_TOKENS
+                )
+            else:
+                self.assertIsNone(tokenizer.language_tokens)
+
     def test_load_task_config(self):
         preset = self.get_temp_dir()
         _write_json_preset(preset)
