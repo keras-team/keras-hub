@@ -381,6 +381,15 @@ class Flux2Backbone(Backbone):
         # backend: their weights are saved and loaded with the backbone.
         self.text_encoder = text_encoder
         self.vae = vae
+        # Before Keras 3.15, `Functional.__init__()` replaces `self._layers`
+        # with a new list, so the tracker records layers set afterwards in a
+        # list that is no longer `self._layers`, and their weights are not
+        # part of the backbone's. Add the components explicitly.
+        for component in (text_encoder, vae):
+            if component is not None and not any(
+                layer is component for layer in self._layers
+            ):
+                self._layers.append(component)
 
     def get_config(self):
         config = super().get_config()
