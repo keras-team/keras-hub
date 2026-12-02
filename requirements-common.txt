@@ -25,7 +25,6 @@ rouge-score==0.1.2
 tensorflow-datasets==4.9.10
 safetensors==0.8.0
 pillow==13.0.0
-openvino==2026.4.1
 transformers==5.23.0
 # Transitive deps.
 numpy==2.4.6

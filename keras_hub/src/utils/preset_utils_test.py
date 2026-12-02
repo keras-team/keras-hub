@@ -1,4 +1,5 @@
 import json
+import ntpath
 import os
 from unittest import mock
 
@@ -18,7 +19,9 @@ from keras_hub.src.tokenizers.tokenizer import Tokenizer
 from keras_hub.src.utils.keras_utils import sharded_weights_available
 from keras_hub.src.utils.preset_utils import CONFIG_FILE
 from keras_hub.src.utils.preset_utils import get_file
+from keras_hub.src.utils.preset_utils import tf_copy_gfile_to_cache
 from keras_hub.src.utils.preset_utils import upload_preset
+from keras_hub.src.utils.tensor_utils import tf
 
 try:
     from kagglehub.exceptions import KaggleApiHTTPError
@@ -143,6 +146,7 @@ class PresetUtilsTest(TestCase):
             BertBackbone.from_preset(preset_dir)
 
     @pytest.mark.large
+    @pytest.mark.requires_tf
     def test_tf_file_io(self):
         # Load a model from Kaggle to use as a test model.
         preset = "bert_tiny_en_uncased"
@@ -278,3 +282,23 @@ class PresetUtilsTest(TestCase):
     def test_custom_config_file(self):
         tokenizer = Tokenizer(config_file="clip_l_tokenizer.json")
         self.assertEqual(tokenizer.config_file, "clip_l_tokenizer.json")
+
+    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed")
+    def test_tf_copy_gfile_to_cache_uses_posix_url(self):
+        with (
+            mock.patch.object(tf.io.gfile, "copy") as mock_copy,
+            mock.patch.dict("os.environ", {"KERAS_HOME": "C:\\keras"}),
+            mock.patch("os.access", return_value=True),
+            mock.patch("os.makedirs"),
+            mock.patch("os.path", ntpath),
+            mock.patch("ntpath.exists", return_value=False),
+        ):
+            tf_copy_gfile_to_cache(
+                "gs://bucket/model", "assets/tokenizer/vocabulary.txt"
+            )
+
+        mock_copy.assert_called_once()
+        copy_url = mock_copy.call_args[0][0]
+        self.assertEqual(
+            copy_url, "gs://bucket/model/assets/tokenizer/vocabulary.txt"
+        )
