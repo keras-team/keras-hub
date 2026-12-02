@@ -330,17 +330,24 @@ def load_preprocessor_config(preset, transformers_config):
 
     `decoder_sequence_length` follows `max_target_positions`.
     `return_timestamps` comes from `generation_config.json` when it is set
-    there, and the language and task come from its `forced_decoder_ids` when
-    it pins them.
+    there, unless `forced_decoder_ids` pins `<|notimestamps|>`. The language
+    and task come from `forced_decoder_ids` when it pins them.
+
+    Note that `WhisperAudioToText` does not apply Hugging Face's timestamp
+    logits rules, so with `return_timestamps=True` the generated timestamp
+    tokens are not forced into increasing pairs.
     """
     config = {
         "decoder_sequence_length": transformers_config["max_target_positions"],
     }
     generation_config = _load_generation_config(preset)
+    forced_decoder_ids = generation_config.get("forced_decoder_ids") or []
+    forced_token_ids = {token_id for _, token_id in forced_decoder_ids}
     if generation_config.get("return_timestamps") is not None:
+        no_timestamps_token_id = generation_config.get("no_timestamps_token_id")
         config["return_timestamps"] = bool(
             generation_config["return_timestamps"]
-        )
+        ) and (no_timestamps_token_id not in forced_token_ids)
     if not _is_multilingual(
         generation_config, transformers_config["vocab_size"]
     ):
@@ -353,7 +360,6 @@ def load_preprocessor_config(preset, transformers_config):
         token_id: task
         for task, token_id in generation_config.get("task_to_id", {}).items()
     }
-    forced_decoder_ids = generation_config.get("forced_decoder_ids") or []
     for _, token_id in forced_decoder_ids:
         if token_id in id_to_language:
             config["language"] = id_to_language[token_id]

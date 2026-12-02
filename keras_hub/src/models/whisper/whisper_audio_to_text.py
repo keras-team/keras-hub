@@ -521,11 +521,12 @@ def _rank(x):
         return len(x.shape)
     if isinstance(x, (str, bytes)):
         return 0
-    try:
-        return np.ndim(x)
-    except ValueError:
-        # A list of waveforms with different lengths.
-        return 2
+    if isinstance(x, (list, tuple)):
+        # Read the rank from the nesting instead of `np.ndim`, which fails
+        # (or, before NumPy 1.24, returns 1) for a list of waveforms with
+        # different lengths, and cannot read a list of device tensors.
+        return 1 + (_rank(x[0]) if len(x) > 0 else 0)
+    return np.ndim(x)
 
 
 def _add_batch_dim(x):

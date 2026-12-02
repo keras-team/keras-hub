@@ -137,6 +137,21 @@ class WhisperAudioToTextPreprocessorTest(TestCase):
         self.assertEqual(preprocessor.get_config()["language"], "fr")
         self.assertEqual(preprocessor.decoder_packer.start_value, prefix)
 
+        # A value of the wrong type is rolled back too.
+        with self.assertRaises(AttributeError):
+            preprocessor.language = 1
+        self.assertEqual(preprocessor.language, "fr")
+        self.assertEqual(preprocessor.decoder_packer.start_value, prefix)
+
+        # An unbuilt preprocessor validates right away as well.
+        unbuilt = WhisperAudioToTextPreprocessor(
+            audio_converter=self.audio_converter,
+            tokenizer=mock_whisper_tokenizer(multilingual=True),
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown `language`"):
+            unbuilt.language = "xx"
+        self.assertIsNone(unbuilt.get_config()["language"])
+
         # On an English-only tokenizer, a translate task is rejected.
         preprocessor = WhisperAudioToTextPreprocessor(**self.init_kwargs)
         preprocessor.build(None)
@@ -238,6 +253,8 @@ class WhisperAudioToTextPreprocessorTest(TestCase):
         ]
         for text in [
             [b" air", b" airport"],
+            # Invalid UTF-8 is dropped, as in `tensor_to_list`.
+            [b" air\xff", b" airport"],
             np.array([" air", " airport"]),
             np.array([b" air", b" airport"]),
         ]:

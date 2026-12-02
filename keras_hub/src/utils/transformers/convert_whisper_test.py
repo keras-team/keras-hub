@@ -295,6 +295,7 @@ class TestWhisperConverter(TestCase):
         _write_json_preset(preset)
         generation_config = _generation_config(multilingual=False)
         generation_config["return_timestamps"] = True
+        generation_config["forced_decoder_ids"] = None
         _write_json(preset, "generation_config.json", generation_config)
         config = convert_whisper.load_preprocessor_config(
             preset, _hf_config(multilingual=False)
@@ -302,6 +303,16 @@ class TestWhisperConverter(TestCase):
         self.assertEqual(
             config, {"decoder_sequence_length": 10, "return_timestamps": True}
         )
+        # `forced_decoder_ids` pinning `<|notimestamps|>` wins.
+        _, added = _token_ids()
+        generation_config["forced_decoder_ids"] = [
+            [1, added["<|notimestamps|>"]]
+        ]
+        _write_json(preset, "generation_config.json", generation_config)
+        config = convert_whisper.load_preprocessor_config(
+            preset, _hf_config(multilingual=False)
+        )
+        self.assertFalse(config["return_timestamps"])
 
     def test_multilingual_fallback_without_generation_config(self):
         # Without `generation_config.json`, a vocabulary of 51865 or more

@@ -58,7 +58,9 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
         return_timestamps: bool. If `False`, `<|notimestamps|>` is added to
             the prefix so the model predicts text only. If `True`, it is left
             out and the model may predict timestamp tokens, which are kept in
-            the decoded text. Defaults to `False`.
+            the decoded text. Hugging Face's timestamp logits rules are not
+            applied, so timestamp tokens are not forced into increasing
+            pairs. Defaults to `False`.
 
     Call arguments:
         x: A dictionary with an `"audio"` key and a `"text"` key. `"audio"`
@@ -190,20 +192,19 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
     def _set_prefix_option(self, name, value):
         """Set a prefix option, keeping the old value if it is invalid.
 
-        On a built preprocessor the new control prefix is computed before
-        anything is changed, so an invalid value raises and leaves the
-        option, `get_config()`, and the packer prefix untouched.
+        The new control prefix is computed right away, so an invalid value
+        raises here and leaves the option, `get_config()`, and the packer
+        prefix untouched.
         """
         old_value = getattr(self, name)
         setattr(self, name, value)
-        if self.decoder_packer is None:
-            return
         try:
             prefix = self.decoder_prefix_ids
-        except ValueError:
+        except Exception:
             setattr(self, name, old_value)
             raise
-        self.decoder_packer.start_value = prefix
+        if self.decoder_packer is not None:
+            self.decoder_packer.start_value = prefix
 
     @property
     def language(self):
@@ -311,9 +312,12 @@ class WhisperAudioToTextPreprocessor(AudioToTextPreprocessor):
                 decoder_text = decoder_text.tolist()
             else:
                 decoder_text = list(decoder_text)
-            # `tf.data` iterators and string tensors yield `bytes`.
+            # `tf.data` iterators and string tensors yield `bytes`. Drop
+            # invalid UTF-8 like `tensor_to_list` does.
             decoder_text = [
-                t.decode("utf-8") if isinstance(t, bytes) else t
+                t.decode("utf-8", errors="ignore")
+                if isinstance(t, bytes)
+                else t
                 for t in decoder_text
             ]
             if len(decoder_text) == 1 and batch_size != 1:
