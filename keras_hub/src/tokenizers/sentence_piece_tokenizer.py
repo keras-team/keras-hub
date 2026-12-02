@@ -324,6 +324,7 @@ class SentencePieceTokenizer(tokenizer.Tokenizer):
             self._set_proto_tf(proto_bytes)
         except ImportError:
             self._sentence_piece = None
+            self._sentence_piece_detokenizer = None
 
         # Use native sentencepiece to extract vocabulary metadata.
         # This avoids TF ops (.numpy()), making this code safe in
