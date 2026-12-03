@@ -6,6 +6,10 @@ from keras.src.saving import serialization_lib
 
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tokenizers.word_piece_tokenizer import WordPieceTokenizer
+from keras_hub.src.tokenizers.word_piece_tokenizer import (
+    _normalize_with_offsets,
+)
+from keras_hub.src.utils.tensor_utils import casefold_utf8
 from keras_hub.src.utils.tensor_utils import tf
 from keras_hub.src.utils.tensor_utils import tf_text
 
@@ -512,6 +516,47 @@ class WordPieceTokenizerTest(TestCase):
         self.assertAllEqual(starts, [[0, 0, 2], [0]])
         self.assertAllEqual(ends, [[3, 2, 5], [5]])
 
+    def test_tokenize_with_offsets_normalization_merges_characters(self):
+        # Lowercasing applies NFKC, which composes the three Hangul jamo of
+        # "\u1100\u1161\u11a8" into the single syllable "각". No prefix of the
+        # jamo normalizes to a prefix of "각", so the token must span all
+        # three of them.
+        tokenizer = self.make_tokenizer(
+            vocabulary=["[UNK]", "각"], lowercase=True, strip_accents=False
+        )
+        text = "\u1100\u1161\u11a8 \u1100\u1161\u11a8"
+        tokens, starts, ends = tokenizer.tokenize_with_offsets(text)
+        self.assertAllEqual(tokens, [1, 1])
+        self.assertAllEqual(starts, [0, 4])
+        self.assertAllEqual(ends, [3, 7])
+
+    def test_tokenize_with_offsets_long_combining_run(self):
+        # Lowercasing moves the trailing "\u0323" in front of every "\u0301",
+        # as it has a lower combining class. Tracking offsets through that
+        # must not take quadratic time in the length of the run.
+        tokenizer = self.make_tokenizer(
+            vocabulary=["[UNK]", "a"], lowercase=True, strip_accents=False
+        )
+        text = "a" + "\u0301" * 4000 + "\u0323"
+        tokens, starts, ends = tokenizer.tokenize_with_offsets(text)
+        self.assertAllEqual(tokens, [0])
+        self.assertAllEqual(starts, [0])
+        self.assertAllEqual(ends, [len(text)])
+
+        # Count the calls to the normalization function directly, as timing
+        # would be flaky. Growing one character at a time would take one call
+        # per mark here.
+        calls = []
+
+        def normalize_fn(x):
+            calls.append(x)
+            return casefold_utf8(x)
+
+        normalized, starts, ends = _normalize_with_offsets(text, normalize_fn)
+        self.assertEqual(normalized, casefold_utf8(text))
+        self.assertEqual(len(starts), len(normalized))
+        self.assertLess(len(calls), 50)
+
     def test_tokenize_with_offsets_counts_characters(self):
         # "é" is one character but two UTF-8 bytes. Offsets count characters,
         # including for bytes and tensor inputs.
@@ -527,16 +572,23 @@ class WordPieceTokenizerTest(TestCase):
             self.assertAllEqual(starts, [[0, 2]])
             self.assertAllEqual(ends, [[1, 5]])
 
-    def test_tokenize_with_offsets_errors_in_tf_data(self):
+    def test_tokenize_with_offsets_errors_in_tf_function_and_tf_data(self):
         vocab_data = ["[UNK]", "the", "fox"]
         tokenizer = self.make_tokenizer(vocabulary=vocab_data)
         ds = tf.data.Dataset.from_tensor_slices(["the fox"])
         with self.assertRaisesRegex(NotImplementedError, "tf.data"):
             ds.map(tokenizer.tokenize_with_offsets)
 
+        @tf.function
+        def tokenize_fn(inputs):
+            return tokenizer.tokenize_with_offsets(inputs)
+
+        with self.assertRaisesRegex(NotImplementedError, "tf.function"):
+            tokenize_fn(tf.constant(["the fox"]))
+
     def test_tokenize_with_offsets_matches_tokenize(self):
-        if not self._allow_python_workflow:
-            self.skipTest("Parity test only runs from the python path.")
+        # In `WordPieceTokenizerTFTest`, `tokenize()` runs on the TF path, so
+        # this also compares the Python offsets path with `tf_text`.
         corpus = [
             "The quick brown fox.",
             "hi[MASK]there, you! [CLS]x",
@@ -568,7 +620,7 @@ class WordPieceTokenizerTest(TestCase):
             {"dtype": "string", "lowercase": True, "strip_accents": True},
             {"sequence_length": 8},
         ]:
-            tokenizer = WordPieceTokenizer(vocabulary=vocab_data, **kwargs)
+            tokenizer = self.make_tokenizer(vocabulary=vocab_data, **kwargs)
             tokens, starts, ends = tokenizer.tokenize_with_offsets(corpus)
             self.assertAllEqual(tokens, tokenizer.tokenize(corpus))
             for text in corpus:

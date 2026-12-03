@@ -130,6 +130,12 @@ PY_CJK_REGEX = r"|".join(
 # the unknown token.
 MAX_BYTES_PER_WORD = 100
 
+# How many characters `_normalize_with_offsets` grows a chunk by one at a time
+# before it grows to whole runs of combining marks. Unicode's Stream-Safe Text
+# Format (UAX #15) caps a run of combining marks at 30 characters, so this
+# only applies to text that falls outside it.
+_MAX_CHAR_STEPS = 32
+
 
 @functools.lru_cache(maxsize=32)
 def _get_split_patterns(split_on_cjk, special_tokens):
@@ -189,6 +195,14 @@ def _normalize_with_offsets(text, normalize_fn):
     normalized = normalize_fn(text)
     if normalized == text:
         return text, list(range(len(text))), list(range(1, len(text) + 1))
+    # `next_starter[i]` is the position of the first character after `i`
+    # with canonical combining class 0, or `len(text)` if there is none.
+    next_starter = [len(text)] * len(text)
+    for i in range(len(text) - 2, -1, -1):
+        if unicodedata.combining(text[i + 1]) == 0:
+            next_starter[i] = i + 1
+        else:
+            next_starter[i] = next_starter[i + 1]
     starts, ends = [], []
     start = 0
     while start < len(text):
@@ -197,8 +211,19 @@ def _normalize_with_offsets(text, normalize_fn):
         # each chunk until its normalization lines up with the full one.
         end = start + 1
         chunk = normalize_fn(text[start:end])
+        steps = 0
         while end < len(text) and not normalized.startswith(chunk, len(starts)):
-            end += 1
+            # Grow one character at a time, so offsets stay as fine as
+            # possible. Each step normalizes the chunk again, so on a long
+            # run of combining marks that normalization reorders this would
+            # take quadratic time. After `_MAX_CHAR_STEPS`, grow to the next
+            # character with combining class 0 instead, as normalization
+            # only reorders marks within such a run.
+            if steps < _MAX_CHAR_STEPS:
+                end += 1
+            else:
+                end = next_starter[end]
+            steps += 1
             chunk = normalize_fn(text[start:end])
         if end == len(text):
             chunk = normalized[len(starts) :]
@@ -945,9 +970,12 @@ class WordPieceTokenizer(tokenizer.Tokenizer):
 
         The offsets of a token are the start (inclusive) and end (exclusive)
         of the span of input text it was produced from. They count
-        characters, as Python string indexing does, and refer to the string
-        as passed in, before any lowercasing or accent stripping. So
-        `inputs[start:end]` is the text behind a token.
+        characters of the input string, as Python string indexing does, and
+        not bytes. They refer to the string as passed in, before any
+        lowercasing or accent stripping. So for a token with offsets
+        `(start, end)`, `text[start:end]` is the text behind it, where `text`
+        is its input string as a Python `str` (decoded from UTF-8 if it was
+        passed as bytes or a tensor).
 
         A word that maps to the `oov_token` is covered by that single token.
         If `sequence_length` is set, offsets are truncated like the tokens
@@ -958,13 +986,16 @@ class WordPieceTokenizer(tokenizer.Tokenizer):
         inside a `tf.function` or a `tf.data` pipeline.
 
         Args:
-            inputs: A string, or a list, array or tensor of strings. Accepts
-                the same inputs as `tokenize()`.
+            inputs: str, bytes, list, array or tensor. The strings to
+                tokenize. Accepts the same inputs as `tokenize()`.
 
         Returns:
             A tuple `(tokens, start_offsets, end_offsets)`. `tokens` is the
-            output of `tokenize()`. `start_offsets` and `end_offsets` are
-            `"int32"` and have the same shape as `tokens`.
+            output of `tokenize()`. `start_offsets` and `end_offsets` have the
+            same shape as `tokens`, and match how `tokenize()` returns it:
+            dense outputs (a single string, or any input when
+            `sequence_length` is set) are `"int32"` NumPy arrays, and ragged
+            batches are nested Python lists of ints.
         """
         self._check_vocabulary()
         if in_tf_function():
