@@ -1,3 +1,4 @@
+import pathlib
 from unittest import mock
 
 import keras
@@ -9,13 +10,16 @@ from keras_hub.src.tokenizers.byte_pair_tokenizer import BytePairTokenizer
 from keras_hub.src.tokenizers.byte_pair_tokenizer import split_strings_for_bpe
 from keras_hub.src.utils.tensor_utils import tf
 
-VOCAB_PATH = keras.utils.get_file(
-    None,
-    "https://storage.googleapis.com/keras-nlp/models/roberta_base/vocab.json",
+# A subset of the RoBERTa vocabulary and merges that covers the strings in
+# these tests. See `tools/bpe_testing/create_byte_pair_test_vocab.py`.
+TEST_DATA_DIR = pathlib.Path(__file__).parent.parent / "tests" / "test_data"
+VOCAB_PATH = str(TEST_DATA_DIR / "byte_pair_test_vocab.json")
+MERGE_PATH = str(TEST_DATA_DIR / "byte_pair_test_merges.txt")
+ROBERTA_VOCAB_URL = (
+    "https://storage.googleapis.com/keras-nlp/models/roberta_base/vocab.json"
 )
-MERGE_PATH = keras.utils.get_file(
-    None,
-    "https://storage.googleapis.com/keras-nlp/models/roberta_base/merges.txt",
+ROBERTA_MERGES_URL = (
+    "https://storage.googleapis.com/keras-nlp/models/roberta_base/merges.txt"
 )
 
 
@@ -42,8 +46,8 @@ class BytePairTokenizerTest(TestCase):
                 "I am also a test string",
             ],
             expected_output=[
-                [100, 524, 95, 10, 1296, 6755],
-                [100, 524, 67, 10, 1296, 6755],
+                [19, 69, 18, 6, 110, 152],
+                [19, 69, 15, 6, 110, 152],
             ],
         )
 
@@ -51,7 +55,7 @@ class BytePairTokenizerTest(TestCase):
         input_data = ["brown.", "black."]
         call_output = self.tokenizer(input_data)
         tokenize_output = self.tokenizer.tokenize(input_data)
-        expected = [[31876, 4], [14178, 4]]
+        expected = [[221, 4], [189, 4]]
         self.assertAllEqual(call_output, expected)
         self.assertAllEqual(tokenize_output, expected)
 
@@ -59,7 +63,7 @@ class BytePairTokenizerTest(TestCase):
     def test_tokenize_tensor_input(self):
         input_data = tf.convert_to_tensor(["brown.", "black."])
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, [[31876, 4], [14178, 4]])
+        self.assertAllEqual(encoded, [[221, 4], [189, 4]])
 
     def test_tokenize_string_output(self):
         input_data = ["quick brown fox.", "slow black bear."]
@@ -132,7 +136,7 @@ class BytePairTokenizerTest(TestCase):
     def test_tokenize_scalar_input(self):
         input_data = "brown."
         encoded = self.tokenizer.tokenize(input_data)
-        self.assertAllEqual(encoded, [31876, 4])
+        self.assertAllEqual(encoded, [221, 4])
 
     def test_tokenize_scalar_dtype(self):
         # An unbatched sequence is dense, so it must come back with the
@@ -203,6 +207,40 @@ class BytePairTokenizerTest(TestCase):
         self.assertEqual(tokenizer.token_to_id("ab"), 2)
         with self.assertRaises(ValueError):
             tokenizer.token_to_id("missing")
+
+    def test_empty_merges(self):
+        # Without merges, every word is split into single characters.
+        vocab = {"a": 0, "b": 1, "c": 2, "ab": 3}
+        for merges in ([], ["#version: 0.2"]):
+            tokenizer = BytePairTokenizer(
+                vocabulary=vocab,
+                merges=merges,
+                _allow_python_workflow=self._allow_python_workflow,
+            )
+            self.assertAllEqual(tokenizer(["ab", "abc"]), [[0, 1], [0, 1, 2]])
+            self.assertAllEqual(tokenizer.detokenize([[0, 1, 2]]), ["abc"])
+
+    @pytest.mark.large
+    def test_roberta_vocabulary(self):
+        # Check the full RoBERTa vocabulary that the test fixture is taken
+        # from. Needs network access.
+        tokenizer = BytePairTokenizer(
+            vocabulary=keras.utils.get_file(
+                "roberta_base_vocab.json", ROBERTA_VOCAB_URL
+            ),
+            merges=keras.utils.get_file(
+                "roberta_base_merges.txt", ROBERTA_MERGES_URL
+            ),
+            _allow_python_workflow=self._allow_python_workflow,
+        )
+        input_data = ["I am just a test string", "Hello\n\nHello", "brown."]
+        expected = [
+            [100, 524, 95, 10, 1296, 6755],
+            [31414, 50140, 31414],
+            [31876, 4],
+        ]
+        self.assertAllEqual(tokenizer(input_data), expected)
+        self.assertAllEqual(tokenizer.detokenize(expected), input_data)
 
     def test_bpe_subclasses_tf_workflow_without_tensorflow(self):
         if not self._allow_python_workflow:
@@ -277,42 +315,41 @@ class BytePairTokenizerTest(TestCase):
     def test_whitespace_split(self):
         input_data = "\n\n\n  s"
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, [50140, 50118, 1437, 579])
+        self.assertAllEqual(encoded, [318, 296, 114, 75])
 
         input_data = "  \n\n\ns"
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, [1437, 1437, 50140, 50118, 29])
+        self.assertAllEqual(encoded, [114, 114, 318, 296, 10])
 
         # This is important for Llama3 which uses the \n\n sequence in chat
         # templates: \n\n must be tokenized as a single token
         input_data = "Hello\n\nHello"
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, [31414, 50140, 31414])
+        self.assertAllEqual(encoded, [220, 318, 220])
 
         input_data = "Hello\n\n\n\nHello"
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, [31414, 50140, 50140, 31414])
+        self.assertAllEqual(encoded, [220, 318, 318, 220])
 
         input_data = "Hello\n\n"
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, [31414, 50140])
+        self.assertAllEqual(encoded, [220, 318])
 
         input_data = "Hello\n\n\n\n"
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, [31414, 50140, 50140])
+        self.assertAllEqual(encoded, [220, 318, 318])
 
     def test_special_whitespace(self):
         input_data = "\xa0 \xa0 \x3000 s"
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, [50141, 50143, 12096, 579])
+        self.assertAllEqual(encoded, [319, 320, 183, 75])
 
     def test_cjk_input(self):
         input_data = "素晴らしい！芭比Q啦～"
         # Black formats long list by one element per line, which is bad to read.
-        expected = [36714, 20024, 21402, 37127, 27, 20024, 48945, 47918]
-        expected += [47780, 43251, 4394, 10172, 36484, 27969, 12410, 37127]
-        expected += [10965, 10674, 1864, 42393, 15722, 18164, 43251, 10809]
-        expected += [17772]
+        expected = [228, 206, 207, 229, 8, 206, 259, 254, 252, 238, 140, 168]
+        expected += [227, 219, 184, 229, 176, 173, 121, 237, 198, 201, 238]
+        expected += [174, 200]
         encoded = self.tokenizer(input_data)
         self.assertAllEqual(encoded, expected)
 
