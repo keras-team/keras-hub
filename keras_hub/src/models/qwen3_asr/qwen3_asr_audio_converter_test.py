@@ -131,22 +131,18 @@ class Qwen3ASRAudioConverterTest(TestCase):
         actual = odd_converter(np.zeros((1, 8000), dtype="float32"))
         self.assertEqual(spec.shape, (None, actual.shape[1], 128))
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed")
     def test_feature_extractor_basics(self):
-        audio = tf.constant(
-            np.stack(
-                [
-                    np.pad(np.zeros((4000,), dtype="float32"), (0, 4000)),
-                    np.zeros((8000,), dtype="float32"),
-                ]
-            )
+        audio = np.stack(
+            [
+                np.pad(np.zeros((4000,), dtype="float32"), (0, 4000)),
+                np.zeros((8000,), dtype="float32"),
+            ]
         )
-        with tf.device("/CPU:0"):
-            self.run_preprocessing_layer_test(
-                cls=Qwen3ASRAudioConverter,
-                init_kwargs={"min_length": 8000},
-                input_data=audio,
-            )
+        self.run_preprocessing_layer_test(
+            cls=Qwen3ASRAudioConverter,
+            init_kwargs={"min_length": 8000},
+            input_data=audio,
+        )
 
     def test_audio_longer_than_default_max_length(self):
         converter = Qwen3ASRAudioConverter(n_window=50)
@@ -156,7 +152,7 @@ class Qwen3ASRAudioConverterTest(TestCase):
 
         self.assertEqual(output.shape, (2, 3100, 128))
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed")
+    @pytest.mark.requires_tf
     def test_python_matches_tf(self):
         converter = Qwen3ASRAudioConverter(min_length=8000, n_window=50)
         rng = np.random.default_rng(42)

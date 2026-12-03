@@ -115,7 +115,7 @@ class Qwen3ASRTokenizerTest(TestCase):
                 [" airplane", " airplane at"],
             )
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed")
+    @pytest.mark.requires_tf
     def test_detokenize_tf_workflow_and_dataset(self):
         tokenizer = Qwen3ASRTokenizer(**self.init_kwargs)
         token_ids = [

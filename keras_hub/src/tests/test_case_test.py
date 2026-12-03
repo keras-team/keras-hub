@@ -10,6 +10,7 @@ from unittest import mock
 import grain
 import keras
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
@@ -84,7 +85,7 @@ class AssertionsTest(TestCase):
                 ((make_a(),), (torch.ones(4, requires_grad=True) * 2,)),
             )
 
-    @unittest.skipIf(tf is None, "Requires TF")
+    @pytest.mark.requires_tf
     def test_sparse_tensors(self):
         st1 = tf.SparseTensor(
             indices=[[0, 0], [1, 2]], values=[1.0, 2.0], dense_shape=[3, 4]
@@ -177,7 +178,7 @@ class AssertionsTest(TestCase):
         with self.assertRaises(AssertionError):
             self.assertAllEqual([[1, 2], [3]], [[1, 2], 3])
 
-    @unittest.skipIf(tf is None, "Requires TF")
+    @pytest.mark.requires_tf
     def test_ragged_tensors(self):
         ragged = tf.ragged.constant([[9, 10, 11, 12], [9, 12]])
         self.assertAllEqual(ragged, [[9, 10, 11, 12], [9, 12]])
@@ -265,7 +266,7 @@ class AssertionsTest(TestCase):
                 nt(a=[1.0], b=[2.0, 3.0]), nt2(b=[1.0], a=[2.0, 3.0])
             )
 
-    @unittest.skipIf(tf is None, "Requires TensorFlow")
+    @pytest.mark.requires_tf
     def test_ragged_is_not_equal_to_dense(self):
         with self.assertRaises(AssertionError):
             self.assertAllEqual(
@@ -273,7 +274,7 @@ class AssertionsTest(TestCase):
                 tf.constant([[1, 2], [3, 4]]),
             )
 
-    @unittest.skipIf(tf is None, "Requires TensorFlow")
+    @pytest.mark.requires_tf
     def test_string_ragged_and_dense_compare_by_value(self):
         self.assertAllEqual(
             tf.ragged.constant([["a"], ["b"]]),
@@ -305,7 +306,7 @@ class AssertionsTest(TestCase):
         with self.assertRaises(AssertionError):
             self.assertAllClose([[1.0], ["a"]], [["1.0"], ["a"]])
 
-    @unittest.skipIf(tf is None, "Requires TensorFlow")
+    @pytest.mark.requires_tf
     def test_assert_equal_ragged_vs_dense(self):
         ragged = tf.ragged.constant([[1, 2], [3, 4]])
         dense = tf.constant([[1, 2], [3, 4]])
@@ -456,7 +457,7 @@ class GrainSourceFromTensorSlicesTest(TestCase):
         self.assertEqual(float(sw), 1.0)
         assert_grain_safe_types(ds[1])
 
-    @unittest.skipIf(tf is None, "Requires TF")
+    @pytest.mark.requires_tf
     def test_ragged_and_string_tensors(self):
         ragged = tf.ragged.constant([[1, 2, 3], [4]])
         strings = tf.constant(["a", "bb"])
@@ -518,12 +519,11 @@ class LeakyLayer(keras.layers.Layer):
 
 
 class GrainHarnessTest(TestCase):
-    @unittest.skipIf(tf is None, "Requires TF")
     def test_grain_checks_pass_for_grain_safe_layer(self):
         layer = StartEndPacker(
             sequence_length=4, start_value=1, end_value=2, pad_value=0
         )
-        input_data = tf.ragged.constant([[5, 6], [7]])
+        input_data = [[5, 6], [7]]
         expected = [[1, 5, 6, 2], [1, 7, 2, 0]]
         self.run_grain_preprocessing_test(layer, input_data, expected)
 

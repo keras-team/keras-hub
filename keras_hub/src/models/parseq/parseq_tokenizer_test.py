@@ -1,6 +1,7 @@
 import os
 
 import keras
+import pytest
 from keras.src.saving import serialization_lib
 
 from keras_hub.src.models.parseq.parseq_tokenizer import PARSEQ_VOCAB
@@ -8,6 +9,7 @@ from keras_hub.src.models.parseq.parseq_tokenizer import PARSeqTokenizer
 from keras_hub.src.tests.test_case import TestCase
 
 
+@pytest.mark.requires_tf
 class PARSeqTokenizerTest(TestCase):
     def setUp(self):
         self.tokenizer = PARSeqTokenizer()
