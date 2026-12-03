@@ -76,19 +76,13 @@ class Gemma4UnifiedAudioEmbedderTest(TestCase):
         embedder = self._make_embedder(layer_norm_epsilon=1e-5)
         self.assertAlmostEqual(embedder.layer_norm_epsilon, 1e-5)
 
-    def test_with_partial_mask(self):
-        """Partial audio mask should not cause errors.
-
-        Masked positions should be exactly zero.
-        """
+    def test_exact_output(self):
+        """Deterministic weights match pinned float32 output."""
         embedder = self._make_embedder()
         audio_features = np.ones((2, 10, 16), dtype="float32")
         audio_mask = np.ones((2, 10), dtype="bool")
 
-        # Build first
         embedder(audio_features, audio_mask)
-
-        # Set deterministic weights
         rng = np.random.default_rng(0)
         embedder.set_weights(
             [
@@ -110,6 +104,27 @@ class Gemma4UnifiedAudioEmbedderTest(TestCase):
             0.28178325,
             -0.14632004,
         ]
-        # Measured on CPU; 1e-3 covers TF32 drift in the GPU matrix (a x2
-        # mutation moves these values by ~1).
+        # Measured on CPU; 1e-3 covers TF32 drift in the GPU matrix.
         self.assertAllClose(out_np[0, 0, :5], expected, atol=1e-3)
+
+    def test_with_partial_mask(self):
+        """Partial boolean mask leaves unmasked positions identical to full."""
+        import keras
+
+        embedder = self._make_embedder()
+        rng = np.random.default_rng(1)
+        audio_features = rng.standard_normal((2, 10, 16)).astype("float32")
+        full_mask = np.ones((2, 10), dtype="bool")
+        partial_mask = np.ones((2, 10), dtype="bool")
+        partial_mask[0, 6:] = False
+        partial_mask[1, 4:] = False
+
+        out_full = keras.ops.convert_to_numpy(
+            embedder(audio_features, full_mask)
+        )
+        out_partial = keras.ops.convert_to_numpy(
+            embedder(audio_features, partial_mask)
+        )
+        self.assertEqual(out_partial.shape, (2, 10, 32))
+        self.assertAllClose(out_partial[0, :6], out_full[0, :6], atol=1e-5)
+        self.assertAllClose(out_partial[1, :4], out_full[1, :4], atol=1e-5)

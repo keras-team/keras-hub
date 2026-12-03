@@ -121,3 +121,20 @@ class Gemma4UnifiedAudioConverterTest(TestCase):
         waveform = np.zeros(16000, dtype="float32")
         out = converter(waveform)
         self.assertEqual(out.shape, (25, 640))
+
+    def test_tf_data_map(self):
+        """Works inside tf.data.Dataset.map on all backends."""
+        import tensorflow as tf
+
+        converter = Gemma4UnifiedAudioConverter(**self.init_kwargs)
+        batch = np.ones((2, 25), dtype="float32")
+        ds = tf.data.Dataset.from_tensor_slices(batch).batch(2).map(converter)
+        for item in ds.take(1):
+            self.assertEqual(tuple(item.shape), (2, 3, 10))
+
+    def test_ragged_waveform_list(self):
+        """Variable-length list of 1-D waveforms pads per clip."""
+        converter = Gemma4UnifiedAudioConverter(**self.init_kwargs)
+        clips = [np.ones(10, dtype="float32"), np.ones(25, dtype="float32")]
+        out = converter(clips)
+        self.assertEqual(tuple(out.shape), (2, 3, 10))

@@ -74,39 +74,64 @@ class Gemma4AspectRatioResizing(keras.layers.Layer):
             target_width = tf.cast(
                 tf.floor(ideal_width / side_mult_f) * side_mult_f, "int32"
             )
-            target_height = tf.maximum(target_height, side_mult)
-            target_width = tf.maximum(target_width, side_mult)
+            max_side = tf.cast(self.max_soft_tokens * side_mult, "int32")
+            side_mult_i = tf.cast(side_mult, "int32")
+            zero_h = tf.equal(target_height, 0)
+            zero_w = tf.equal(target_width, 0)
+            capped_w = tf.maximum(
+                tf.minimum((width // height) * side_mult_i, max_side),
+                side_mult_i,
+            )
+            capped_h = tf.maximum(
+                tf.minimum((height // width) * side_mult_i, max_side),
+                side_mult_i,
+            )
+            target_height = tf.where(
+                zero_h,
+                side_mult_i,
+                tf.where(zero_w, capped_h, target_height),
+            )
+            target_width = tf.where(
+                zero_w,
+                side_mult_i,
+                tf.where(zero_h, capped_w, target_width),
+            )
+            target_height = tf.maximum(target_height, side_mult_i)
+            target_width = tf.maximum(target_width, side_mult_i)
             float_inputs = tf.cast(inputs, "float32")
             if self.two_pass_uint8_resize:
-                a = tf.clip_by_value(
-                    tf.image.resize(
-                        float_inputs,
-                        size=(height, target_width),
-                        method=tf.image.ResizeMethod.BICUBIC,
-                        antialias=True,
-                    ),
-                    0.0,
-                    255.0,
-                )
-                a = tf.round(a)
-                b = tf.clip_by_value(
-                    tf.image.resize(
-                        a,
-                        size=(target_height, target_width),
-                        method=tf.image.ResizeMethod.BICUBIC,
-                        antialias=True,
-                    ),
-                    0.0,
-                    255.0,
-                )
-                clipped = tf.round(b)
+
+                def _two_pass_tf():
+                    a = tf.clip_by_value(
+                        tf.image.resize(
+                            float_inputs,
+                            size=(height, target_width),
+                            method=tf.image.ResizeMethod.BICUBIC,
+                            antialias=True,
+                        ),
+                        0.0,
+                        255.0,
+                    )
+                    a = tf.round(a)
+                    b = tf.clip_by_value(
+                        tf.image.resize(
+                            a,
+                            size=(target_height, target_width),
+                            method=tf.image.ResizeMethod.BICUBIC,
+                            antialias=True,
+                        ),
+                        0.0,
+                        255.0,
+                    )
+                    return tf.round(b)
+
                 clipped = tf.cond(
                     tf.logical_and(
                         tf.equal(height, target_height),
                         tf.equal(width, target_width),
                     ),
                     lambda: float_inputs,
-                    lambda: clipped,
+                    _two_pass_tf,
                 )
             else:
                 resized = tf.image.resize(
@@ -139,36 +164,70 @@ class Gemma4AspectRatioResizing(keras.layers.Layer):
                 * ops.cast(side_mult, "float32"),
                 "int32",
             )
+            max_side = self.max_soft_tokens * side_mult
+            zero_h = ops.equal(target_height, 0)
+            zero_w = ops.equal(target_width, 0)
+            capped_w = ops.maximum(
+                ops.minimum(
+                    ops.floor_divide(
+                        ops.cast(width, "int32"), ops.cast(height, "int32")
+                    )
+                    * side_mult,
+                    max_side,
+                ),
+                side_mult,
+            )
+            capped_h = ops.maximum(
+                ops.minimum(
+                    ops.floor_divide(
+                        ops.cast(height, "int32"), ops.cast(width, "int32")
+                    )
+                    * side_mult,
+                    max_side,
+                ),
+                side_mult,
+            )
+            target_height = ops.where(
+                zero_h,
+                side_mult,
+                ops.where(zero_w, capped_h, target_height),
+            )
+            target_width = ops.where(
+                zero_w,
+                side_mult,
+                ops.where(zero_h, capped_w, target_width),
+            )
             target_height = ops.maximum(target_height, side_mult)
             target_width = ops.maximum(target_width, side_mult)
             float_inputs = ops.cast(inputs, "float32")
             if self.two_pass_uint8_resize:
-                a = ops.clip(
-                    ops.image.resize(
-                        float_inputs,
-                        size=(int(height), int(target_width)),
-                        interpolation="bicubic",
-                        antialias=True,
-                    ),
-                    0.0,
-                    255.0,
-                )
-                a = ops.round(a)
-                b = ops.clip(
-                    ops.image.resize(
-                        a,
-                        size=(int(target_height), int(target_width)),
-                        interpolation="bicubic",
-                        antialias=True,
-                    ),
-                    0.0,
-                    255.0,
-                )
-                clipped = ops.round(b)
                 if int(height) == int(target_height) and int(width) == int(
                     target_width
                 ):
                     clipped = float_inputs
+                else:
+                    a = ops.clip(
+                        ops.image.resize(
+                            float_inputs,
+                            size=(int(height), int(target_width)),
+                            interpolation="bicubic",
+                            antialias=True,
+                        ),
+                        0.0,
+                        255.0,
+                    )
+                    a = ops.round(a)
+                    b = ops.clip(
+                        ops.image.resize(
+                            a,
+                            size=(int(target_height), int(target_width)),
+                            interpolation="bicubic",
+                            antialias=True,
+                        ),
+                        0.0,
+                        255.0,
+                    )
+                    clipped = ops.round(b)
             else:
                 resized = ops.image.resize(
                     float_inputs,

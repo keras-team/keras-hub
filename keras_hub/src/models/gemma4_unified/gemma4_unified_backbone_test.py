@@ -4,9 +4,18 @@ import numpy as np
 import pytest
 from absl.testing import parameterized
 
-from keras_hub.src.models.gemma4.gemma4_audio_encoder import Gemma4AudioEncoder
+from keras_hub.src.models.gemma4.gemma4_backbone import Gemma4Backbone
+from keras_hub.src.models.gemma4.gemma4_decoder_block import (
+    Gemma4TextDecoderBlock,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_audio_embedder import (
+    Gemma4UnifiedAudioEmbedder,
+)
 from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (
     Gemma4UnifiedBackbone,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_decoder_block import (
+    Gemma4UnifiedTextDecoderBlock,
 )
 from keras_hub.src.models.gemma4_unified.gemma4_unified_vision_embedder import (
     Gemma4UnifiedVisionEmbedder,
@@ -109,22 +118,12 @@ class Gemma4UnifiedBackboneTest(TestCase, parameterized.TestCase):
         del self.text_backbone_input_data["vision_indices"]
 
     def test_audio_backbone_basics(self):
-        """Backbone with audio encoder."""
+        """Backbone with unified audio embedder."""
         input_feat_size = 8
         num_audio_tokens_per_clip = 4
-        audio_encoder = Gemma4AudioEncoder(
-            input_feat_size=input_feat_size,
-            hidden_size=8,
-            num_heads=2,
-            num_layers=1,
-            chunk_size=4,
-            context_left=5,
-            context_right=0,
-            sscp_conv_channels=(4, 2),
-            sscp_kernel_sizes=((3, 3), (3, 3)),
-            sscp_stride_sizes=((2, 2), (2, 2)),
-            output_proj_dims=None,
-            output_dim=8,
+        audio_encoder = Gemma4UnifiedAudioEmbedder(
+            hidden_dim=8,
+            audio_embed_dim=input_feat_size,
         )
         audio_init_kwargs = {
             **self.text_init_kwargs,
@@ -213,13 +212,85 @@ class Gemma4UnifiedBackboneTest(TestCase, parameterized.TestCase):
             (self.batch_size, self.text_sequence_length, 8),
         )
 
-    @pytest.mark.kaggle_key_required
-    @pytest.mark.extra_large
-    @pytest.mark.skip(reason="No presets yet")
-    def test_all_presets(self):
-        for preset in Gemma4UnifiedBackbone.presets:
-            self.run_preset_test(
-                cls=Gemma4UnifiedBackbone,
-                preset=preset,
-                input_data=self.text_backbone_input_data,
-            )
+    def test_subclasses_gemma4_backbone(self):
+        self.assertTrue(issubclass(Gemma4UnifiedBackbone, Gemma4Backbone))
+        model = Gemma4UnifiedBackbone(**self.text_init_kwargs)
+        self.assertIsInstance(
+            model.transformer_layers[0], Gemma4UnifiedTextDecoderBlock
+        )
+        self.assertIsInstance(
+            model.transformer_layers[0], Gemma4TextDecoderBlock
+        )
+
+    def test_zero_patch_text_only_multimodal_backbone(self):
+        """Multimodal backbone handles (1, 0, 0, patch_dim) text-only input."""
+        model = Gemma4UnifiedBackbone(**self.init_kwargs)
+        patch_dim = 3 * 4 * 4
+        data = {
+            "token_ids": np.ones((1, self.text_sequence_length), dtype="int32"),
+            "padding_mask": np.ones(
+                (1, self.text_sequence_length), dtype="int32"
+            ),
+            "position_ids": np.arange(self.text_sequence_length, dtype="int32")[
+                np.newaxis, :
+            ],
+            "pixel_values": np.zeros((1, 0, 0, patch_dim), dtype="float32"),
+            "pixel_position_ids": np.zeros((1, 0, 0, 2), dtype="int32"),
+            "vision_mask": np.zeros(
+                (1, self.text_sequence_length), dtype="int32"
+            ),
+            "vision_indices": np.zeros((1, 0), dtype="int32"),
+        }
+        out = model(data)
+        self.assertEqual(tuple(out.shape), (1, self.text_sequence_length, 8))
+
+    def test_multi_image_padding_compaction(self):
+        """Image-0 -1 padding slots must not scatter onto image-1 positions."""
+        model = Gemma4UnifiedBackbone(**self.init_kwargs)
+        patch_dim = 3 * 4 * 4
+        rng = np.random.default_rng(7)
+        pv1 = rng.standard_normal((1, 2, 4, patch_dim)).astype("float32")
+        pv2 = pv1.copy()
+        # Unequal valid counts: image 0 has 1 valid patch (slot 0) and 3
+        # padding slots (1..3); image 1 has 3 valid patches (0..2) and 1
+        # padding slot (3). Without compaction, num_patches_per_image = 4//2 = 2
+        # scatters image 0's padding slot 1 onto image 1's first token position.
+        pv2[0, 0, 1:, :] = rng.standard_normal((3, patch_dim)).astype("float32")
+
+        pos = np.full((1, 2, 4, 2), -1, dtype="int32")
+        pos[0, 0, 0, :] = [0, 0]
+        pos[0, 1, :3, :] = [[0, 0], [1, 0], [0, 1]]
+
+        vision_mask = np.zeros((1, self.text_sequence_length), dtype="int32")
+        vision_mask[0, 4:5] = 1
+        vision_mask[0, 12:15] = 1
+        vision_indices = np.array([[4, 12, 13, 14]], dtype="int32")
+
+        base = {
+            "token_ids": np.ones((1, self.text_sequence_length), dtype="int32"),
+            "padding_mask": np.ones(
+                (1, self.text_sequence_length), dtype="int32"
+            ),
+            "position_ids": np.arange(self.text_sequence_length, dtype="int32")[
+                np.newaxis, :
+            ],
+            "pixel_position_ids": pos,
+            "vision_mask": vision_mask,
+            "vision_indices": vision_indices,
+        }
+        out1 = model({**base, "pixel_values": pv1})
+        out2 = model({**base, "pixel_values": pv2})
+        self.assertAllClose(out1, out2, atol=0.0, rtol=0.0)
+
+    @pytest.mark.large
+    def test_local_preset(self):
+        import os
+
+        preset_dir = os.path.join(self.get_temp_dir(), "local_backbone_preset")
+        backbone = Gemma4UnifiedBackbone(**self.text_init_kwargs)
+        backbone.save_to_preset(preset_dir)
+        self.run_preset_test(
+            cls=Gemma4UnifiedBackbone,
+            preset=preset_dir,
+            input_data=self.text_backbone_input_data,
+        )

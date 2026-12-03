@@ -1,3 +1,4 @@
+import keras
 import numpy as np
 import tensorflow as tf
 from keras import ops
@@ -111,6 +112,48 @@ class Gemma4UnifiedImageConverterTest(tf.test.TestCase):
         outputs = converter(img)
         pv = ops.convert_to_numpy(outputs["pixel_values"])
         self.assertAllInRange(pv, -1.0, 1.1)
+
+    def test_extreme_aspect_ratio_long_side_cap(self):
+        """Extreme aspect ratios cap long side at max_soft_tokens*side_mult."""
+        converter = self._make_converter(max_soft_tokens=70)
+        wide = np.random.randint(0, 256, (1, 10, 2000, 3)).astype("float32")
+        tall = np.random.randint(0, 256, (1, 2000, 10, 3)).astype("float32")
+        out_w = converter(wide)
+        out_t = converter(tall)
+        self.assertEqual(tuple(out_w["pixel_values"].shape), (1, 70, 6912))
+        self.assertEqual(tuple(out_t["pixel_values"].shape), (1, 70, 6912))
+
+        ds = tf.data.Dataset.from_tensor_slices(wide).batch(1).map(converter)
+        for batch in ds.take(1):
+            self.assertEqual(tuple(batch["pixel_values"].shape), (1, 70, 6912))
+
+    def test_unbatched_3d_variable_size_list_and_symbolic_input(self):
+        """Supports 3-D unbatched, tf.data 3-D, lists, and KerasTensor."""
+        converter = self._make_converter(
+            patch_size=4, max_soft_tokens=4, pooling_kernel_size=2
+        )
+        img_3d = np.random.randint(0, 256, (16, 16, 3)).astype("float32")
+        out_3d = converter(img_3d)
+        self.assertEqual(tuple(out_3d["pixel_values"].shape), (4, 192))
+        self.assertEqual(tuple(out_3d["pixel_position_ids"].shape), (4, 2))
+
+        ds = tf.data.Dataset.from_tensor_slices(np.stack([img_3d, img_3d])).map(
+            converter
+        )
+        for item in ds.take(1):
+            self.assertEqual(tuple(item["pixel_values"].shape), (4, 192))
+
+        img_a = np.random.randint(0, 256, (16, 16, 3)).astype("float32")
+        img_b = np.random.randint(0, 256, (8, 24, 3)).astype("float32")
+        out_list = converter([img_a, img_b])
+        self.assertEqual(tuple(out_list["pixel_values"].shape), (2, 4, 192))
+
+        sym = keras.Input(shape=(None, None, 3))
+        sym_out = converter(sym)
+        self.assertEqual(tuple(sym_out["pixel_values"].shape), (None, 4, 192))
+        self.assertEqual(
+            tuple(sym_out["pixel_position_ids"].shape), (None, 4, 2)
+        )
 
 
 if __name__ == "__main__":

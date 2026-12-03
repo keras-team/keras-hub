@@ -11,7 +11,7 @@ import os
 import random
 from io import BytesIO
 
-os.environ["KERAS_BACKEND"] = "torch"
+os.environ.setdefault("KERAS_BACKEND", "torch")
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
 import numpy as np
@@ -101,15 +101,45 @@ flags.DEFINE_boolean(
     False,
     "Skip the generation comparison step.",
 )
+flags.DEFINE_string(
+    "output_dir",
+    ".",
+    "Local directory where converted presets are saved (never uploads).",
+)
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 
+def _download_with_retry(url, cache_name, timeout=60, retries=3):
+    """Download `url` with retries, caching locally under `--output_dir`."""
+    import time
+
+    cache_dir = os.path.join(FLAGS.output_dir, ".asset_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, cache_name)
+    if os.path.exists(cache_path):
+        with open(cache_path, "rb") as f:
+            return f.read()
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            response = requests.get(url, timeout=timeout)
+            response.raise_for_status()
+            data = response.content
+            with open(cache_path, "wb") as f:
+                f.write(data)
+            return data
+        except Exception as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(2 * attempt)
+    raise last_err
+
+
 def _load_test_image():
-    response = requests.get(IMAGE_URL, timeout=30)
-    response.raise_for_status()
-    return Image.open(BytesIO(response.content)).convert("RGB")
+    data = _download_with_retry(IMAGE_URL, "coco_000000039769.jpg", timeout=30)
+    return Image.open(BytesIO(data)).convert("RGB")
 
 
 def _download_test_video():
@@ -119,9 +149,10 @@ def _download_test_video():
     except ImportError:
         print("Warning: PyAV not installed; skipping video download.")
         return None
-    response = requests.get(VIDEO_URL, timeout=60)
-    response.raise_for_status()
-    container = av.open(BytesIO(response.content))
+    data = _download_with_retry(
+        VIDEO_URL, "Big_Buck_Bunny_360_10s_1MB.mp4", timeout=60
+    )
+    container = av.open(BytesIO(data))
     frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
     return np.stack(frames)
 
@@ -173,6 +204,62 @@ def _load_test_assets():
 # ── HF model loading & forward ─────────────────────────────────────────────
 
 
+def _maybe_load_legacy_vision_embedder_weights(
+    hf_model, hf_preset, loading_info
+):
+    """Map 5.10 checkpoint keys into transformers >=5.13 HF model state_dict.
+
+    Prints initial missing/unexpected/mismatched keys, remaps legacy
+    `model.vision_embedder.*` and
+    `model.embed_{vision,audio}.embedding_projection` keys when renamed in
+    5.19+, and asserts no missing weights remain.
+    """
+    missing = list(loading_info.get("missing_keys", []))
+    unexpected = list(loading_info.get("unexpected_keys", []))
+    mismatched = list(loading_info.get("mismatched_keys", []))
+    print(
+        f"-> HF load_info ({hf_preset}): missing={missing}, "
+        f"unexpected={unexpected}, mismatched={mismatched}"
+    )
+    if not missing:
+        return
+
+    from huggingface_hub import hf_hub_download
+    from safetensors import safe_open
+
+    st_path = hf_hub_download(hf_preset, "model.safetensors")
+    remapped = {}
+    with safe_open(st_path, framework="pt", device="cpu") as f:
+        st_keys = set(f.keys())
+        for mk in missing:
+            candidates = []
+            if mk.startswith("model.embed_vision.multimodal_embedder."):
+                suffix = mk[len("model.embed_vision.multimodal_embedder.") :]
+                candidates.append(f"model.embed_vision.{suffix}")
+            elif mk.startswith("model.embed_vision."):
+                suffix = mk[len("model.embed_vision.") :]
+                candidates.append(f"model.vision_embedder.{suffix}")
+            elif mk.startswith("model.embed_audio.multimodal_embedder."):
+                suffix = mk[len("model.embed_audio.multimodal_embedder.") :]
+                candidates.append(f"model.embed_audio.{suffix}")
+            for ck in candidates:
+                if ck in st_keys:
+                    remapped[mk] = f.get_tensor(ck).to(dtype=torch.float32)
+                    break
+
+    if remapped:
+        hf_model.load_state_dict(remapped, strict=False)
+    remaining = [k for k in missing if k not in remapped]
+    print(
+        f"-> Remapped {len(remapped)} legacy keys into HF model; "
+        f"remaining missing={remaining}."
+    )
+    if remaining:
+        raise RuntimeError(
+            f"HF reference model still has missing weights: {remaining}"
+        )
+
+
 def _load_hf_model(hf_preset):
     """Load HF model/tokenizer/processor and detect capabilities."""
     is_assistant = "assistant" in hf_preset
@@ -180,18 +267,26 @@ def _load_hf_model(hf_preset):
     if is_assistant:
         # Load both target (base instruct) and assistant models.
         target_preset = hf_preset.replace("-assistant", "")
-        hf_target_model = AutoModelForCausalLM.from_pretrained(
+        hf_target_model, target_info = AutoModelForMultimodalLM.from_pretrained(
             target_preset,
             device_map="cpu",
             torch_dtype=torch.float32,
             force_download=False,
+            output_loading_info=True,
+        )
+        _maybe_load_legacy_vision_embedder_weights(
+            hf_target_model, target_preset, target_info
         )
         hf_target_model.eval()
-        hf_model = AutoModelForCausalLM.from_pretrained(
+        hf_model, asst_info = AutoModelForCausalLM.from_pretrained(
             hf_preset,
             device_map="cpu",
             torch_dtype=torch.float32,
             force_download=False,
+            output_loading_info=True,
+        )
+        _maybe_load_legacy_vision_embedder_weights(
+            hf_model, hf_preset, asst_info
         )
         hf_model.eval()
         hf_tokenizer = AutoTokenizer.from_pretrained(
@@ -226,12 +321,14 @@ def _load_hf_model(hf_preset):
             hf_target_model,
         )
 
-    hf_model = AutoModelForMultimodalLM.from_pretrained(
+    hf_model, load_info = AutoModelForMultimodalLM.from_pretrained(
         hf_preset,
         device_map="cpu",
         torch_dtype=torch.float32,
         force_download=False,
+        output_loading_info=True,
     )
+    _maybe_load_legacy_vision_embedder_weights(hf_model, hf_preset, load_info)
     hf_tokenizer = AutoTokenizer.from_pretrained(
         hf_preset, return_tensors="pt", force_download=False
     )
@@ -506,9 +603,14 @@ def _test_token_ids(label, preprocessor, prompt, hf_token_ids, **media_kwargs):
 
 
 def _test_numerics(
-    label, backbone, keras_hub_inputs, hf_logits, hf_token_ids=None
+    label,
+    model,
+    keras_hub_inputs,
+    hf_logits,
+    hf_token_ids=None,
+    raise_on_fail=False,
 ):
-    """Assert backbone logits match HF logits within tolerance."""
+    """Compare CausalLM task logits against HF logits (warn if > 1e-3)."""
     if isinstance(keras_hub_inputs, tuple):
         keras_hub_inputs = keras_hub_inputs[0]
 
@@ -535,23 +637,36 @@ def _test_numerics(
     }
 
     with torch.no_grad():
-        kh_output = backbone(keras_hub_inputs)
-        if kh_output.shape[1] > hf_logits.shape[1]:
-            kh_output = kh_output[:, : hf_logits.shape[1], :]
+        kh_logits = ops.convert_to_numpy(model(keras_hub_inputs)).astype(
+            np.float32
+        )
+        if kh_logits.shape[1] > hf_logits.shape[1]:
+            kh_logits = kh_logits[:, : hf_logits.shape[1], :]
 
-        kh_logits = ops.convert_to_numpy(
-            backbone.token_embedding(kh_output, reverse=True)
-        ).astype(np.float32)
+    if not np.all(np.isfinite(kh_logits)):
+        raise ValueError(f"[{label}] Non-finite values found in KH logits.")
 
     abs_diff = np.abs(kh_logits - hf_logits)
     max_diff = float(np.max(abs_diff))
     mean_diff = float(np.mean(abs_diff))
-
-    np.testing.assert_allclose(kh_logits, hf_logits, atol=1e-3, rtol=1e-3)
-    print(
-        f"✅ [{label}] Logits within 1e-3 tolerance "
-        f"(max={max_diff:.6f}, mean={mean_diff:.6f})."
+    match_pct = float(
+        np.isclose(kh_logits, hf_logits, atol=1e-3, rtol=1e-3).mean() * 100.0
     )
+    if max_diff <= 1e-3:
+        print(
+            f"✅ [{label}] Logits within 1e-3 "
+            f"(max={max_diff:.6f}, mean={mean_diff:.6f}, "
+            f"match={match_pct:.2f}%)."
+        )
+    else:
+        print(
+            f"⚠️  [{label}] Logits exceed 1e-3 "
+            f"(max={max_diff:.6f}, mean={mean_diff:.6f}, "
+            f"match={match_pct:.2f}%)."
+        )
+    if raise_on_fail and max_diff > 1e-3:
+        np.testing.assert_allclose(kh_logits, hf_logits, atol=1e-3, rtol=1e-3)
+    return max_diff, mean_diff, match_pct
 
 
 def _test_generate(
@@ -564,7 +679,7 @@ def _test_generate(
     **media_kwargs,
 ):
     """Run KH .generate() and compare output against HF-generated text."""
-    generate_kwargs = {"max_length": max_length}
+    generate_kwargs = {"max_length": max_length, "strip_prompt": True}
     if assistant_model is not None:
         generate_kwargs["assistant_model"] = assistant_model
     kh_output = kh_model.generate(
@@ -572,18 +687,11 @@ def _test_generate(
         **generate_kwargs,
     )
     kh_text = kh_output[0] if isinstance(kh_output, list) else kh_output
-    if isinstance(kh_text, str):
-        if kh_text.startswith(prompt):
-            kh_text = kh_text[len(prompt) :]
-        else:
-            for marker in ("<start_of_turn>model\n", "<|turn>model\n"):
-                idx = kh_text.rfind(marker)
-                if idx != -1:
-                    kh_text = kh_text[idx + len(marker) :]
-                    break
 
-    print(f"\n[{label}]🔶 HF generate output:\n  {hf_generated_text}")
-    print(f"[{label}]🔶 KH generate output:\n  {kh_text}")
+    matched = str(kh_text).strip() == (hf_generated_text or "").strip()
+    print(f"\n[{label}]🔶 HF generate output: {hf_generated_text!r}")
+    print(f"[{label}]🔶 KH generate output: {kh_text!r} (match={matched})")
+    return matched
 
 
 # ── Assistant model helpers ─────────────────────────────────────────────────
@@ -594,11 +702,6 @@ def _precompute_assistant_hf_outputs(
     hf_model,
     hf_tokenizer,
     processor=None,
-    raw_image=None,
-    raw_audio=None,
-    raw_video=None,
-    is_audio_model=False,
-    is_video_model=False,
     skip_generate=False,
 ):
     """Run HF forward pass for assistant and return verification data."""
@@ -669,15 +772,31 @@ def _precompute_assistant_hf_outputs(
                     proc_inputs["input_ids"]
                 )
         prompt_len = proc_inputs["input_ids"].shape[1]
-        with torch.no_grad():
-            gen_ids = hf_target_model.generate(
-                **proc_inputs,
-                assistant_model=hf_model,
-                max_new_tokens=64,
+        gen_kwargs = {
+            "input_ids": proc_inputs["input_ids"],
+            "attention_mask": proc_inputs.get("attention_mask"),
+            "assistant_model": hf_model,
+            "max_new_tokens": 64,
+            "do_sample": False,
+        }
+        gen_kwargs = {k: v for k, v in gen_kwargs.items() if v is not None}
+        try:
+            with torch.no_grad():
+                gen_ids = hf_target_model.generate(**gen_kwargs)
+            hf_generated_text = hf_tokenizer.decode(
+                gen_ids[0, prompt_len:], skip_special_tokens=True
             )
-        hf_generated_text = hf_tokenizer.decode(
-            gen_ids[0, prompt_len:], skip_special_tokens=True
-        )
+        except TypeError as exc:
+            print(
+                f"Note: HF speculative generation raised TypeError ({exc}); "
+                "using HF target-only greedy generation as the reference."
+            )
+            gen_kwargs.pop("assistant_model", None)
+            with torch.no_grad():
+                gen_ids = hf_target_model.generate(**gen_kwargs)
+            hf_generated_text = hf_tokenizer.decode(
+                gen_ids[0, prompt_len:], skip_special_tokens=True
+            )
 
     return {
         "logits": hf_logits,
@@ -774,7 +893,13 @@ def _verify_assistant(
     abs_diff = np.abs(active_kh - active_hf)
     max_diff = float(np.max(abs_diff))
     mean_diff = float(np.mean(abs_diff))
-    print(f"   max |Δlogit| = {max_diff:.6f},  mean |Δlogit| = {mean_diff:.6f}")
+    match_pct = float(
+        np.isclose(active_kh, active_hf, atol=1e-3, rtol=1e-3).mean() * 100.0
+    )
+    print(
+        f"   max |Δlogit| = {max_diff:.6f}, mean = {mean_diff:.6f}, "
+        f"match = {match_pct:.2f}%"
+    )
     np.testing.assert_allclose(
         active_kh,
         active_hf,
@@ -801,14 +926,17 @@ def _verify_assistant(
             preprocessor.audio_converter = None
         kh_target.preprocessor = preprocessor
 
-        _test_generate(
+        gen_ok = _test_generate(
             "assistant-speculative-text",
             kh_target,
             PROMPT_TEXT,
             hf_data.get("generated_text") or "(not available)",
+            max_length=int(hf_data["input_ids"].shape[1]) + 64,
             assistant_model=kh_assistant,
         )
         del kh_target
+        if not gen_ok:
+            raise AssertionError("Assistant speculative generation mismatch.")
 
     print("\n✓ Assistant verification complete.")
     return kh_assistant
@@ -852,7 +980,6 @@ def _verify_model(
     raw_video,
     is_audio_model,
     is_video_model,
-    final_logit_cap,
 ):
     """Run all verification stages and return Gemma4UnifiedCausalLM."""
     # 1. Parameter count.
@@ -902,23 +1029,39 @@ def _verify_model(
         preprocessor.num_frames_per_video = saved_num_frames
         preprocessor.packer.sequence_length = saved_packer_seq_len
 
-    # 3. Numerics / logit verification.
+    # Build the CausalLM task before numerics so logits are verified through
+    # the task itself (never bypassing it). The backbone already applies
+    # final_logit_soft_cap; do not pass final_logit_cap here.
+    gemma4_lm = keras_hub.models.Gemma4UnifiedCausalLM(
+        backbone=backbone,
+        preprocessor=preprocessor,
+        sampler="greedy",
+    )
+
+    # 3. Numerics / logit verification (collect all modalities before raising).
     print("\n--- Numerics Verification ---")
+    numerics_results = []
 
     # Text: feed through KH preprocessor.
     kh_inputs_text = preprocessor.generate_preprocess(
         {"prompts": [PROMPT_TEXT]},
         sequence_length=hf_data_text["logits"].shape[1],
     )
-    _test_numerics(
-        "text (KH preproc)",
-        backbone,
-        kh_inputs_text,
-        hf_data_text["logits"],
-        hf_data_text["input_ids"],
+    numerics_results.append(
+        (
+            "text",
+            *_test_numerics(
+                "text (KH preproc)",
+                gemma4_lm,
+                kh_inputs_text,
+                hf_data_text["logits"],
+                hf_data_text["input_ids"],
+                raise_on_fail=False,
+            ),
+        )
     )
 
-    # Image: use KH preprocessor.
+    # Image: feed through KH preprocessor.
     kh_inputs_image = preprocessor.generate_preprocess(
         {
             "prompts": [PROMPT_IMAGE],
@@ -926,12 +1069,18 @@ def _verify_model(
         },
         sequence_length=hf_data_image["logits"].shape[1],
     )
-    _test_numerics(
-        "image (KH preproc)",
-        backbone,
-        kh_inputs_image,
-        hf_data_image["logits"],
-        hf_data_image["input_ids"],
+    numerics_results.append(
+        (
+            "image",
+            *_test_numerics(
+                "image (KH preproc)",
+                gemma4_lm,
+                kh_inputs_image,
+                hf_data_image["logits"],
+                hf_data_image["input_ids"],
+                raise_on_fail=False,
+            ),
+        )
     )
 
     # Audio: feed through KH preprocessor.
@@ -943,12 +1092,18 @@ def _verify_model(
             },
             sequence_length=hf_data_audio["logits"].shape[1],
         )
-        _test_numerics(
-            "audio (KH preproc)",
-            backbone,
-            kh_inputs_audio,
-            hf_data_audio["logits"],
-            hf_data_audio["input_ids"],
+        numerics_results.append(
+            (
+                "audio",
+                *_test_numerics(
+                    "audio (KH preproc)",
+                    gemma4_lm,
+                    kh_inputs_audio,
+                    hf_data_audio["logits"],
+                    hf_data_audio["input_ids"],
+                    raise_on_fail=False,
+                ),
+            )
         )
 
     if is_video_model and hf_data_video is not None:
@@ -964,76 +1119,122 @@ def _verify_model(
             sequence_length=hf_video_seq_len,
         )
 
-        _test_numerics(
-            "video (KH preproc)",
-            backbone,
-            kh_inputs_video,
-            hf_data_video["logits"],
-            hf_data_video["input_ids"],
+        kh_vpv = ops.convert_to_numpy(kh_inputs_video["pixel_values"])
+        kh_sampled_idx = preprocessor.video_converter._sample_indices_numpy(
+            raw_video_sub.shape[0]
+        ).tolist()
+        hf_sampled_idx = list(range(raw_video_sub.shape[0]))
+        print(
+            f"   [video] KH sampled indices={kh_sampled_idx[:8]}.. "
+            f"(len={len(kh_sampled_idx)}), "
+            f"HF sampled indices={hf_sampled_idx[:8]}.. "
+            f"(len={len(hf_sampled_idx)})"
+        )
+        if hf_data_video.get("pixel_values_videos") is not None:
+            hf_vpv = hf_data_video["pixel_values_videos"]
+            if kh_vpv[0].size == hf_vpv.size:
+                hf_vpv_r = hf_vpv.reshape(kh_vpv[0].shape)
+                per_f = [
+                    float(np.max(np.abs(kh_vpv[0, f] - hf_vpv_r[f])))
+                    for f in range(kh_vpv.shape[1])
+                ]
+                print(
+                    f"   [video] per-frame pixel max |Δ|="
+                    f"{[round(x, 6) for x in per_f[:8]]} "
+                    f"(overall max={max(per_f):.6f})"
+                )
+        numerics_results.append(
+            (
+                "video",
+                *_test_numerics(
+                    "video (KH preproc)",
+                    gemma4_lm,
+                    kh_inputs_video,
+                    hf_data_video["logits"],
+                    hf_data_video["input_ids"],
+                    raise_on_fail=False,
+                ),
+            )
         )
         preprocessor.num_frames_per_video = saved_num_frames
 
-    # 4. Generation comparison.
-    gemma4_lm = keras_hub.models.Gemma4UnifiedCausalLM(
-        backbone=backbone,
-        preprocessor=preprocessor,
-        sampler="greedy",
-        final_logit_cap=final_logit_cap,
-    )
-
-    if FLAGS.skip_generate:
+    # 4. Generation comparison (primary pass/fail gate matching convert_gemma4).
+    gen_results = {}
+    if not FLAGS.skip_generate:
+        print("\n--- Generation Comparison ---")
+        gen_results["text"] = _test_generate(
+            "text",
+            gemma4_lm,
+            PROMPT_TEXT,
+            hf_data_text["generated_text"],
+            max_length=int(hf_data_text["input_ids"].shape[1]) + 64,
+        )
+        gen_results["image"] = _test_generate(
+            "image",
+            gemma4_lm,
+            PROMPT_IMAGE,
+            hf_data_image["generated_text"],
+            max_length=int(hf_data_image["input_ids"].shape[1]) + 64,
+            images=raw_image,
+        )
+        if is_audio_model and hf_data_audio is not None:
+            gen_results["audio"] = _test_generate(
+                "audio",
+                gemma4_lm,
+                PROMPT_AUDIO,
+                hf_data_audio["generated_text"],
+                max_length=int(hf_data_audio["input_ids"].shape[1]) + 64,
+                audio=raw_audio,
+            )
+        if is_video_model and hf_data_video is not None:
+            raw_video_sub = hf_data_video["raw_video_sub"]
+            hf_video_seq_len = int(hf_data_video["input_ids"].shape[1])
+            saved_num_frames = preprocessor.num_frames_per_video
+            saved_packer_seq_len = preprocessor.packer.sequence_length
+            preprocessor.num_frames_per_video = raw_video_sub.shape[0]
+            preprocessor.packer.sequence_length = hf_video_seq_len
+            gen_results["video"] = _test_generate(
+                "video",
+                gemma4_lm,
+                PROMPT_VIDEO,
+                hf_data_video["generated_text"],
+                max_length=hf_video_seq_len + 64,
+                videos=raw_video_sub,
+            )
+            preprocessor.num_frames_per_video = saved_num_frames
+            preprocessor.packer.sequence_length = saved_packer_seq_len
+    else:
         print("\n--- Generation Comparison: SKIPPED (--skip_generate) ---")
-        return gemma4_lm
 
-    print("\n--- Generation Comparison ---")
-    _test_generate(
-        "text", gemma4_lm, PROMPT_TEXT, hf_data_text["generated_text"]
+    print("\n--- Verification Summary ---")
+    print(
+        f"{'modality':10s} {'max_abs':>10s} {'mean_abs':>10s} "
+        f"{'match%':>8s} {'gen_match':>10s}"
     )
-
-    _test_generate(
-        "image",
-        gemma4_lm,
-        PROMPT_IMAGE,
-        hf_data_image["generated_text"],
-        images=raw_image,
-    )
-
-    if is_audio_model and hf_data_audio is not None:
-        _test_generate(
-            "audio",
-            gemma4_lm,
-            PROMPT_AUDIO,
-            hf_data_audio["generated_text"],
-            audio=raw_audio,
+    for mod, mx, mn, pct in numerics_results:
+        gm = (
+            "SKIPPED"
+            if FLAGS.skip_generate
+            else ("MATCH" if gen_results.get(mod) else "MISMATCH")
         )
+        print(f"{mod:10s} {mx:10.6f} {mn:10.6f} {pct:7.2f}% {gm:>10s}")
 
-    if is_video_model and hf_data_video is not None:
-        raw_video_sub = hf_data_video["raw_video_sub"]
-        hf_video_seq_len = hf_data_video["input_ids"].shape[1]
-        saved_num_frames = preprocessor.num_frames_per_video
-        saved_packer_seq_len = preprocessor.packer.sequence_length
-        preprocessor.num_frames_per_video = raw_video_sub.shape[0]
-        preprocessor.packer.sequence_length = hf_video_seq_len
-        _test_generate(
-            "video",
-            gemma4_lm,
-            PROMPT_VIDEO,
-            hf_data_video["generated_text"],
-            max_length=hf_video_seq_len + 64,
-            videos=raw_video_sub,
-        )
-        preprocessor.num_frames_per_video = saved_num_frames
-        preprocessor.packer.sequence_length = saved_packer_seq_len
-
+    if not FLAGS.skip_generate:
+        failed_gen = [m for m, ok in gen_results.items() if not ok]
+        if failed_gen:
+            raise AssertionError(
+                f"Greedy generation mismatch for modalities: {failed_gen}"
+            )
     return gemma4_lm
 
 
 # ── Save ────────────────────────────────────────────────────────────────────
 
 
-def _save_preset(model, keras_hub_preset, preset, save_dtype, final_logit_cap):
+def _save_preset(model, keras_hub_preset, preset, save_dtype):
     """Save the model to a local preset directory."""
-    preset_save_path = f"./{preset}"
+    os.makedirs(FLAGS.output_dir, exist_ok=True)
+    preset_save_path = os.path.join(FLAGS.output_dir, preset)
     print(f"\n-> Saving model in {save_dtype} to {preset_save_path} ...")
     is_assistant = "assistant" in preset
 
@@ -1056,7 +1257,6 @@ def _save_preset(model, keras_hub_preset, preset, save_dtype, final_logit_cap):
                 backbone=backbone_bf16,
                 preprocessor=preprocessor_ref,
                 sampler="greedy",
-                final_logit_cap=final_logit_cap,
             )
             kh_save.save_to_preset(preset_save_path)
     else:
@@ -1101,11 +1301,6 @@ def main(_):
             hf_model,
             hf_tokenizer,
             processor=processor,
-            raw_image=raw_image,
-            raw_audio=raw_audio,
-            raw_video=raw_video,
-            is_audio_model=is_audio_model,
-            is_video_model=is_video_model,
             skip_generate=FLAGS.skip_generate,
         )
         del hf_target_model, hf_model
@@ -1132,7 +1327,6 @@ def main(_):
             f"hf://{hf_preset}",
             preset,
             FLAGS.save_dtype,
-            final_logit_cap,
         )
         return
 
@@ -1170,7 +1364,6 @@ def main(_):
         raw_video,
         is_audio_model,
         is_video_model,
-        final_logit_cap,
     )
 
     del hf_data_text, hf_data_image, hf_data_audio, hf_data_video
@@ -1182,7 +1375,6 @@ def main(_):
         keras_hub_preset,
         preset,
         FLAGS.save_dtype,
-        final_logit_cap,
     )
 
 

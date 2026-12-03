@@ -100,7 +100,7 @@ class TransformersPresetLoader(PresetLoader):
             self.converter = convert_embedding_gemma2
         elif model_type in ("gemma4_assistant", "gemma4_unified_assistant"):
             self.converter = convert_gemma4_assistant
-        elif model_type.startswith("gemma4_unified"):
+        elif model_type in ("gemma4_unified", "gemma4_unified_text"):
             self.converter = convert_gemma4_unified
         elif model_type == "gpt2":
             self.converter = convert_gpt2
@@ -226,11 +226,15 @@ class TransformersPresetLoader(PresetLoader):
     def load_task(self, cls, load_weights, load_task_weights, **kwargs):
         architectures = self.config.get("architectures")
         architecture = architectures[0] if architectures else None
+        from keras_hub.src.models.gemma4.gemma4_assistant_causal_lm import (
+            Gemma4AssistantCausalLM,
+        )
+
         is_classifier = issubclass(cls, ImageClassifier)
         is_assistant = architecture in (
             "Gemma4AssistantForCausalLM",
             "Gemma4UnifiedAssistantForCausalLM",
-        )
+        ) and issubclass(cls, Gemma4AssistantCausalLM)
         # `convert_head` is only defined for task-specific heads (e.g.
         # ModernBERT's MaskedLM prediction head). Gate on the task class
         # itself, not just on whether the converter happens to define
@@ -277,17 +281,6 @@ class TransformersPresetLoader(PresetLoader):
                 self.preset, self.config
             )
             if config is not None:
-                # For unified models, use the unified image converter.
-                model_type = self.config.get("model_type", "")
-                if model_type.startswith("gemma4_unified"):
-                    from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (  # noqa: E501
-                        Gemma4UnifiedImageConverter,
-                    )
-
-                    # Override the caller's cls: unified models use a
-                    # different converter that merges teacher patches,
-                    # which the standard Gemma4ImageConverter does not do.
-                    cls = Gemma4UnifiedImageConverter
                 return cls(**{**config, **kwargs})
         # TODO: set image size for pali gemma checkpoints.
         return None
@@ -298,13 +291,6 @@ class TransformersPresetLoader(PresetLoader):
                 self.preset, self.config
             )
             if config is not None:
-                model_type = self.config.get("model_type", "")
-                if model_type.startswith("gemma4_unified"):
-                    from keras_hub.src.models.gemma4_unified.gemma4_unified_audio_converter import (  # noqa: E501
-                        Gemma4UnifiedAudioConverter,
-                    )
-
-                    cls = Gemma4UnifiedAudioConverter
                 return cls(**{**config, **kwargs})
         return None
 
@@ -314,14 +300,6 @@ class TransformersPresetLoader(PresetLoader):
                 self.preset, self.config
             )
             if config is not None:
-                model_type = self.config.get("model_type", "")
-                if model_type.startswith("gemma4_unified"):
-                    from keras_hub.src.models.gemma4_unified import (
-                        gemma4_unified_video_converter as v_conv,
-                    )
-
-                    cls = v_conv.Gemma4UnifiedVideoConverter
-
                 return cls(**{**config, **kwargs})
         return None
 

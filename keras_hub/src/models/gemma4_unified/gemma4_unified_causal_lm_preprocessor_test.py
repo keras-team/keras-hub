@@ -3,11 +3,23 @@ import numpy as np
 import pytest
 import tensorflow as tf
 
+from keras_hub.src.models.gemma4.gemma4_causal_lm_preprocessor import (
+    Gemma4CausalLMPreprocessor,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_audio_converter import (
+    Gemma4UnifiedAudioConverter,
+)
 from keras_hub.src.models.gemma4_unified.gemma4_unified_causal_lm_preprocessor import (  # noqa: E501
     Gemma4UnifiedCausalLMPreprocessor,
 )
+from keras_hub.src.models.gemma4_unified.gemma4_unified_causal_lm_preprocessor import (  # noqa: E501
+    _get_num_vision_tokens,
+)
 from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (
     Gemma4UnifiedImageConverter,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_tokenizer import (
+    Gemma4UnifiedTokenizer,
 )
 from keras_hub.src.models.gemma4_unified.gemma4_unified_video_converter import (
     Gemma4UnifiedVideoConverter,
@@ -463,27 +475,274 @@ class Gemma4UnifiedCausalLMPreprocessorTest(TestCase):
             expanded_cleared.numpy()[0], expanded_default.numpy()[0]
         )
 
-    @pytest.mark.kaggle_key_required
-    @pytest.mark.extra_large
-    def test_all_presets(self):
-        text_input_data = {
-            "prompts": ["the quick brown fox"],
-            "responses": ["round"],
-        }
-        vision_text_input_data = {
-            "prompts": ["the quick brown fox <|image>"],
-            "responses": ["round"],
-            "pixel_values": np.ones((1, 2, 1, 48), dtype="float32"),
-            "pixel_position_ids": np.ones((1, 2, 1, 2), dtype="int32"),
-        }
-
-        for preset in Gemma4UnifiedCausalLMPreprocessor.presets:
-            if "_text" in preset:
-                input_data = text_input_data
-            else:
-                input_data = vision_text_input_data
-            self.run_preset_test(
-                cls=Gemma4UnifiedCausalLMPreprocessor,
-                preset=preset,
-                input_data=input_data,
+    def test_subclass_tokenizer_cls_and_default_audio_feat_size(self):
+        self.assertTrue(
+            issubclass(
+                Gemma4UnifiedCausalLMPreprocessor, Gemma4CausalLMPreprocessor
             )
+        )
+        self.assertIs(
+            Gemma4UnifiedCausalLMPreprocessor.tokenizer_cls,
+            Gemma4UnifiedTokenizer,
+        )
+        p = Gemma4UnifiedCausalLMPreprocessor(tokenizer=self.tokenizer)
+        self.assertEqual(p.audio_input_feat_size, 640)
+
+    def test_tf_data_image_batch_with_video_converter_attached(self):
+        """Image-only tf.data.map succeeds when video_converter is attached."""
+        preprocessor = Gemma4UnifiedCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=Gemma4UnifiedImageConverter(
+                patch_size=4, max_soft_tokens=4, pooling_kernel_size=2
+            ),
+            video_converter=Gemma4UnifiedVideoConverter(
+                patch_size=4,
+                max_soft_tokens=2,
+                pooling_kernel_size=2,
+                num_frames=2,
+            ),
+            sequence_length=64,
+            max_images_per_prompt=2,
+            num_vision_tokens_per_image=4,
+        )
+        ds = tf.data.Dataset.from_tensor_slices(
+            {
+                "prompts": ["<|image|> the", "the <|image|>"],
+                "images": np.ones((2, 1, 16, 16, 3), dtype="float32"),
+            }
+        ).batch(2)
+        for batch in ds.map(preprocessor.generate_preprocess):
+            self.assertIn("vision_indices", batch)
+
+    def test_variable_size_images_and_max_images_truncation(self):
+        """Per-image conversion avoids spatial zero-pad and truncates extras."""
+        preprocessor = Gemma4UnifiedCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=Gemma4UnifiedImageConverter(
+                patch_size=4, max_soft_tokens=4, pooling_kernel_size=3
+            ),
+            sequence_length=64,
+            max_images_per_prompt=2,
+            num_vision_tokens_per_image=4,
+        )
+        img_sq = np.ones((24, 24, 3), dtype="float32")
+        img_wide = np.ones((12, 30, 3), dtype="float32")
+        out = preprocessor._preprocess_images(
+            [[img_sq, img_wide]], batched=True
+        )
+        pos = keras.ops.convert_to_numpy(out["pixel_position_ids"])
+        counts = [int(np.sum(pos[0, i, :, 0] >= 0)) for i in range(2)]
+        # target_px = 4 * 9 * 16 = 576, side_mult = 12:
+        # (24, 24) -> (24, 24) = 4 soft tokens;
+        # (12, 30) -> (12, 36) = 3 soft tokens (spatial zero-pad gave [2, 2]).
+        self.assertEqual(counts, [4, 3])
+
+        out_trunc = preprocessor._preprocess_images(
+            [[img_sq, img_sq, img_sq]], batched=True
+        )
+        self.assertEqual(out_trunc["pixel_values"].shape[1], 2)
+
+    def test_variable_length_videos_no_black_valid_frames(self):
+        """Short video keeps its 2 unique valid frames; extra slots are -1."""
+        preprocessor = Gemma4UnifiedCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            video_converter=Gemma4UnifiedVideoConverter(
+                patch_size=4,
+                max_soft_tokens=4,
+                pooling_kernel_size=3,
+                num_frames=4,
+            ),
+            num_frames_per_video=4,
+            num_vision_tokens_per_frame=4,
+            sequence_length=128,
+        )
+        long_vid = np.full((8, 24, 24, 3), 128.0, dtype="float32")
+        short_vid = np.full((2, 24, 24, 3), 255.0, dtype="float32")
+        out = preprocessor._preprocess_videos(
+            [long_vid, short_vid], batched=True
+        )
+        pv = keras.ops.convert_to_numpy(out["pixel_values"])
+        pos = keras.ops.convert_to_numpy(out["pixel_position_ids"])
+        # Sample 1 (short video): first 2 frames valid & non-zero, last 2 -1.
+        valid_frames = np.any(pos[1, :, :, 0] >= 0, axis=-1)
+        self.assertAllEqual(valid_frames, [True, True, False, False])
+        for f in range(2):
+            self.assertGreater(pv[1, f].max(), 0.0)
+        self.assertTrue(np.all(pos[1, 2:] == -1))
+
+    def test_short_video_placeholders_match_valid_vision_tokens(self):
+        """Short 2-frame video expands only 2 frames' worth of placeholders."""
+        preprocessor = Gemma4UnifiedCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            video_converter=Gemma4UnifiedVideoConverter(
+                patch_size=4,
+                max_soft_tokens=4,
+                pooling_kernel_size=3,
+                num_frames=8,
+            ),
+            num_frames_per_video=8,
+            num_vision_tokens_per_frame=4,
+            sequence_length=128,
+        )
+        short_vid = np.ones((1, 2, 24, 24, 3), dtype="float32")
+        out = preprocessor.generate_preprocess(
+            {"prompts": ["the <|video|>"], "videos": short_vid}
+        )
+        pos = keras.ops.convert_to_numpy(out["pixel_position_ids"])
+        vmask = keras.ops.convert_to_numpy(out["vision_mask"])
+        valid_tokens = int(np.sum(pos[..., 0] >= 0))
+        self.assertEqual(pos.shape[1], 2)
+        self.assertEqual(valid_tokens, 8)
+        self.assertEqual(int(np.sum(vmask)), valid_tokens)
+
+    def test_multi_video_tf_function_and_tf_data(self):
+        """Multiple videos work in tf.function / tf.data without .numpy()."""
+        preprocessor = Gemma4UnifiedCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            video_converter=Gemma4UnifiedVideoConverter(
+                patch_size=4,
+                max_soft_tokens=4,
+                pooling_kernel_size=3,
+                num_frames=2,
+            ),
+            num_frames_per_video=2,
+            num_vision_tokens_per_frame=4,
+            sequence_length=64,
+        )
+
+        @tf.function
+        def expand_two(prompts, v1, v2):
+            return preprocessor._expand_video_prompt(prompts, [v1, v2])
+
+        res = expand_two(
+            tf.constant(["the <|video|>", "fox <|video|>"]),
+            tf.ones((2, 24, 24, 3), dtype="float32"),
+            tf.ones((2, 12, 30, 3), dtype="float32"),
+        )
+        s0 = res[0].numpy().decode("utf-8")
+        s1 = res[1].numpy().decode("utf-8")
+        self.assertEqual(s0.count("<|video|>"), 8)
+        self.assertEqual(s1.count("<|video|>"), 6)
+
+        ds = tf.data.Dataset.from_tensor_slices(
+            {
+                "prompts": ["the <|video|>", "fox <|video|>"],
+                "videos": np.ones((2, 2, 24, 24, 3), dtype="float32"),
+            }
+        ).batch(2)
+        for batch in ds.map(preprocessor.generate_preprocess):
+            self.assertEqual(int(batch["vision_mask"].shape[0]), 2)
+
+    def test_get_num_vision_tokens_long_side_cap(self):
+        self.assertEqual(_get_num_vision_tokens(10, 2000, 16, 70, 3), 70)
+
+    def test_unbatched_text_position_ids_and_no_responses_length(self):
+        out_unbatched = self.text_preprocessor(
+            {"prompts": "the quick", "responses": "round"}
+        )[0]
+        self.assertEqual(len(out_unbatched["position_ids"].shape), 1)
+
+        mm_p = Gemma4UnifiedCausalLMPreprocessor(**self.init_kwargs)
+        out_no_resp = mm_p(
+            {
+                "prompts": ["the quick brown fox <|image|>"],
+                "pixel_values": np.ones((1, 2, 1, 48), dtype="float32"),
+                "pixel_position_ids": np.ones((1, 2, 1, 2), dtype="int32"),
+            }
+        )
+        self.assertEqual(out_no_resp["token_ids"].shape[-1], 20)
+
+    def test_per_sample_audio_expansion_keeps_trailing_text(self):
+        aud_conv = Gemma4UnifiedAudioConverter(
+            audio_samples_per_token=10, sampling_rate=100
+        )
+        p = Gemma4UnifiedCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            audio_converter=aud_conv,
+            audio_input_feat_size=10,
+            sequence_length=16,
+        )
+        out = p.generate_preprocess(
+            {
+                "prompts": ["<|audio|> the quick", "<|audio|> round"],
+                "audio": [
+                    np.ones(10, dtype="float32"),
+                    np.ones(200, dtype="float32"),
+                ],
+            }
+        )
+        t0 = keras.ops.convert_to_numpy(out["token_ids"])[0].tolist()
+        self.assertIn(self.tokenizer.token_to_id("quick"), t0)
+
+    def test_generate_postprocess_tf_data_strips_soi_and_respects_add_start(
+        self,
+    ):
+        p = Gemma4UnifiedCausalLMPreprocessor(
+            **self.init_text_kwargs, add_start_token=False
+        )
+        gen_in = p.generate_preprocess("the quick")
+        self.assertNotEqual(
+            int(keras.ops.convert_to_numpy(gen_in["token_ids"])[0]),
+            self.tokenizer.start_token_id,
+        )
+
+        # SoI token must be stripped in generate_postprocess.
+        soi = self.tokenizer.start_of_image_token_id
+        eoi = self.tokenizer.end_of_image_token_id
+        img = self.tokenizer.image_placeholder_id
+        fox = self.tokenizer.token_to_id("fox")
+        post = p.generate_postprocess(
+            {
+                "token_ids": np.array([[soi, img, eoi, fox]], dtype="int32"),
+                "padding_mask": np.array([[True, True, True, True]]),
+            }
+        )
+        text = post[0] if isinstance(post, list) else str(post)
+        self.assertNotIn("<|image>", text)
+        self.assertIn("fox", text)
+
+        ds = tf.data.Dataset.from_tensor_slices(
+            {
+                "token_ids": np.array([[1, fox, 0]], dtype="int32"),
+                "padding_mask": np.array([[True, True, False]]),
+            }
+        ).map(p.generate_postprocess)
+        for item in ds.take(1):
+            self.assertEqual(item.numpy().decode("utf-8"), "fox")
+
+    @pytest.mark.large
+    def test_local_preset(self):
+        import os
+
+        from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (  # noqa: E501
+            Gemma4UnifiedBackbone,
+        )
+        from keras_hub.src.models.gemma4_unified.gemma4_unified_tokenizer import (  # noqa: E501
+            Gemma4UnifiedTokenizer,
+        )
+
+        preset_dir = os.path.join(self.get_temp_dir(), "local_preproc_preset")
+        tok = Gemma4UnifiedTokenizer(
+            proto=os.path.join(
+                self.get_test_data_dir(), "gemma4_test_vocab.spm"
+            )
+        )
+        bb = Gemma4UnifiedBackbone(
+            vocabulary_size=tok.vocabulary_size(),
+            image_size=None,
+            num_layers=2,
+            num_query_heads=2,
+            num_key_value_heads=1,
+            hidden_dim=8,
+            intermediate_dim=16,
+            head_dim=4,
+        )
+        bb.save_to_preset(preset_dir)
+        preproc = Gemma4UnifiedCausalLMPreprocessor(
+            tokenizer=tok, sequence_length=16
+        )
+        preproc.save_to_preset(preset_dir)
+        loaded = Gemma4UnifiedCausalLMPreprocessor.from_preset(preset_dir)
+        self.assertIsInstance(loaded, Gemma4UnifiedCausalLMPreprocessor)
+        out = loaded({"prompts": ["the quick"], "responses": ["fox"]})
+        self.assertEqual(out[0]["token_ids"].shape, (1, 16))

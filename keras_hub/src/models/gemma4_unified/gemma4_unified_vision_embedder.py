@@ -2,6 +2,7 @@ import keras
 from keras import ops
 
 from keras_hub.src.api_export import keras_hub_export
+from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.gemma4.gemma4_layers import Gemma4VNorm
 
 # HF builds `patch_ln1`, `patch_ln2` and `pos_norm` as `nn.LayerNorm(dim)`
@@ -9,8 +10,35 @@ from keras_hub.src.models.gemma4.gemma4_layers import Gemma4VNorm
 _LAYER_NORM_EPSILON = 1e-5
 
 
+@keras.saving.register_keras_serializable(package="keras_hub")
+class _Gemma4UnifiedZeroSafeAdd(keras.layers.Layer):
+    """Add masked 2-D position embeddings inside a Layer.
+
+    Keeping the addition inside `Layer.call` (rather than top-level Functional
+    graph ops) prevents TensorFlow from failing on empty 4-D
+    `(batch, 0, 0, hidden_dim)` dummy vision inputs during text-only calls.
+    """
+
+    def call(self, x, pe_x, pe_y, pixel_position_ids):
+        pos_x = pixel_position_ids[..., 0]
+        pos_y = pixel_position_ids[..., 1]
+        valid_x = ops.cast(ops.expand_dims(pos_x != -1, axis=-1), pe_x.dtype)
+        valid_y = ops.cast(ops.expand_dims(pos_y != -1, axis=-1), pe_y.dtype)
+        pos_emb = pe_x * valid_x + pe_y * valid_y
+        return x + pos_emb
+
+    def compute_output_shape(
+        self,
+        x_shape,
+        pe_x_shape,
+        pe_y_shape,
+        pixel_position_ids_shape,
+    ):
+        return x_shape
+
+
 @keras_hub_export("keras_hub.models.Gemma4UnifiedVisionEmbedder")
-class Gemma4UnifiedVisionEmbedder(keras.Model):
+class Gemma4UnifiedVisionEmbedder(Backbone):
     """Lightweight encoder-free vision embedder for Gemma4 Unified (12B).
 
     Projects pre-merged image patches directly into the language model's
@@ -18,8 +46,8 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
     RMSNorm → Linear.
 
     Args:
-        hidden_dim: int. Output embedding dimension (must match the text
-            backbone's `hidden_dim`).
+        hidden_dim: int. Internal patch/position embedding dimension
+            (HF `vision_config.mm_embed_dim`).
         model_patch_size: int. Spatial size of each merged model patch in
             pixels (e.g. 48 = 16 × 3 for teacher `patch_size=16` and
             `pooling_kernel_size=3`).
@@ -27,6 +55,9 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
             factorized position embedding table.
         num_soft_tokens: int. Maximum number of soft (vision) tokens per
             image after patch merging.
+        output_dim: int or `None`. Output projection dimension (must match the
+            text backbone's `hidden_dim`). Defaults to `hidden_dim` when
+            `None`.
         pooling_kernel_size: int. Kernel size used during teacher-patch
             merging. Stored for configuration only; the actual merge
             happens in the image converter.
@@ -63,12 +94,15 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
         model_patch_size,
         mm_posemb_size,
         num_soft_tokens,
+        output_dim=None,
         pooling_kernel_size=3,
         patch_size=16,
         layer_norm_epsilon=1e-6,
         dtype=None,
         **kwargs,
     ):
+        if output_dim is None:
+            output_dim = hidden_dim
         patch_dim = model_patch_size * model_patch_size * 3
 
         # === Functional Model ===
@@ -104,7 +138,7 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
         x = patch_dense(x)
         x = patch_ln2(x)
 
-        # Factorized 2-D positional embedding: separate X and Y tables.
+        # Factorized 2-D positional embedding: separate top-level X/Y tables.
         pos_embedding_x = keras.layers.Embedding(
             mm_posemb_size,
             hidden_dim,
@@ -118,22 +152,15 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
             name="pos_embedding_y",
         )
 
-        pos_x = pixel_position_ids_input[..., 0]  # (..., N)
-        pos_y = pixel_position_ids_input[..., 1]  # (..., N)
+        pos_x_safe = ops.maximum(pixel_position_ids_input[..., 0], 0)
+        pos_y_safe = ops.maximum(pixel_position_ids_input[..., 1], 0)
 
-        # Clamp -1 padding to 0 for safe lookup, then mask.
-        pos_x_safe = ops.maximum(pos_x, 0)
-        pos_y_safe = ops.maximum(pos_y, 0)
+        pe_x = pos_embedding_x(pos_x_safe)
+        pe_y = pos_embedding_y(pos_y_safe)
 
-        pe_x = pos_embedding_x(pos_x_safe)  # (..., N, hidden_dim)
-        pe_y = pos_embedding_y(pos_y_safe)  # (..., N, hidden_dim)
-
-        # Mask out padding positions (where original pos was -1).
-        valid_x = ops.cast(ops.expand_dims(pos_x != -1, axis=-1), pe_x.dtype)
-        valid_y = ops.cast(ops.expand_dims(pos_y != -1, axis=-1), pe_y.dtype)
-        pos_emb = pe_x * valid_x + pe_y * valid_y
-
-        x = x + pos_emb
+        x = _Gemma4UnifiedZeroSafeAdd(dtype=dtype, name="pos_add")(
+            x, pe_x, pe_y, pixel_position_ids_input
+        )
 
         # --- Post-position norm ---
         pos_norm = keras.layers.LayerNormalization(
@@ -150,7 +177,7 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
             name="embedding_pre_projection_norm",
         )
         embedding_projection = keras.layers.Dense(
-            hidden_dim,
+            output_dim,
             use_bias=False,
             dtype=dtype,
             name="embedding_projection",
@@ -165,11 +192,13 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
                 "pixel_position_ids": pixel_position_ids_input,
             },
             outputs=outputs,
+            dtype=dtype,
             **kwargs,
         )
 
         # === Config ===
         self.hidden_dim = hidden_dim
+        self.output_dim = output_dim
         self.model_patch_size = model_patch_size
         self.mm_posemb_size = mm_posemb_size
         self.num_soft_tokens = num_soft_tokens
@@ -187,6 +216,7 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
         config.update(
             {
                 "hidden_dim": self.hidden_dim,
+                "output_dim": self.output_dim,
                 "model_patch_size": self.model_patch_size,
                 "mm_posemb_size": self.mm_posemb_size,
                 "num_soft_tokens": self.num_soft_tokens,
@@ -196,7 +226,3 @@ class Gemma4UnifiedVisionEmbedder(keras.Model):
             }
         )
         return config
-
-    @classmethod
-    def from_config(cls, config):
-        return cls(**config)

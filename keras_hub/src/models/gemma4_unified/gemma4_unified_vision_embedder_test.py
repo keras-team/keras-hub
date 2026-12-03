@@ -1,6 +1,8 @@
+import keras
 import numpy as np
 from keras import ops
 
+from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.gemma4_unified.gemma4_unified_vision_embedder import (
     Gemma4UnifiedVisionEmbedder,
 )
@@ -26,12 +28,23 @@ class Gemma4UnifiedVisionEmbedderTest(TestCase):
         return Gemma4UnifiedVisionEmbedder(**defaults)
 
     def _seed_weights(self, embedder, rng):
-        embedder.set_weights(
-            [
-                rng.standard_normal(w.shape).astype("float32") * 0.1
-                for w in embedder.weights
-            ]
-        )
+        layer_order = [
+            "patch_ln1",
+            "pos_embedding_x",
+            "pos_embedding_y",
+            "patch_dense",
+            "patch_ln2",
+            "pos_norm",
+            "embedding_projection",
+        ]
+        for name in layer_order:
+            layer = embedder.get_layer(name)
+            layer.set_weights(
+                [
+                    rng.standard_normal(w.shape).astype("float32") * 0.1
+                    for w in layer.weights
+                ]
+            )
 
     def test_output_shape(self):
         """Embedder produces (batch, n_images, num_soft_tokens, hidden_dim)."""
@@ -199,3 +212,73 @@ class Gemma4UnifiedVisionEmbedderTest(TestCase):
             },
             input_data=input_data,
         )
+
+    def test_zero_patch_input(self):
+        """Empty dummy vision input (1, 0, 0, patch_dim) must not crash."""
+        embedder = self._make_embedder(hidden_dim=32, output_dim=16)
+        input_dim = 48 * 48 * 3
+        pv = np.zeros((1, 0, 0, input_dim), dtype="float32")
+        pos = np.zeros((1, 0, 0, 2), dtype="int32")
+        output = embedder({"pixel_values": pv, "pixel_position_ids": pos})
+        self.assertEqual(tuple(output.shape), (1, 0, 0, 16))
+
+    def test_output_dim_differs_from_hidden_dim(self):
+        """embedding_projection projects from hidden_dim to output_dim."""
+        embedder = self._make_embedder(hidden_dim=32, output_dim=16)
+        input_dim = 48 * 48 * 3
+        pv = np.ones((1, 1, 16, input_dim), dtype="float32")
+        pos = np.zeros((1, 1, 16, 2), dtype="int32")
+        output = embedder({"pixel_values": pv, "pixel_position_ids": pos})
+        self.assertEqual(tuple(output.shape), (1, 1, 16, 16))
+        self.assertEqual(embedder.get_layer("patch_dense").units, 32)
+        self.assertEqual(embedder.get_layer("embedding_projection").units, 16)
+        # Top-level pos_embedding layers remain directly accessible.
+        self.assertIsNotNone(embedder.get_layer("pos_embedding_x"))
+        self.assertIsNotNone(embedder.get_layer("pos_embedding_y"))
+        cfg = embedder.get_config()
+        self.assertEqual(cfg["output_dim"], 16)
+        restored = Gemma4UnifiedVisionEmbedder.from_config(cfg)
+        self.assertEqual(restored.output_dim, 16)
+
+    def test_dtype_policy_and_quantization_round_trip(self):
+        """Subclasses Backbone and preserves dtype & int8 quantization."""
+        embedder = self._make_embedder(
+            hidden_dim=16,
+            model_patch_size=4,
+            mm_posemb_size=8,
+            num_soft_tokens=4,
+            dtype="bfloat16",
+        )
+        self.assertIsInstance(embedder, Backbone)
+        self.assertEqual(embedder.dtype_policy.name, "bfloat16")
+        self.assertEqual(embedder.compute_dtype, "bfloat16")
+
+        restored = Gemma4UnifiedVisionEmbedder.from_config(
+            embedder.get_config()
+        )
+        self.assertEqual(restored.compute_dtype, "bfloat16")
+        self.assertEqual(
+            restored.get_layer("patch_dense").compute_dtype, "bfloat16"
+        )
+
+        deserialized = keras.layers.deserialize(
+            keras.layers.serialize(embedder)
+        )
+        self.assertEqual(
+            deserialized.get_layer("patch_dense").compute_dtype, "bfloat16"
+        )
+
+        # Quantized DTypePolicyMap round-trip.
+        q_embedder = self._make_embedder(
+            hidden_dim=16,
+            model_patch_size=4,
+            mm_posemb_size=8,
+            num_soft_tokens=4,
+            dtype="float32",
+        )
+        q_embedder.quantize("int8")
+        q_restored = Gemma4UnifiedVisionEmbedder.from_config(
+            q_embedder.get_config()
+        )
+        q_restored.set_weights(q_embedder.get_weights())
+        self.assertEqual(len(q_restored.weights), len(q_embedder.weights))

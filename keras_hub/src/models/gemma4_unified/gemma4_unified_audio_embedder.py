@@ -82,19 +82,6 @@ class Gemma4UnifiedAudioEmbedder(keras.layers.Layer):
         super().build(input_shape)
 
     def call(self, audio_features, audio_mask):
-        """Project audio features into the language model's hidden space.
-
-        Args:
-            audio_features: Tensor of shape `(batch, num_frames,
-                audio_embed_dim)`. Raw waveform frames.
-            audio_mask: Boolean tensor of shape `(batch, num_frames)`.
-                `True` for valid frames, `False` for padding. Currently
-                unused in the forward pass but accepted for API
-                compatibility with `Gemma4AudioEncoder`.
-
-        Returns:
-            Tensor of shape `(batch, num_frames, hidden_dim)`.
-        """
         x = self.pre_norm(audio_features)
         x = self.embedding_projection(x)
         return x
