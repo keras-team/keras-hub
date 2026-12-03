@@ -1,4 +1,6 @@
 # Tensorflow.
+# `tensorflow-text` has no 2.22 release yet and needs `tensorflow<2.22`, so
+# TensorFlow stays on 2.21.0 until it does.
 tensorflow-cpu==2.21.0;sys_platform != 'darwin'
 tensorflow==2.21.0;sys_platform == 'darwin'
 tensorflow-text==2.21.1;platform_system != 'Windows'
@@ -10,7 +12,9 @@ torch==2.14.1
 torchvision==0.29.2
 
 # Jax.
-jax[cpu]==0.10.2
+# Held one release back: with jax 0.12.1 the `litert-torch` 0.10.0 export
+# fails on torch with "failed to legalize operation 'vhlo.fma_v1'".
+jax[cpu]==0.12.0.1
 
 # LiteRT (for the model.export(format="litert") tests).
 ai-edge-litert==2.3.0
