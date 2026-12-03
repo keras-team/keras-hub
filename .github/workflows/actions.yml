@@ -33,7 +33,7 @@ jobs:
       - name: Get pip cache dir
         id: pip-cache
         run: |
-          python -m pip install pip==26.3 setuptools==84.2.1
+          python -m pip install --upgrade pip setuptools
           echo "dir=$(pip cache dir)" >> $GITHUB_OUTPUT
       - name: pip cache
         # zizmor: ignore[cache-poisoning]
@@ -46,7 +46,6 @@ jobs:
           pip install -r requirements.txt --progress-bar off
           pip install --no-deps -e "." --progress-bar off
       - name: Install pre-commit
-        # `pre-commit` itself is pinned in requirements-common.txt.
-        run: pre-commit install
+        run: pip install pre-commit && pre-commit install
       - name: Run pre-commit
         run: pre-commit run --all-files --hook-stage manual
