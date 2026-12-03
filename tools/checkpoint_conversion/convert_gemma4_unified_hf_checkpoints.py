@@ -9,18 +9,22 @@ python tools/checkpoint_conversion/convert_gemma4_unified_hf_checkpoints.py \
 import gc
 import os
 import random
-from io import BytesIO
 
 os.environ.setdefault("KERAS_BACKEND", "torch")
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
 import numpy as np
-import requests
 import torch
 from absl import app
 from absl import flags
+from checkpoint_conversion_utils import count_keras_params
+from checkpoint_conversion_utils import download_test_video
+from checkpoint_conversion_utils import ensure_bos_prefix
+from checkpoint_conversion_utils import load_audio_waveform
+from checkpoint_conversion_utils import load_test_image
+from checkpoint_conversion_utils import verify_generate
+from checkpoint_conversion_utils import verify_token_ids
 from keras import ops
-from PIL import Image
 from transformers import AutoModelForCausalLM
 from transformers import AutoModelForMultimodalLM
 from transformers import AutoProcessor
@@ -111,52 +115,6 @@ flags.DEFINE_string(
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 
-def _download_with_retry(url, cache_name, timeout=60, retries=3):
-    """Download `url` with retries, caching locally under `--output_dir`."""
-    import time
-
-    cache_dir = os.path.join(FLAGS.output_dir, ".asset_cache")
-    os.makedirs(cache_dir, exist_ok=True)
-    cache_path = os.path.join(cache_dir, cache_name)
-    if os.path.exists(cache_path):
-        with open(cache_path, "rb") as f:
-            return f.read()
-    last_err = None
-    for attempt in range(1, retries + 1):
-        try:
-            response = requests.get(url, timeout=timeout)
-            response.raise_for_status()
-            data = response.content
-            with open(cache_path, "wb") as f:
-                f.write(data)
-            return data
-        except Exception as exc:
-            last_err = exc
-            if attempt < retries:
-                time.sleep(2 * attempt)
-    raise last_err
-
-
-def _load_test_image():
-    data = _download_with_retry(IMAGE_URL, "coco_000000039769.jpg", timeout=30)
-    return Image.open(BytesIO(data)).convert("RGB")
-
-
-def _download_test_video():
-    """Download test clip and decode to (T, H, W, C) uint8."""
-    try:
-        import av
-    except ImportError:
-        print("Warning: PyAV not installed; skipping video download.")
-        return None
-    data = _download_with_retry(
-        VIDEO_URL, "Big_Buck_Bunny_360_10s_1MB.mp4", timeout=60
-    )
-    container = av.open(BytesIO(data))
-    frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
-    return np.stack(frames)
-
-
 def _count_hf_params(hf_model):
     param_names = {name for name, _ in hf_model.named_parameters()}
     num_params = sum(param.numel() for param in hf_model.parameters())
@@ -168,24 +126,16 @@ def _count_hf_params(hf_model):
     return num_params + num_buffers
 
 
-def _count_keras_hub_params(backbone):
-    unique_weights = {
-        id(weight): weight for weight in backbone.weights
-    }.values()
-    return sum(weight.numpy().size for weight in unique_weights)
-
-
 def _load_test_assets():
     """Load image, audio, and video assets for verification."""
-    raw_image = _load_test_image()
-
-    import soundfile as sf
-
-    raw_audio, sr = sf.read(AUDIO_FILE_PATH)
-    if sr != 16000:
-        from scipy import signal
-
-        raw_audio = signal.resample(raw_audio, int(len(raw_audio) * 16000 / sr))
+    cache_dir = os.path.join(FLAGS.output_dir, ".asset_cache")
+    raw_image = load_test_image(
+        IMAGE_URL,
+        cache_dir=cache_dir,
+        cache_name="coco_000000039769.jpg",
+        timeout=30,
+    )
+    raw_audio = load_audio_waveform(AUDIO_FILE_PATH, target_sr=16000)
 
     if FLAGS.video_path:
         import av
@@ -196,7 +146,13 @@ def _load_test_assets():
         ]
         raw_video = np.stack(frames)
     else:
-        raw_video = _download_test_video()
+        raw_video = download_test_video(
+            VIDEO_URL,
+            cache_dir=cache_dir,
+            cache_name="Big_Buck_Bunny_360_10s_1MB.mp4",
+            timeout=60,
+            raise_on_error=True,
+        )
 
     return raw_image, raw_audio, raw_video
 
@@ -393,28 +349,7 @@ def _precompute_hf_outputs(
     }
 
     # Ensure HF inputs start with BOS.
-    bos_id = hf_tokenizer.bos_token_id
-    if bos_id is not None and hf_inputs["input_ids"][0, 0].item() != bos_id:
-        bos = torch.full(
-            (hf_inputs["input_ids"].shape[0], 1),
-            bos_id,
-            dtype=hf_inputs["input_ids"].dtype,
-            device=hf_inputs["input_ids"].device,
-        )
-        hf_inputs["input_ids"] = torch.cat([bos, hf_inputs["input_ids"]], dim=1)
-        if "attention_mask" in hf_inputs:
-            hf_inputs["attention_mask"] = torch.ones_like(
-                hf_inputs["input_ids"]
-            )
-        if "mm_token_type_ids" in hf_inputs:
-            mm_pad = torch.zeros(
-                (hf_inputs["mm_token_type_ids"].shape[0], 1),
-                dtype=hf_inputs["mm_token_type_ids"].dtype,
-                device=hf_inputs["mm_token_type_ids"].device,
-            )
-            hf_inputs["mm_token_type_ids"] = torch.cat(
-                [mm_pad, hf_inputs["mm_token_type_ids"]], dim=1
-            )
+    ensure_bos_prefix(hf_inputs, hf_tokenizer.bos_token_id)
 
     # Workaround for transformers bug: manually precompute video_out and pass
     # mm_encoder_outputs
@@ -591,17 +526,6 @@ def _precompute_all_hf_outputs(
 # ── Verification helpers ────────────────────────────────────────────────────
 
 
-def _test_token_ids(label, preprocessor, prompt, hf_token_ids, **media_kwargs):
-    """Assert KH-preprocessed token IDs match HF token IDs."""
-    kh_inputs = preprocessor.generate_preprocess(
-        {"prompts": [prompt], **{k: [v] for k, v in media_kwargs.items()}},
-        sequence_length=hf_token_ids.shape[1],
-    )
-    kh_token_ids = ops.convert_to_numpy(kh_inputs["token_ids"])
-    np.testing.assert_array_equal(kh_token_ids, hf_token_ids)
-    print(f"✓ [{label}] Token IDs match.")
-
-
 def _test_numerics(
     label,
     model,
@@ -669,31 +593,6 @@ def _test_numerics(
     return max_diff, mean_diff, match_pct
 
 
-def _test_generate(
-    label,
-    kh_model,
-    prompt,
-    hf_generated_text,
-    max_length=2048 + 64,
-    assistant_model=None,
-    **media_kwargs,
-):
-    """Run KH .generate() and compare output against HF-generated text."""
-    generate_kwargs = {"max_length": max_length, "strip_prompt": True}
-    if assistant_model is not None:
-        generate_kwargs["assistant_model"] = assistant_model
-    kh_output = kh_model.generate(
-        {"prompts": [prompt], **{k: [v] for k, v in media_kwargs.items()}},
-        **generate_kwargs,
-    )
-    kh_text = kh_output[0] if isinstance(kh_output, list) else kh_output
-
-    matched = str(kh_text).strip() == (hf_generated_text or "").strip()
-    print(f"\n[{label}]🔶 HF generate output: {hf_generated_text!r}")
-    print(f"[{label}]🔶 KH generate output: {kh_text!r} (match={matched})")
-    return matched
-
-
 # ── Assistant model helpers ─────────────────────────────────────────────────
 
 
@@ -754,23 +653,11 @@ def _precompute_assistant_hf_outputs(
             return_mm_token_type_ids=True,
             return_tensors="pt",
         )
-        bos_id = hf_tokenizer.bos_token_id
-        if (
-            bos_id is not None
-            and proc_inputs["input_ids"][0, 0].item() != bos_id
-        ):
-            bos = torch.full(
-                (proc_inputs["input_ids"].shape[0], 1),
-                bos_id,
-                dtype=proc_inputs["input_ids"].dtype,
-            )
-            proc_inputs["input_ids"] = torch.cat(
-                [bos, proc_inputs["input_ids"]], dim=1
-            )
-            if "attention_mask" in proc_inputs:
-                proc_inputs["attention_mask"] = torch.ones_like(
-                    proc_inputs["input_ids"]
-                )
+        ensure_bos_prefix(
+            proc_inputs,
+            hf_tokenizer.bos_token_id,
+            update_mm_token_type_ids=False,
+        )
         prompt_len = proc_inputs["input_ids"].shape[1]
         gen_kwargs = {
             "input_ids": proc_inputs["input_ids"],
@@ -809,14 +696,6 @@ def _precompute_assistant_hf_outputs(
     }
 
 
-def _count_assistant_params(kh_assistant):
-    """Count KH assistant params, excluding token_ordering buffer."""
-    unique_weights = {
-        id(w): w for w in kh_assistant.weights if "token_ordering" not in w.name
-    }.values()
-    return sum(w.numpy().size for w in unique_weights)
-
-
 def _verify_assistant(
     kh_assistant,
     hf_data,
@@ -827,7 +706,9 @@ def _verify_assistant(
 ):
     """Verify assistant model: param count, logit numerics, generation."""
     print("\n--- Section 1: Parameter count ---")
-    kh_params = _count_assistant_params(kh_assistant)
+    kh_params = count_keras_params(
+        kh_assistant, exclude_name_substrings=("token_ordering",)
+    )
     hf_params = hf_data["param_count"]
     print(f"   KH params: {kh_params:,}")
     print(f"   HF params: {hf_params:,}")
@@ -926,12 +807,13 @@ def _verify_assistant(
             preprocessor.audio_converter = None
         kh_target.preprocessor = preprocessor
 
-        gen_ok = _test_generate(
+        gen_ok = verify_generate(
             "assistant-speculative-text",
             kh_target,
             PROMPT_TEXT,
             hf_data.get("generated_text") or "(not available)",
             max_length=int(hf_data["input_ids"].shape[1]) + 64,
+            strip_prompt=True,
             assistant_model=kh_assistant,
         )
         del kh_target
@@ -983,7 +865,7 @@ def _verify_model(
 ):
     """Run all verification stages and return Gemma4UnifiedCausalLM."""
     # 1. Parameter count.
-    kh_params = _count_keras_hub_params(backbone)
+    kh_params = count_keras_params(backbone)
     hf_params = hf_data_image["param_count"]
     np.testing.assert_equal(kh_params, hf_params)
     print(f"\n✓ Parameter count: {kh_params:,}")
@@ -991,11 +873,11 @@ def _verify_model(
     # 2. Token ID verification.
     print("\n--- Token ID Verification ---")
 
-    _test_token_ids(
+    verify_token_ids(
         "text", preprocessor, PROMPT_TEXT, hf_data_text["input_ids"]
     )
 
-    _test_token_ids(
+    verify_token_ids(
         "image",
         preprocessor,
         PROMPT_IMAGE,
@@ -1004,7 +886,7 @@ def _verify_model(
     )
 
     if is_audio_model and hf_data_audio is not None:
-        _test_token_ids(
+        verify_token_ids(
             "audio",
             preprocessor,
             PROMPT_AUDIO,
@@ -1019,7 +901,7 @@ def _verify_model(
         saved_packer_seq_len = preprocessor.packer.sequence_length
         preprocessor.num_frames_per_video = raw_video_sub.shape[0]
         preprocessor.packer.sequence_length = hf_video_seq_len + 1
-        _test_token_ids(
+        verify_token_ids(
             "video",
             preprocessor,
             PROMPT_VIDEO,
@@ -1162,28 +1044,31 @@ def _verify_model(
     gen_results = {}
     if not FLAGS.skip_generate:
         print("\n--- Generation Comparison ---")
-        gen_results["text"] = _test_generate(
+        gen_results["text"] = verify_generate(
             "text",
             gemma4_lm,
             PROMPT_TEXT,
             hf_data_text["generated_text"],
             max_length=int(hf_data_text["input_ids"].shape[1]) + 64,
+            strip_prompt=True,
         )
-        gen_results["image"] = _test_generate(
+        gen_results["image"] = verify_generate(
             "image",
             gemma4_lm,
             PROMPT_IMAGE,
             hf_data_image["generated_text"],
             max_length=int(hf_data_image["input_ids"].shape[1]) + 64,
+            strip_prompt=True,
             images=raw_image,
         )
         if is_audio_model and hf_data_audio is not None:
-            gen_results["audio"] = _test_generate(
+            gen_results["audio"] = verify_generate(
                 "audio",
                 gemma4_lm,
                 PROMPT_AUDIO,
                 hf_data_audio["generated_text"],
                 max_length=int(hf_data_audio["input_ids"].shape[1]) + 64,
+                strip_prompt=True,
                 audio=raw_audio,
             )
         if is_video_model and hf_data_video is not None:
@@ -1193,12 +1078,13 @@ def _verify_model(
             saved_packer_seq_len = preprocessor.packer.sequence_length
             preprocessor.num_frames_per_video = raw_video_sub.shape[0]
             preprocessor.packer.sequence_length = hf_video_seq_len
-            gen_results["video"] = _test_generate(
+            gen_results["video"] = verify_generate(
                 "video",
                 gemma4_lm,
                 PROMPT_VIDEO,
                 hf_data_video["generated_text"],
                 max_length=hf_video_seq_len + 64,
+                strip_prompt=True,
                 videos=raw_video_sub,
             )
             preprocessor.num_frames_per_video = saved_num_frames

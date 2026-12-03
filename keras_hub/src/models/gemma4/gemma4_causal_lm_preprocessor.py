@@ -156,10 +156,25 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
     image_converter_cls = Gemma4ImageConverter
     audio_converter_cls = Gemma4AudioConverter
     video_converter_cls = Gemma4VideoConverter
-    _requires_tf = True
-    _squeeze_unbatched_position_ids = False
-    _strip_start_of_image_token = False
-    _postprocess_convert_to_numpy = True
+
+    def _check_tf_installed(self):
+        assert_tf_installed("Gemma4CausalLMPreprocessor")
+
+    def _format_text_only_position_ids(self, position_ids, batched):
+        return position_ids
+
+    def _prepare_postprocess_inputs(self, x):
+        return (
+            keras.ops.convert_to_numpy(x["token_ids"]),
+            keras.ops.convert_to_numpy(x["padding_mask"]),
+        )
+
+    def _get_postprocess_strip_ids(self):
+        ids_to_strip = list(self.tokenizer.special_token_ids)
+        # Do not strip the SoI token — it is provided by the user.
+        if self.tokenizer.start_of_image_token_id in ids_to_strip:
+            ids_to_strip.remove(self.tokenizer.start_of_image_token_id)
+        return ids_to_strip
 
     def __init__(
         self,
@@ -180,8 +195,7 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         video_fps=24.0,
         **kwargs,
     ):
-        if self._requires_tf:
-            assert_tf_installed("Gemma4CausalLMPreprocessor")
+        self._check_tf_installed()
         super().__init__(
             tokenizer=tokenizer,
             sequence_length=sequence_length,
@@ -1048,17 +1062,15 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
             x_out = {
                 "token_ids": t_out,
                 "padding_mask": p_out,
-                "position_ids": pos_ids,
+                "position_ids": self._format_text_only_position_ids(
+                    pos_ids, batched
+                ),
             }
             if not batched:
                 x_out["token_ids"] = tf.squeeze(x_out["token_ids"], axis=0)
                 x_out["padding_mask"] = tf.squeeze(
                     x_out["padding_mask"], axis=0
                 )
-                if self._squeeze_unbatched_position_ids:
-                    x_out["position_ids"] = tf.squeeze(
-                        x_out["position_ids"], axis=0
-                    )
 
             if y is not None:
                 return keras.utils.pack_x_y_sample_weight(
@@ -1396,20 +1408,8 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         if not self.built:
             self.build(None)
 
-        if self._postprocess_convert_to_numpy:
-            token_ids = keras.ops.convert_to_numpy(x["token_ids"])
-            padding_mask = keras.ops.convert_to_numpy(x["padding_mask"])
-        else:
-            token_ids = x["token_ids"]
-            padding_mask = x["padding_mask"]
-        ids_to_strip = list(self.tokenizer.special_token_ids)
-
-        # Do not strip the SoI token — it is provided by the user.
-        if (
-            not self._strip_start_of_image_token
-            and self.tokenizer.start_of_image_token_id in ids_to_strip
-        ):
-            ids_to_strip.remove(self.tokenizer.start_of_image_token_id)
+        token_ids, padding_mask = self._prepare_postprocess_inputs(x)
+        ids_to_strip = self._get_postprocess_strip_ids()
 
         # Ensure audio soft tokens are stripped even when the tokenizer was
         # loaded without has_audio_tokens=True (audio_placeholder_id == -1).

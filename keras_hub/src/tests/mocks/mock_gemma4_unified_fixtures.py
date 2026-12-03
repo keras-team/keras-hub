@@ -1,5 +1,19 @@
+import os
+
+from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (
+    Gemma4UnifiedBackbone,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_causal_lm import (
+    Gemma4UnifiedCausalLM,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_causal_lm_preprocessor import (  # noqa: E501
+    Gemma4UnifiedCausalLMPreprocessor,
+)
 from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (
     Gemma4UnifiedImageConverter,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_tokenizer import (
+    Gemma4UnifiedTokenizer,
 )
 
 
@@ -25,3 +39,42 @@ def raw_image_preprocessor_kwargs():
         "max_images_per_prompt": 2,
         "num_vision_tokens_per_image": 4,
     }
+
+
+def save_tiny_unified_preset(preset_dir, test_data_dir, include_task=False):
+    """Save a tiny text-only unified Gemma4 preset for `from_preset` tests.
+
+    Returns `(preset_dir, tokenizer, backbone, preprocessor, task)` where
+    `task` is `None` unless `include_task=True`.
+    """
+    tokenizer = Gemma4UnifiedTokenizer(
+        proto=os.path.join(test_data_dir, "gemma4_test_vocab.spm")
+    )
+    backbone = Gemma4UnifiedBackbone(
+        vocabulary_size=tokenizer.vocabulary_size(),
+        image_size=None,
+        num_layers=2,
+        num_query_heads=2,
+        num_key_value_heads=1,
+        hidden_dim=8,
+        intermediate_dim=16,
+        head_dim=4,
+        vision_encoder=None,
+    )
+    preprocessor = Gemma4UnifiedCausalLMPreprocessor(
+        tokenizer=tokenizer,
+        image_converter=None,
+        sequence_length=16,
+        max_images_per_prompt=0,
+        num_vision_tokens_per_image=0,
+    )
+    task = None
+    if include_task:
+        task = Gemma4UnifiedCausalLM(
+            preprocessor=preprocessor, backbone=backbone
+        )
+        task.save_to_preset(preset_dir)
+    else:
+        backbone.save_to_preset(preset_dir)
+        preprocessor.save_to_preset(preset_dir)
+    return preset_dir, tokenizer, backbone, preprocessor, task

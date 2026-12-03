@@ -1,3 +1,6 @@
+import os
+
+import keras
 import numpy as np
 
 from keras_hub.src.models.gemma4_unified.gemma4_unified_audio_embedder import (
@@ -128,3 +131,42 @@ class Gemma4UnifiedAudioEmbedderTest(TestCase):
         self.assertEqual(out_partial.shape, (2, 10, 32))
         self.assertAllClose(out_partial[0, :6], out_full[0, :6], atol=1e-5)
         self.assertAllClose(out_partial[1, :4], out_full[1, :4], atol=1e-5)
+
+    def test_model_subclass_dtype_round_trip(self):
+        """Subclasses keras.Model and preserves bfloat16 across round-trips."""
+        embedder = self._make_embedder(dtype="bfloat16")
+        self.assertIsInstance(embedder, keras.Model)
+        self.assertEqual(embedder.dtype_policy.name, "bfloat16")
+        self.assertEqual(embedder.compute_dtype, "bfloat16")
+
+        restored = Gemma4UnifiedAudioEmbedder.from_config(embedder.get_config())
+        self.assertEqual(restored.dtype_policy.name, "bfloat16")
+        self.assertEqual(restored.compute_dtype, "bfloat16")
+        self.assertEqual(
+            restored.embedding_projection.compute_dtype, "bfloat16"
+        )
+
+        deserialized = keras.layers.deserialize(
+            keras.layers.serialize(embedder)
+        )
+        self.assertEqual(deserialized.dtype_policy.name, "bfloat16")
+        self.assertEqual(
+            deserialized.embedding_projection.compute_dtype, "bfloat16"
+        )
+
+    def test_saved_model(self):
+        """Keras .keras save/load round-trip matches forward outputs."""
+        rng = np.random.default_rng(3)
+        audio_features = rng.standard_normal((2, 6, 16)).astype("float32")
+        audio_mask = np.ones((2, 6), dtype="bool")
+
+        embedder = self._make_embedder(dtype="float32")
+        expected = embedder(audio_features, audio_mask)
+
+        path = os.path.join(self.get_temp_dir(), "audio_embedder.keras")
+        keras.saving.save_model(embedder, path)
+        restored = keras.saving.load_model(path)
+        self.assertIsInstance(restored, Gemma4UnifiedAudioEmbedder)
+        self.assertAllClose(
+            restored(audio_features, audio_mask), expected, atol=1e-5
+        )

@@ -148,10 +148,18 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
     image_converter_cls = Gemma4UnifiedImageConverter
     audio_converter_cls = Gemma4UnifiedAudioConverter
     video_converter_cls = Gemma4UnifiedVideoConverter
-    _requires_tf = False
-    _squeeze_unbatched_position_ids = True
-    _strip_start_of_image_token = True
-    _postprocess_convert_to_numpy = False
+
+    def _check_tf_installed(self):
+        pass
+
+    def _format_text_only_position_ids(self, position_ids, batched):
+        return position_ids if batched else tf.squeeze(position_ids, axis=0)
+
+    def _prepare_postprocess_inputs(self, x):
+        return x["token_ids"], x["padding_mask"]
+
+    def _get_postprocess_strip_ids(self):
+        return list(self.tokenizer.special_token_ids)
 
     def __init__(self, tokenizer, audio_input_feat_size=640, **kwargs):
         super().__init__(
@@ -169,11 +177,13 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             return 3 * (ps**2)
         return 48
 
-    def _max_vision_tokens(self, vision_mask, has_videos=False):
+    def _max_vision_tokens(self, vision_mask, has_videos=False, use_tf=True):
         if has_videos and self.video_converter is not None:
-            return tf.reduce_max(
-                tf.reduce_sum(tf.cast(vision_mask, tf.int32), axis=-1)
-            )
+            if use_tf:
+                return tf.reduce_max(
+                    tf.reduce_sum(tf.cast(vision_mask, tf.int32), axis=-1)
+                )
+            return int(np.max(np.sum(vision_mask, axis=-1)))
         if self.image_converter is not None:
             return self.max_images_per_prompt * self.num_vision_tokens_per_image
         if self.video_converter is not None:
@@ -669,22 +679,12 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             kwargs["x"] = _backend_tensors_to_numpy(kwargs["x"])
         return super().__call__(*args, **kwargs)
 
-    def _call_python(
-        self,
-        x,
-        y=None,
-        sample_weight=None,
-        sequence_length=None,
-        for_generate=False,
-    ):
-        if not self.built:
-            self.build(None)
-        seq_len_cfg = sequence_length or self.sequence_length
+    def _unpack_python_inputs(self, x):
         is_dict = isinstance(x, dict)
         prompts = x["prompts"] if is_dict else x
         responses = x.get("responses") if is_dict else None
-        pv = x.get("pixel_values") if is_dict else None
-        pos = x.get("pixel_position_ids") if is_dict else None
+        pixel_values = x.get("pixel_values") if is_dict else None
+        pixel_position_ids = x.get("pixel_position_ids") if is_dict else None
         images = x.get("images") if is_dict else None
         videos = x.get("videos") if is_dict else None
         audio = x.get("audio") if is_dict else None
@@ -709,34 +709,60 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
                 )
 
         if self.text_only_model and (
-            pv is not None or images is not None or audio is not None
+            pixel_values is not None or images is not None or audio is not None
         ):
             raise ValueError(
                 "Text-only preprocessor received multimodal inputs."
             )
         self._validate_multimodal_inputs(images, videos)
+        return (
+            prompts,
+            responses,
+            pixel_values,
+            pixel_position_ids,
+            images,
+            videos,
+            audio,
+            audio_mel,
+            audio_mel_mask,
+            batched,
+        )
 
+    def _preprocess_python_media(
+        self,
+        prompts,
+        images,
+        videos,
+        audio,
+        pixel_values,
+        pixel_position_ids,
+        audio_mel,
+        audio_mel_mask,
+        batched,
+    ):
         has_videos = False
         if (
             images is not None
             and self.image_converter is not None
-            and pos is None
+            and pixel_position_ids is None
         ):
-            vd = self._preprocess_images_python(images, batched)
-            pv, pos = vd["pixel_values"], vd["pixel_position_ids"]
+            vision_dict = self._preprocess_images_python(images, batched)
+            pixel_values = vision_dict["pixel_values"]
+            pixel_position_ids = vision_dict["pixel_position_ids"]
         elif (
             videos is not None
             and self.video_converter is not None
-            and pos is None
+            and pixel_position_ids is None
         ):
             has_videos = True
-            vd = self._preprocess_videos_python(videos, batched)
-            pv, pos = vd["pixel_values"], vd["pixel_position_ids"]
+            video_dict = self._preprocess_videos_python(videos, batched)
+            pixel_values = video_dict["pixel_values"]
+            pixel_position_ids = video_dict["pixel_position_ids"]
 
-        expected_v = None
+        expected_vision_tokens = None
         if self.image_converter is not None:
-            prompts, expected_v = self._expand_image_prompt_python(
-                prompts, pos, batched=batched
+            prompts, expected_vision_tokens = self._expand_image_prompt_python(
+                prompts, pixel_position_ids, batched=batched
             )
         if self.video_converter is not None:
             prompts = self._expand_video_prompt_python(prompts, videos)
@@ -748,183 +774,300 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             audio_mel, audio_mel_mask = self._preprocess_audio_python(
                 audio, batched
             )
-            sub = self.audio_converter.audio_subsampling_factor
-            exact_a = (np.sum(audio_mel_mask, axis=(1, 2)) + sub - 1) // sub
+            subsampling = self.audio_converter.audio_subsampling_factor
+            exact_audio_tokens = (
+                np.sum(audio_mel_mask, axis=(1, 2)) + subsampling - 1
+            ) // subsampling
             prompts = [
-                p.replace(
+                prompt.replace(
                     self.audio_placeholder,
                     f"{self.start_of_audio_token}"
-                    f"{self.audio_placeholder * max(int(c), 1)}"
+                    f"{self.audio_placeholder * max(int(count), 1)}"
                     f"{self.end_of_audio_token}",
                 )
-                for p, c in zip(prompts, exact_a)
+                for prompt, count in zip(prompts, exact_audio_tokens)
             ]
-
-        tok_p = self.tokenizer(prompts)
-        segs = (
-            (tok_p, self.tokenizer(responses))
-            if responses is not None
-            else (tok_p,)
+        return (
+            prompts,
+            pixel_values,
+            pixel_position_ids,
+            audio_mel,
+            audio_mel_mask,
+            expected_vision_tokens,
+            has_videos,
         )
-        return_labels = (not for_generate) and (responses is not None)
-        t_ids, s_ids = self.packer(
-            segs,
-            sequence_length=seq_len_cfg + 1 if return_labels else seq_len_cfg,
-            add_start_value=self.add_start_token,
-            add_end_value=False if for_generate else self.add_end_token,
+
+    def _finalize_python_audio(self, token_ids, audio_mel, audio_mel_mask):
+        audio_mel = np.asarray(convert_to_numpy(audio_mel), dtype="float32")
+        audio_mel_mask = np.asarray(
+            convert_to_numpy(audio_mel_mask), dtype="int32"
         )
-        t_ids = np.asarray(convert_to_numpy(t_ids), dtype="int32")
-        s_ids = np.asarray(convert_to_numpy(s_ids), dtype="int32")
-        r_mask = s_ids == 1
-        p_mask = t_ids != self.tokenizer.pad_token_id
+        placeholder_id = self._audio_placeholder_id
+        subsampling = self.audio_converter.audio_subsampling_factor
+        max_frames = (
+            int(np.max(np.sum(token_ids == placeholder_id, axis=1)))
+            * subsampling
+        )
+        audio_mel = audio_mel[:, :, :max_frames, :]
+        audio_mel_mask = audio_mel_mask[:, :, :max_frames]
+        audio_mask = token_ids == placeholder_id
+        audio_indices = _indices_from_mask_numpy(audio_mask)
+        return audio_mel, audio_mel_mask, audio_mask, audio_indices
 
-        a_idx, a_mask = None, None
-        if (
-            audio is not None or audio_mel is not None
-        ) and self.audio_converter is not None:
-            audio_mel = np.asarray(convert_to_numpy(audio_mel), dtype="float32")
-            audio_mel_mask = np.asarray(
-                convert_to_numpy(audio_mel_mask), dtype="int32"
-            )
-            pid = self._audio_placeholder_id
-            sub = self.audio_converter.audio_subsampling_factor
-            max_f = int(np.max(np.sum(t_ids == pid, axis=1))) * sub
-            audio_mel = audio_mel[:, :, :max_f, :]
-            audio_mel_mask = audio_mel_mask[:, :, :max_f]
-            a_mask = t_ids == pid
-            a_idx = _indices_from_mask_numpy(a_mask)
-
-        def _maybe_sq(arr):
-            return arr if batched else arr[0]
+    def _format_python_output(
+        self,
+        token_ids,
+        padding_mask,
+        response_mask,
+        pixel_values,
+        pixel_position_ids,
+        images,
+        videos,
+        audio_mel,
+        audio_mel_mask,
+        audio_mask,
+        audio_indices,
+        expected_vision_tokens,
+        has_videos,
+        batched,
+        return_labels,
+        for_generate,
+        y,
+        sample_weight,
+    ):
+        def _maybe_squeeze(array):
+            return array if batched else array[0]
 
         if self.text_only_model:
             if for_generate:
                 return convert_preprocessing_outputs_python(
                     {
-                        "token_ids": _maybe_sq(t_ids),
-                        "padding_mask": _maybe_sq(p_mask),
+                        "token_ids": _maybe_squeeze(token_ids),
+                        "padding_mask": _maybe_squeeze(padding_mask),
                     }
                 )
-            y_out = t_ids[..., 1:] if return_labels else y
-            sw_out = r_mask[..., 1:] if return_labels else sample_weight
-            t_out = t_ids[..., :-1] if return_labels else t_ids
-            p_out = p_mask[..., :-1] if return_labels else p_mask
-            pos_ids = np.tile(
-                np.arange(t_out.shape[-1], dtype="int32")[np.newaxis, :],
-                (t_out.shape[0], 1),
+            y_out = token_ids[..., 1:] if return_labels else y
+            sw_out = response_mask[..., 1:] if return_labels else sample_weight
+            token_out = token_ids[..., :-1] if return_labels else token_ids
+            pad_out = padding_mask[..., :-1] if return_labels else padding_mask
+            position_ids = np.tile(
+                np.arange(token_out.shape[-1], dtype="int32")[np.newaxis, :],
+                (token_out.shape[0], 1),
             )
-            out_x = {
-                "token_ids": _maybe_sq(t_out),
-                "padding_mask": _maybe_sq(p_out),
-                "position_ids": _maybe_sq(pos_ids),
+            outputs = {
+                "token_ids": _maybe_squeeze(token_out),
+                "padding_mask": _maybe_squeeze(pad_out),
+                "position_ids": _maybe_squeeze(position_ids),
             }
             if return_labels:
                 return convert_preprocessing_outputs_python(
                     keras.utils.pack_x_y_sample_weight(
-                        out_x, _maybe_sq(y_out), _maybe_sq(sw_out)
+                        outputs, _maybe_squeeze(y_out), _maybe_squeeze(sw_out)
                     )
                 )
             if y_out is not None:
                 return convert_preprocessing_outputs_python(
-                    keras.utils.pack_x_y_sample_weight(out_x, y_out, sw_out)
+                    keras.utils.pack_x_y_sample_weight(outputs, y_out, sw_out)
                 )
-            return convert_preprocessing_outputs_python(out_x)
+            return convert_preprocessing_outputs_python(outputs)
 
-        bsz = t_ids.shape[0]
+        batch_size = token_ids.shape[0]
         if images is not None and self.image_converter is not None:
-            v_mask = t_ids == self.tokenizer.image_placeholder_id
+            vision_mask = token_ids == self.tokenizer.image_placeholder_id
         elif videos is not None and self.video_converter is not None:
-            v_mask = t_ids == self.tokenizer.video_placeholder_id
-        elif pv is not None:
-            pv = np.asarray(convert_to_numpy(pv), dtype="float32")
-            pos = np.asarray(convert_to_numpy(pos), dtype="int32")
-            if not batched:
-                pv, pos = pv[np.newaxis, ...], pos[np.newaxis, ...]
-            v_mask = t_ids == self.tokenizer.image_placeholder_id
-        else:
-            n_patch = 0 if self.image_converter is not None else 1
-            pv = np.zeros(
-                (bsz, 0, n_patch, self._image_patch_dim()), dtype="float32"
+            vision_mask = token_ids == self.tokenizer.video_placeholder_id
+        elif pixel_values is not None:
+            pixel_values = np.asarray(
+                convert_to_numpy(pixel_values), dtype="float32"
             )
-            pos = np.zeros((bsz, 0, n_patch, 2), dtype="int32")
-            v_mask = np.zeros_like(t_ids, dtype=bool)
+            pixel_position_ids = np.asarray(
+                convert_to_numpy(pixel_position_ids), dtype="int32"
+            )
+            if not batched:
+                pixel_values = pixel_values[np.newaxis, ...]
+                pixel_position_ids = pixel_position_ids[np.newaxis, ...]
+            vision_mask = token_ids == self.tokenizer.image_placeholder_id
+        else:
+            num_patches = 0 if self.image_converter is not None else 1
+            pixel_values = np.zeros(
+                (batch_size, 0, num_patches, self._image_patch_dim()),
+                dtype="float32",
+            )
+            pixel_position_ids = np.zeros(
+                (batch_size, 0, num_patches, 2), dtype="int32"
+            )
+            vision_mask = np.zeros_like(token_ids, dtype=bool)
 
         if return_labels:
-            y_out, sw_out = t_ids[..., 1:], r_mask[..., 1:]
-            t_ids, v_mask = t_ids[..., :-1], v_mask[..., :-1]
-            p_mask = p_mask[..., :-1]
-            if a_mask is not None:
-                a_mask = a_mask[..., :-1]
-                a_idx = _indices_from_mask_numpy(a_mask)
+            y_out, sw_out = token_ids[..., 1:], response_mask[..., 1:]
+            token_ids = token_ids[..., :-1]
+            vision_mask = vision_mask[..., :-1]
+            padding_mask = padding_mask[..., :-1]
+            if audio_mask is not None:
+                audio_mask = audio_mask[..., :-1]
+                audio_indices = _indices_from_mask_numpy(audio_mask)
 
-        if expected_v is not None and np.any(
-            np.sum(v_mask, axis=1) < expected_v
+        if expected_vision_tokens is not None and np.any(
+            np.sum(vision_mask, axis=1) < expected_vision_tokens
         ):
             raise ValueError(
                 "Image placeholders were truncated. "
                 "Please raise `sequence_length`."
             )
 
-        if has_videos and self.video_converter is not None:
-            max_v = int(np.max(np.sum(v_mask, axis=-1)))
-        elif self.image_converter is not None:
-            max_v = (
-                self.max_images_per_prompt * self.num_vision_tokens_per_image
-            )
-        elif self.video_converter is not None:
-            max_v = (
-                self.num_frames_per_video * self.video_converter.max_soft_tokens
-            )
-        else:
-            max_v = None
-        v_idx = _indices_from_mask_numpy(v_mask, max_tokens=max_v)
-        seq_len = t_ids.shape[-1]
-        pos_ids = np.tile(
-            np.arange(seq_len, dtype="int32")[np.newaxis, :], (bsz, 1)
+        max_vision_tokens = self._max_vision_tokens(
+            vision_mask, has_videos=has_videos, use_tf=False
         )
-        out_x = {
-            "pixel_values": _maybe_sq(pv),
-            "pixel_position_ids": _maybe_sq(pos),
-            "token_ids": _maybe_sq(t_ids),
-            "vision_indices": _maybe_sq(v_idx),
-            "vision_mask": _maybe_sq(v_mask),
-            "padding_mask": _maybe_sq(p_mask),
-            "position_ids": _maybe_sq(pos_ids),
+        vision_indices = _indices_from_mask_numpy(
+            vision_mask, max_tokens=max_vision_tokens
+        )
+        seq_len = token_ids.shape[-1]
+        position_ids = np.tile(
+            np.arange(seq_len, dtype="int32")[np.newaxis, :], (batch_size, 1)
+        )
+        outputs = {
+            "pixel_values": _maybe_squeeze(pixel_values),
+            "pixel_position_ids": _maybe_squeeze(pixel_position_ids),
+            "token_ids": _maybe_squeeze(token_ids),
+            "vision_indices": _maybe_squeeze(vision_indices),
+            "vision_mask": _maybe_squeeze(vision_mask),
+            "padding_mask": _maybe_squeeze(padding_mask),
+            "position_ids": _maybe_squeeze(position_ids),
         }
         if audio_mel is not None:
-            out_x.update(
+            outputs.update(
                 {
-                    "audio_mel": _maybe_sq(audio_mel),
-                    "audio_mel_mask": _maybe_sq(audio_mel_mask),
-                    "audio_indices": _maybe_sq(a_idx),
-                    "audio_mask": _maybe_sq(a_mask),
+                    "audio_mel": _maybe_squeeze(audio_mel),
+                    "audio_mel_mask": _maybe_squeeze(audio_mel_mask),
+                    "audio_indices": _maybe_squeeze(audio_indices),
+                    "audio_mask": _maybe_squeeze(audio_mask),
                 }
             )
         elif self.audio_input_feat_size > 0:
-            out_x.update(
+            outputs.update(
                 {
-                    "audio_mel": _maybe_sq(
+                    "audio_mel": _maybe_squeeze(
                         np.zeros(
-                            (bsz, 0, 1, self.audio_input_feat_size), "float32"
+                            (batch_size, 0, 1, self.audio_input_feat_size),
+                            "float32",
                         )
                     ),
-                    "audio_mel_mask": _maybe_sq(np.zeros((bsz, 0, 1), "int32")),
-                    "audio_indices": _maybe_sq(np.zeros((bsz, 0), "int32")),
-                    "audio_mask": _maybe_sq(np.zeros((bsz, seq_len), bool)),
+                    "audio_mel_mask": _maybe_squeeze(
+                        np.zeros((batch_size, 0, 1), "int32")
+                    ),
+                    "audio_indices": _maybe_squeeze(
+                        np.zeros((batch_size, 0), "int32")
+                    ),
+                    "audio_mask": _maybe_squeeze(
+                        np.zeros((batch_size, seq_len), bool)
+                    ),
                 }
             )
 
         if return_labels:
             return convert_preprocessing_outputs_python(
                 keras.utils.pack_x_y_sample_weight(
-                    out_x, _maybe_sq(y_out), _maybe_sq(sw_out)
+                    outputs, _maybe_squeeze(y_out), _maybe_squeeze(sw_out)
                 )
             )
         if (not for_generate) and y is not None:
             return convert_preprocessing_outputs_python(
-                keras.utils.pack_x_y_sample_weight(out_x, y, sample_weight)
+                keras.utils.pack_x_y_sample_weight(outputs, y, sample_weight)
             )
-        return convert_preprocessing_outputs_python(out_x)
+        return convert_preprocessing_outputs_python(outputs)
+
+    def _call_python(
+        self,
+        x,
+        y=None,
+        sample_weight=None,
+        sequence_length=None,
+        for_generate=False,
+    ):
+        if not self.built:
+            self.build(None)
+        target_seq_len = sequence_length or self.sequence_length
+        (
+            prompts,
+            responses,
+            pixel_values,
+            pixel_position_ids,
+            images,
+            videos,
+            audio,
+            audio_mel,
+            audio_mel_mask,
+            batched,
+        ) = self._unpack_python_inputs(x)
+        (
+            prompts,
+            pixel_values,
+            pixel_position_ids,
+            audio_mel,
+            audio_mel_mask,
+            expected_vision_tokens,
+            has_videos,
+        ) = self._preprocess_python_media(
+            prompts,
+            images,
+            videos,
+            audio,
+            pixel_values,
+            pixel_position_ids,
+            audio_mel,
+            audio_mel_mask,
+            batched,
+        )
+
+        tokenized_prompts = self.tokenizer(prompts)
+        segments = (
+            (tokenized_prompts, self.tokenizer(responses))
+            if responses is not None
+            else (tokenized_prompts,)
+        )
+        return_labels = (not for_generate) and (responses is not None)
+        pack_length = target_seq_len + 1 if return_labels else target_seq_len
+        token_ids, segment_ids = self.packer(
+            segments,
+            sequence_length=pack_length,
+            add_start_value=self.add_start_token,
+            add_end_value=False if for_generate else self.add_end_token,
+        )
+        token_ids = np.asarray(convert_to_numpy(token_ids), dtype="int32")
+        segment_ids = np.asarray(convert_to_numpy(segment_ids), dtype="int32")
+        response_mask = segment_ids == 1
+        padding_mask = token_ids != self.tokenizer.pad_token_id
+
+        audio_indices, audio_mask = None, None
+        if (
+            audio is not None or audio_mel is not None
+        ) and self.audio_converter is not None:
+            audio_mel, audio_mel_mask, audio_mask, audio_indices = (
+                self._finalize_python_audio(
+                    token_ids, audio_mel, audio_mel_mask
+                )
+            )
+
+        return self._format_python_output(
+            token_ids=token_ids,
+            padding_mask=padding_mask,
+            response_mask=response_mask,
+            pixel_values=pixel_values,
+            pixel_position_ids=pixel_position_ids,
+            images=images,
+            videos=videos,
+            audio_mel=audio_mel,
+            audio_mel_mask=audio_mel_mask,
+            audio_mask=audio_mask,
+            audio_indices=audio_indices,
+            expected_vision_tokens=expected_vision_tokens,
+            has_videos=has_videos,
+            batched=batched,
+            return_labels=return_labels,
+            for_generate=for_generate,
+            y=y,
+            sample_weight=sample_weight,
+        )
 
     def call(self, x, y=None, sample_weight=None, sequence_length=None):
         if self._use_tf_workflow():

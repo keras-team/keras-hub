@@ -1,4 +1,5 @@
 import copy
+import os
 
 import numpy as np
 import pytest
@@ -19,6 +20,9 @@ from keras_hub.src.models.gemma4_unified.gemma4_unified_decoder_block import (
 )
 from keras_hub.src.models.gemma4_unified.gemma4_unified_vision_embedder import (
     Gemma4UnifiedVisionEmbedder,
+)
+from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
+    save_tiny_unified_preset,
 )
 from keras_hub.src.tests.test_case import TestCase
 
@@ -284,13 +288,15 @@ class Gemma4UnifiedBackboneTest(TestCase, parameterized.TestCase):
 
     @pytest.mark.large
     def test_local_preset(self):
-        import os
-
-        preset_dir = os.path.join(self.get_temp_dir(), "local_backbone_preset")
-        backbone = Gemma4UnifiedBackbone(**self.text_init_kwargs)
-        backbone.save_to_preset(preset_dir)
+        preset_dir, _, _, preprocessor, _ = save_tiny_unified_preset(
+            os.path.join(self.get_temp_dir(), "local_backbone_preset"),
+            self.get_test_data_dir(),
+        )
+        input_data = preprocessor(
+            {"prompts": ["the quick brown fox"], "responses": ["round"]}
+        )[0]
         self.run_preset_test(
             cls=Gemma4UnifiedBackbone,
             preset=preset_dir,
-            input_data=self.text_backbone_input_data,
+            input_data=input_data,
         )

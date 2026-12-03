@@ -5,7 +5,7 @@ from keras_hub.src.models.gemma4.gemma4_layers import Gemma4VNorm
 
 
 @keras_hub_export("keras_hub.models.Gemma4UnifiedAudioEmbedder")
-class Gemma4UnifiedAudioEmbedder(keras.layers.Layer):
+class Gemma4UnifiedAudioEmbedder(keras.Model):
     """Lightweight encoder-free audio embedder for Gemma4 Unified (12B).
 
     Unlike the USM conformer-based `Gemma4AudioEncoder` used by the 26B/31B

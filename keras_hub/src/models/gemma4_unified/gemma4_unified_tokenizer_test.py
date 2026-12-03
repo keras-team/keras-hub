@@ -5,6 +5,9 @@ import pytest
 from keras_hub.src.models.gemma4_unified.gemma4_unified_tokenizer import (
     Gemma4UnifiedTokenizer,
 )
+from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
+    save_tiny_unified_preset,
+)
 from keras_hub.src.tests.test_case import TestCase
 
 
@@ -81,24 +84,10 @@ class Gemma4UnifiedTokenizerTest(TestCase):
 
     @pytest.mark.large
     def test_local_preset(self):
-        from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (  # noqa: E501
-            Gemma4UnifiedBackbone,
+        preset_dir, _, _, _, _ = save_tiny_unified_preset(
+            os.path.join(self.get_temp_dir(), "local_tok_preset"),
+            self.get_test_data_dir(),
         )
-
-        preset_dir = os.path.join(self.get_temp_dir(), "local_tok_preset")
-        tok = Gemma4UnifiedTokenizer(**self.init_kwargs)
-        bb = Gemma4UnifiedBackbone(
-            vocabulary_size=tok.vocabulary_size(),
-            image_size=None,
-            num_layers=2,
-            num_query_heads=2,
-            num_key_value_heads=1,
-            hidden_dim=8,
-            intermediate_dim=16,
-            head_dim=4,
-        )
-        bb.save_to_preset(preset_dir)
-        tok.save_to_preset(preset_dir)
         self.run_preset_test(
             cls=Gemma4UnifiedTokenizer,
             preset=preset_dir,

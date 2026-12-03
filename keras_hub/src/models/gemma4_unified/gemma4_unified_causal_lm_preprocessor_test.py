@@ -1,3 +1,5 @@
+import os
+
 import keras
 import numpy as np
 import pytest
@@ -27,6 +29,9 @@ from keras_hub.src.models.gemma4_unified.gemma4_unified_video_converter import (
 from keras_hub.src.tests.mocks.mock_gemma4_tokenizer import MockGemma4Tokenizer
 from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
     raw_image_preprocessor_kwargs,
+)
+from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
+    save_tiny_unified_preset,
 )
 from keras_hub.src.tests.test_case import TestCase
 
@@ -712,36 +717,10 @@ class Gemma4UnifiedCausalLMPreprocessorTest(TestCase):
 
     @pytest.mark.large
     def test_local_preset(self):
-        import os
-
-        from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (  # noqa: E501
-            Gemma4UnifiedBackbone,
+        preset_dir, _, _, _, _ = save_tiny_unified_preset(
+            os.path.join(self.get_temp_dir(), "local_preproc_preset"),
+            self.get_test_data_dir(),
         )
-        from keras_hub.src.models.gemma4_unified.gemma4_unified_tokenizer import (  # noqa: E501
-            Gemma4UnifiedTokenizer,
-        )
-
-        preset_dir = os.path.join(self.get_temp_dir(), "local_preproc_preset")
-        tok = Gemma4UnifiedTokenizer(
-            proto=os.path.join(
-                self.get_test_data_dir(), "gemma4_test_vocab.spm"
-            )
-        )
-        bb = Gemma4UnifiedBackbone(
-            vocabulary_size=tok.vocabulary_size(),
-            image_size=None,
-            num_layers=2,
-            num_query_heads=2,
-            num_key_value_heads=1,
-            hidden_dim=8,
-            intermediate_dim=16,
-            head_dim=4,
-        )
-        bb.save_to_preset(preset_dir)
-        preproc = Gemma4UnifiedCausalLMPreprocessor(
-            tokenizer=tok, sequence_length=16
-        )
-        preproc.save_to_preset(preset_dir)
         loaded = Gemma4UnifiedCausalLMPreprocessor.from_preset(preset_dir)
         self.assertIsInstance(loaded, Gemma4UnifiedCausalLMPreprocessor)
         out = loaded({"prompts": ["the quick"], "responses": ["fox"]})

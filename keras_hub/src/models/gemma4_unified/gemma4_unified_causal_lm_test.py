@@ -38,6 +38,9 @@ from keras_hub.src.tests.mocks.mock_gemma4_tokenizer import MockGemma4Tokenizer
 from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
     raw_image_preprocessor_kwargs,
 )
+from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
+    save_tiny_unified_preset,
+)
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
 
@@ -285,41 +288,16 @@ class Gemma4UnifiedCausalLMTest(TestCase, parameterized.TestCase):
     @pytest.mark.large
     def test_local_preset(self):
         from keras_hub.src.models.causal_lm import CausalLM
-        from keras_hub.src.models.gemma4_unified.gemma4_unified_tokenizer import (  # noqa: E501
-            Gemma4UnifiedTokenizer,
-        )
 
-        tok = Gemma4UnifiedTokenizer(
-            proto=os.path.join(
-                self.get_test_data_dir(), "gemma4_test_vocab.spm"
-            )
+        preset_dir, _, _, preproc, model = save_tiny_unified_preset(
+            os.path.join(self.get_temp_dir(), "local_preset"),
+            self.get_test_data_dir(),
+            include_task=True,
         )
-        preproc = Gemma4UnifiedCausalLMPreprocessor(
-            tokenizer=tok,
-            image_converter=None,
-            sequence_length=16,
-            max_images_per_prompt=0,
-            num_vision_tokens_per_image=0,
-        )
-        backbone = Gemma4UnifiedBackbone(
-            vocabulary_size=tok.vocabulary_size(),
-            image_size=None,
-            num_layers=2,
-            num_query_heads=2,
-            num_key_value_heads=1,
-            hidden_dim=8,
-            intermediate_dim=16,
-            head_dim=4,
-            vision_encoder=None,
-        )
-        model = Gemma4UnifiedCausalLM(preprocessor=preproc, backbone=backbone)
         input_data = preproc(
             {"prompts": ["the quick brown fox"], "responses": ["round"]}
         )[0]
         expected_out = model(input_data)
-
-        preset_dir = os.path.join(self.get_temp_dir(), "local_preset")
-        model.save_to_preset(preset_dir)
 
         reloaded = Gemma4UnifiedCausalLM.from_preset(preset_dir)
         self.assertIsInstance(reloaded, Gemma4UnifiedCausalLM)
