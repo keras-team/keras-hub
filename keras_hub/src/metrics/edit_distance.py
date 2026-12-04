@@ -124,8 +124,30 @@ class EditDistance(keras.metrics.Metric):
                     f"Found rank: {inputs.shape.rank}"
                 )
 
+        def match_empty_dtype(inputs, dtype):
+            # `tf.ragged.constant` infers `float32` for inputs without any
+            # values, e.g. `[[]]`. Give such inputs the dtype of the other side
+            # so that `tf.edit_distance` does not see mismatched types.
+            if inputs.dtype == dtype:
+                return inputs
+            values = (
+                inputs.flat_values
+                if isinstance(inputs, tf.RaggedTensor)
+                else inputs
+            )
+            # Only inputs that are statically known to be empty are changed.
+            if values.shape.num_elements() != 0:
+                return inputs
+            if isinstance(inputs, tf.RaggedTensor):
+                return tf.RaggedTensor.from_row_splits(
+                    tf.zeros([0], dtype=dtype), inputs.row_splits
+                )
+            return tf.zeros(tf.shape(inputs), dtype=dtype)
+
         y_true = validate_and_fix_rank(y_true, "y_true")
         y_pred = validate_and_fix_rank(y_pred, "y_pred")
+        y_pred = match_empty_dtype(y_pred, y_true.dtype)
+        y_true = match_empty_dtype(y_true, y_pred.dtype)
 
         if self.normalize:
             reference_values = (
