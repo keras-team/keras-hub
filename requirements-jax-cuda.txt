@@ -1,16 +1,17 @@
 # Tensorflow cpu-only version.
-tensorflow-cpu
-tensorflow-text>=2.20.1
+tensorflow-cpu==2.21.0
+tensorflow-text==2.21.1
 
 # Torch cpu-only version.
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch>=2.1.0
-torchvision>=0.16.0
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu
 
 # Jax with cuda support.
-# Keep same version as Keras repo. Pinned below the latest release because
-# jax 0.10.2 fails to compile Gemma3n `generate` on GPU
-# (https://github.com/jax-ml/jax/issues/39157). Unpin once that is fixed.
-jax[cuda13]==0.10.1
+# jax 0.11 and later need Python 3.12. If Gemma3n `generate` fails to compile
+# on GPU after a bump, see https://github.com/jax-ml/jax/issues/39157: jax
+# 0.10.2 had that failure and 0.10.1 did not. Keep the same jax version as
+# requirements.txt, which says why it is held at 0.12.0.1.
+jax[cuda13]==0.12.0.1
 
 -r requirements-common.txt

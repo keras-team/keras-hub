@@ -39,7 +39,7 @@ jobs:
         shard: ${{ fromJSON(inputs.shards) }}
 
     container:
-      image: python:3.11-slim
+      image: python:3.12-slim
 
     runs-on: linux-x86-n4-16
     timeout-minutes: ${{ inputs.timeout }}
