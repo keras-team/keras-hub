@@ -5,7 +5,6 @@ from unittest.mock import patch
 import keras
 import numpy as np
 import pytest
-import tensorflow as tf
 from absl.testing import parameterized
 from keras import ops
 
@@ -31,8 +30,10 @@ from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import fused_attention_op_available
 from keras_hub.src.utils.keras_utils import gpu_supports_fused_attention_op
 from keras_hub.src.utils.keras_utils import running_on_gpu
+from keras_hub.src.utils.tensor_utils import tf
 
 
+@pytest.mark.requires_tf
 class Gemma4CausalLMTest(TestCase, parameterized.TestCase):
     def setUp(self):
         self.tokenizer = MockGemma4Tokenizer()
@@ -200,6 +201,11 @@ class Gemma4CausalLMTest(TestCase, parameterized.TestCase):
         self.assertNotIn("final_logit_cap", causal_lm.get_config())
         self.assertEqual(backbone.get_config()["final_logit_soft_cap"], cap)
 
+        # Scale embeddings so raw logits reliably exceed `cap`, keeping the
+        # single-cap vs double-cap separation well above 0.1 across all seeds.
+        backbone.token_embedding.embeddings.assign(
+            backbone.token_embedding.embeddings * 2.0
+        )
         embeddings = ops.convert_to_numpy(backbone.token_embedding.embeddings)
 
         def capped_once(hidden_states):

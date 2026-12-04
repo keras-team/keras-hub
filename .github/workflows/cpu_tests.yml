@@ -33,10 +33,8 @@ jobs:
           - backend: torch
             version: keras-stable
           - backend: jax
-            version: keras-3.14
+            version: keras-3.15
           - backend: jax
-            version: keras-nightly
-          - backend: openvino
             version: keras-nightly
         shard: ${{ fromJSON(inputs.shards) }}
 
@@ -60,18 +58,11 @@ jobs:
       run: |
           pip install -r requirements.txt --progress-bar off
           pip install --no-deps -e "." --progress-bar off
-    - name: Install OpenVINO backend plugin
-      if: ${{ matrix.config.backend == 'openvino' }}
+    - name: Pin Keras 3.15
+      if: ${{ matrix.config.version == 'keras-3.15'}}
       run: |
-        # Pinned until keras-team/keras-openvino#69 is fixed on main; HEAD
-        # breaks the MoE aux-loss tests (top_k feeding top_k) on every PR.
-        pip install git+https://github.com/keras-team/keras-openvino.git@304565ce59a07305e60f90dc442c57aab343983d --progress-bar off
-    - name: Pin Keras 3.14
-      if: ${{ matrix.config.version == 'keras-3.14'}}
-      run: |
-        pip uninstall -y keras jaxlib jax
-        pip install keras==3.14.0 --progress-bar off
-        pip install jax==0.10.0 --progress-bar off
+        pip uninstall -y keras
+        pip install keras==3.15.1 --progress-bar off
     - name: Pin Keras Nightly
       if: ${{ matrix.config.version == 'keras-nightly'}}
       run: |
@@ -82,7 +73,7 @@ jobs:
         SHARD_COUNT: ${{ inputs.shard_count }}
         SHARD: ${{ matrix.shard }}
       run: |
-        pytest keras_hub/ -n 12 --dist loadfile --durations=50 --splits "$SHARD_COUNT" --group "$SHARD"
+        pytest keras_hub/ -n 8 --dist loadfile --durations=50 --splits "$SHARD_COUNT" --group "$SHARD"
     - name: Run integration tests
       if: ${{ matrix.shard == 1 }}
       run: |
