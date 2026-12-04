@@ -36,6 +36,10 @@ jobs:
             version: keras-3.15
           - backend: jax
             version: keras-nightly
+          - backend: torch
+            version: keras-nightly
+          - backend: tensorflow
+            version: keras-nightly
         shard: ${{ fromJSON(inputs.shards) }}
 
     container:
