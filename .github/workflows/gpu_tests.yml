@@ -44,10 +44,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [jax, tensorflow, torch]
+        config:
+          - backend: jax
+            version: keras-stable
+          - backend: tensorflow
+            version: keras-stable
+          - backend: torch
+            version: keras-stable
+          - backend: torch
+            version: no-tensorflow
         shard: [1, 2, 3, 4]
 
-    name: GPU tests (${{ matrix.backend }}, shard ${{ matrix.shard }})
+    name: GPU tests (${{ matrix.config.backend }}, ${{ matrix.config.version }}, shard ${{ matrix.shard }})
     runs-on: linux-x86-g2-32-l4-1gpu
     timeout-minutes: 300
 
@@ -55,7 +63,7 @@ jobs:
       image: python:3.11-slim
 
     env:
-      KERAS_BACKEND: ${{ matrix.backend }}
+      KERAS_BACKEND: ${{ matrix.config.backend }}
 
     steps:
     - name: Install binary dependencies
@@ -72,10 +80,21 @@ jobs:
       run: nvidia-smi
 
     - name: Install dependencies
+      if: ${{ matrix.config.version != 'no-tensorflow' }}
       run: |
-        pip install -r requirements-${{ matrix.backend }}-cuda.txt --progress-bar off --timeout 1000
+        pip install -r requirements-${{ matrix.config.backend }}-cuda.txt --progress-bar off --timeout 1000
         pip install huggingface_hub --progress-bar off
         pip install --no-deps -e "." --progress-bar off
+
+    - name: Install dependencies (no TensorFlow)
+      if: ${{ matrix.config.version == 'no-tensorflow' }}
+      run: |
+        grep -Ev '^tensorflow' requirements-${{ matrix.config.backend }}-cuda.txt > requirements-no-tf.tmp
+        pip install -r requirements-no-tf.tmp --progress-bar off --timeout 1000
+        rm -f requirements-no-tf.tmp
+        pip install huggingface_hub keras-nightly --no-cache-dir --progress-bar off
+        pip install --no-deps -e "." --progress-bar off
+        python -c "import importlib.util; from keras_hub.src.utils import tensor_utils; assert importlib.util.find_spec('tensorflow') is None; assert importlib.util.find_spec('tensorflow_text') is None; assert tensor_utils.tf is None; assert tensor_utils.tf_text is None"
 
     - name: Test with pytest
       id: pytest
@@ -91,7 +110,7 @@ jobs:
         mkdir -p .github/test_durations
         pytest keras_hub --check_gpu --run_large --cov=keras_hub \
           --durations=50 --splits 4 --group ${{ matrix.shard }} \
-          --durations-path .github/test_durations/${{ matrix.backend }}.json \
+          --durations-path .github/test_durations/${{ matrix.config.backend }}.json \
           --splitting-algorithm duration_based_chunks \
           --store-durations --clean-durations
 
@@ -103,10 +122,11 @@ jobs:
     - name: Upload test durations
       if: |
         always() && github.event_name == 'push' &&
+        matrix.config.version != 'no-tensorflow' &&
         (steps.pytest.outcome == 'success' || steps.pytest.outcome == 'failure')
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: durations-${{ matrix.backend }}-${{ matrix.shard }}
-        path: .github/test_durations/${{ matrix.backend }}.json
+        name: durations-${{ matrix.config.backend }}-${{ matrix.shard }}
+        path: .github/test_durations/${{ matrix.config.backend }}.json
         if-no-files-found: ignore
         retention-days: 14
