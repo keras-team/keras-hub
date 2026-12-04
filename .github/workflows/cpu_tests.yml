@@ -15,6 +15,17 @@ on:
         description: 'Timeout in minutes for each test job'
         type: number
         default: 120
+      configs:
+        description: 'JSON array of {backend, version} matrix configs to run'
+        type: string
+        default: >-
+          [
+            {"backend": "tensorflow", "version": "keras-stable"},
+            {"backend": "jax", "version": "keras-stable"},
+            {"backend": "torch", "version": "keras-stable"},
+            {"backend": "jax", "version": "keras-3.15"},
+            {"backend": "jax", "version": "keras-nightly"}
+          ]
 
 permissions:
   contents: read
@@ -25,21 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config:
-          - backend: tensorflow
-            version: keras-stable
-          - backend: jax
-            version: keras-stable
-          - backend: torch
-            version: keras-stable
-          - backend: jax
-            version: keras-3.15
-          - backend: jax
-            version: keras-nightly
-          - backend: torch
-            version: keras-nightly
-          - backend: tensorflow
-            version: keras-nightly
+        config: ${{ fromJSON(inputs.configs) }}
         shard: ${{ fromJSON(inputs.shards) }}
 
     container:
