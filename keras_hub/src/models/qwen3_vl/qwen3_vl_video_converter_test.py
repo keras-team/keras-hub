@@ -4,6 +4,7 @@ import grain
 import numpy as np
 import pytest
 from keras import ops
+from packaging import version
 
 from keras_hub.src.layers.preprocessing.video_converter import VideoConverter
 from keras_hub.src.models.qwen3_vl import qwen3_vl_video_converter
@@ -18,11 +19,13 @@ from keras_hub.src.utils.tensor_utils import tf
 try:
     import torch
     import torchvision  # noqa: F401
+    import transformers
     from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
         Qwen3VLVideoProcessor,
     )
 except ImportError:
     torch = None
+    transformers = None
 
 
 def _smooth_video(frames, height, width):
@@ -84,8 +87,29 @@ class Qwen3VLVideoConverterTest(TestCase):
         # 6 frames of 48x48: volume 13824 fits; 12 frames do not.
         self.assertEqual(smart_resize(6, 48, 48, 2, 8, 2048, 16384), (48, 48))
         self.assertEqual(smart_resize(12, 48, 48, 2, 8, 2048, 16384), (32, 32))
+        # Odd frames pad to t_bar=4 in beta for both shrink and grow.
+        self.assertEqual(smart_resize(3, 60, 90, 2, 8, 2048, 16384), (48, 72))
+        self.assertEqual(smart_resize(3, 20, 20, 2, 8, 2048, 16384), (24, 24))
         with self.assertRaises(ValueError):
             smart_resize(4, 4, 48, 2, 8, 2048, 16384)
+
+    def test_odd_frames_budget_uses_padded_t_bar(self):
+        # Shrink: t_bar=4, 4*64*88 > 16384 -> (48, 72) -> grid [2, 12, 18].
+        shrunk = self.converter(_smooth_video(3, 60, 90))
+        self.assertAllEqual(shrunk["grid_thw"], [2, 12, 18])
+        # Grow: t_bar=4, 4*16*16 < 2048 -> (24, 24) -> grid [2, 6, 6].
+        grown = self.converter(_smooth_video(3, 20, 20))
+        self.assertAllEqual(grown["grid_thw"], [2, 6, 6])
+
+    @pytest.mark.requires_tf
+    def test_tf_dataset_map_odd_frames_budget(self):
+        for shape, expected_grid in (
+            ((3, 60, 90), [2, 12, 18]),
+            ((3, 20, 20), [2, 6, 6]),
+        ):
+            ds = tf.data.Dataset.from_tensor_slices([_smooth_video(*shape)])
+            outputs = next(iter(ds.map(self.converter)))
+            self.assertAllEqual(outputs["grid_thw"], expected_grid)
 
     def test_cap_pixels_per_frame(self):
         # 6 frames of 48x48 fit the shared budget. With the per-frame cap,
@@ -279,7 +303,11 @@ class Qwen3VLVideoConverterTest(TestCase):
         rng = np.random.default_rng(0)
         # The 20 frame video spans two resize chunks. Newer HF versions
         # reject videos with fewer frames than `temporal_patch_size`.
-        for shape in [(4, 130, 170), (3, 60, 90), (20, 30, 50)]:
+        shapes = [(4, 130, 170), (20, 30, 50)]
+        # HF fixed odd-frame `beta` to use padded `t_bar` in 5.26.0.
+        if version.parse(transformers.__version__) >= version.parse("5.26.0"):
+            shapes.append((3, 60, 90))
+        for shape in shapes:
             video = rng.integers(0, 256, (*shape, 3)).astype("uint8")
             self._assert_matches_hf(hf, video)
 
