@@ -1,4 +1,5 @@
 import keras
+import numpy as np
 from keras import ops
 from keras import random
 
@@ -28,6 +29,21 @@ class SinePositionEncodingTest(TestCase):
             input_data=random.uniform(shape=(1, 2, 4, 6)),
             expected_output_shape=(1, 2, 4, 6),
         )
+
+    def test_half_precision_matches_float32_reference(self):
+        seq_length, hidden_size = 1024, 32
+        positions = np.arange(seq_length, dtype="float64")[:, None]
+        index = np.arange(hidden_size)
+        timescales = (1 / 10000) ** (2 * (index // 2) / hidden_size)
+        angles = positions * timescales[None]
+        expected = np.where(index % 2 == 0, np.sin(angles), np.cos(angles))
+        for dtype in ("float16", "bfloat16"):
+            layer = SinePositionEncoding(dtype=dtype)
+            inputs = ops.zeros((1, seq_length, hidden_size), dtype=dtype)
+            outputs = ops.convert_to_numpy(ops.cast(layer(inputs), "float32"))[
+                0
+            ]
+            self.assertAllClose(outputs, expected, atol=1e-2)
 
     def test_static_layer_output_shape(self):
         pos_encoding = SinePositionEncoding()
