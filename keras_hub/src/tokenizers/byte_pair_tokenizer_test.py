@@ -6,6 +6,7 @@ from keras.src.saving import serialization_lib
 
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tokenizers.byte_pair_tokenizer import BytePairTokenizer
+from keras_hub.src.tokenizers.byte_pair_tokenizer import bytes_to_unicode
 from keras_hub.src.tokenizers.byte_pair_tokenizer import split_strings_for_bpe
 from keras_hub.src.utils.tensor_utils import tf
 
@@ -377,3 +378,42 @@ class BytePairTokenizerTFTest(BytePairTokenizerTest):
         # itself is dropped.
         pieces = split_strings_for_bpe(tf.constant(["a  \u096c"]))
         self.assertEqual(pieces.to_list(), [[b"a", b"  "]])
+
+
+class BytePairTokenizerPreSplitTest(TestCase):
+    def test_words_are_split_before_merging(self):
+        # "a  b" must be pre-split into "a", " " and " b". Merges must not
+        # cross these boundaries, so "ĠĠ" is never formed.
+        vocab = {"a": 0, "b": 1, "Ġ": 2, "ĠĠ": 3, "Ġb": 4}
+        merges = ["Ġ Ġ", "Ġ b"]
+        tokenizer = BytePairTokenizer(vocabulary=vocab, merges=merges)
+        self.assertAllEqual(tokenizer("a  b"), [0, 2, 4])
+        self.assertAllEqual(tokenizer("a b"), [0, 4])
+
+    def test_digits_are_not_grouped(self):
+        # Digit runs are kept together (GPT-2 pre-tokenization), so the
+        # merges can build the 4-digit token.
+        vocab = {"1": 0, "2": 1, "3": 2, "4": 3, "12": 4, "123": 5, "1234": 6}
+        merges = ["1 2", "12 3", "123 4"]
+        tokenizer = BytePairTokenizer(vocabulary=vocab, merges=merges)
+        self.assertAllEqual(tokenizer("1234"), [6])
+
+    def test_python_and_tf_workflows_agree(self):
+        vocab = {c: i for i, c in enumerate(bytes_to_unicode()[1])}
+        merges = ["Ġ Ġ", "Ġ b", "t h", "th e", "Ġ t", "1 2", "12 3", "123 4"]
+        for merge in merges:
+            vocab[merge.replace(" ", "")] = len(vocab)
+        inputs = [
+            "a  b",
+            "  the the",
+            "it's 12345 and 1234",
+            "line one\n  indented\nthe end",
+        ]
+        python_tokenizer = BytePairTokenizer(
+            vocabulary=vocab, merges=merges, _allow_python_workflow=True
+        )
+        tf_tokenizer = BytePairTokenizer(
+            vocabulary=vocab, merges=merges, _allow_python_workflow=False
+        )
+        for text in inputs:
+            self.assertAllEqual(python_tokenizer(text), tf_tokenizer(text))
