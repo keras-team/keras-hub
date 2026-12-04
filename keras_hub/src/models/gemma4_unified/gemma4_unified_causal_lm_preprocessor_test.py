@@ -3,7 +3,6 @@ import os
 import keras
 import numpy as np
 import pytest
-import tensorflow as tf
 
 from keras_hub.src.models.gemma4.gemma4_causal_lm_preprocessor import (
     Gemma4CausalLMPreprocessor,
@@ -34,6 +33,7 @@ from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
     save_tiny_unified_preset,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class Gemma4UnifiedCausalLMPreprocessorTest(TestCase):

@@ -4,7 +4,6 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-import tensorflow as tf
 from absl.testing import parameterized
 from keras import ops
 
@@ -43,6 +42,7 @@ from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
 )
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class Gemma4UnifiedCausalLMTest(TestCase, parameterized.TestCase):

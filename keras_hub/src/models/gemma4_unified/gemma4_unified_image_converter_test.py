@@ -1,14 +1,15 @@
 import keras
 import numpy as np
-import tensorflow as tf
 from keras import ops
 
 from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (
     Gemma4UnifiedImageConverter,
 )
+from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
-class Gemma4UnifiedImageConverterTest(tf.test.TestCase):
+class Gemma4UnifiedImageConverterTest(TestCase):
     """Tests for Gemma4UnifiedImageConverter."""
 
     def _make_converter(self, **kwargs):
@@ -154,7 +155,3 @@ class Gemma4UnifiedImageConverterTest(tf.test.TestCase):
         self.assertEqual(
             tuple(sym_out["pixel_position_ids"].shape), (None, 4, 2)
         )
-
-
-if __name__ == "__main__":
-    tf.test.main()

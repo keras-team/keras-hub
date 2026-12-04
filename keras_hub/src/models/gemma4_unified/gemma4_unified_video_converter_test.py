@@ -1,5 +1,4 @@
 import numpy as np
-import tensorflow as tf
 from keras import ops
 
 from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (
@@ -8,9 +7,11 @@ from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (
 from keras_hub.src.models.gemma4_unified.gemma4_unified_video_converter import (
     Gemma4UnifiedVideoConverter,
 )
+from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
-class Gemma4UnifiedVideoConverterTest(tf.test.TestCase):
+class Gemma4UnifiedVideoConverterTest(TestCase):
     def test_video_converter_range(self):
         converter = Gemma4UnifiedVideoConverter(
             patch_size=4,
@@ -244,7 +245,3 @@ class Gemma4UnifiedVideoConverterTest(tf.test.TestCase):
         for total_frames, want in expected.items():
             got = converter._sample_indices_numpy(total_frames).tolist()
             self.assertEqual(got, want, f"Mismatch for T={total_frames}")
-
-
-if __name__ == "__main__":
-    tf.test.main()
