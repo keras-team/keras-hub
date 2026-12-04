@@ -35,6 +35,30 @@ class Qwen3MoeBackboneTest(TestCase):
             "padding_mask": ops.ones((2, 7), dtype="int32"),
         }
 
+    def test_router_softmax_uses_float32(self):
+        # HF computes the router softmax in float32 even in bf16 models:
+        # bf16 rounding of the router probabilities otherwise flips the
+        # discrete expert selection and diverges the whole mixture.
+        import keras
+
+        kwargs = dict(self.init_kwargs)
+        kwargs["dtype"] = "bfloat16"
+        backbone = Qwen3MoeBackbone(**kwargs)
+        seen = []
+        original = ops.softmax
+
+        def spy(x, axis=-1):
+            seen.append(keras.backend.standardize_dtype(x.dtype))
+            return original(x, axis=axis)
+
+        keras.ops.softmax = spy
+        try:
+            backbone(self.input_data)
+        finally:
+            keras.ops.softmax = original
+        self.assertTrue(len(seen) > 0)
+        self.assertEqual(set(seen), {"float32"})
+
     def test_backbone_basics(self):
         self.run_backbone_test(
             cls=Qwen3MoeBackbone,

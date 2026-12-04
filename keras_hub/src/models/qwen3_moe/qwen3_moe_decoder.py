@@ -331,7 +331,7 @@ class Qwen3SparseMoeBlock(keras.layers.Layer):
         router_logits = self._sparse_feedforward_gate_dense(
             hidden_states_flattened
         )
-        router_probs = ops.softmax(router_logits, axis=-1)
+        router_probs = ops.softmax(ops.cast(router_logits, "float32"), axis=-1)
 
         top_p, top_i = ops.top_k(router_probs, k=self.top_k)
         if self.norm_top_k_prob:
