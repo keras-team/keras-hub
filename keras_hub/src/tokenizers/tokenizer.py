@@ -37,6 +37,10 @@ class Tokenizer(PreprocessingLayer):
     Subclassers can optionally implement the `detokenize()` method if the
     tokenization is reversible. Otherwise, this can be skipped.
 
+    Subclassers can optionally implement the `tokenize_with_offsets()` method,
+    which also returns where in the input string each token came from. See
+    its docstring for the conventions an implementation should follow.
+
     Subclassers should implement `get_vocabulary()`, `vocabulary_size()`,
     `token_to_id()` and `id_to_token()` if applicable. For some simple
     "vocab free" tokenizers, such as a whitespace splitter show below, these
@@ -98,6 +102,45 @@ class Tokenizer(PreprocessingLayer):
         """
         raise NotImplementedError(
             "No implementation of `detokenize()` was found for "
+            f"{self.__class__.__name__}."
+        )
+
+    def tokenize_with_offsets(self, inputs, *args, **kwargs):
+        """Transform strings into tokens, with the offsets of each token.
+
+        Offsets locate each token in the input string it was produced from.
+        They count characters of the input string, as Python string indexing
+        does, and not bytes. So for a token with offsets `(start, end)`,
+        `text[start:end]` is the text behind it, where `text` is its input
+        string as a Python `str` (decoded from UTF-8 if it was passed as
+        bytes or a tensor). Offsets refer to the input as passed in, before
+        any normalization such as lowercasing or accent stripping.
+
+        Implementations should follow these conventions:
+
+        - Offsets are `"int32"`, and `start_offsets` and `end_offsets` have
+          the same shape as `tokens`. Wherever `tokenize()` returns a dense
+          array or tensor, so do the offsets. Wherever it returns nested
+          Python lists for a ragged batch, so do the offsets.
+        - If `sequence_length` is set, offsets are truncated like the tokens,
+          and padded with `0`.
+        - A token that the tokenizer adds itself, rather than producing it
+          from the input text (e.g. a start or end token), has the empty
+          offsets `(0, 0)`, like padding.
+
+        Args:
+            inputs: tensor, or dict/list/tuple of tensors. The strings to
+                tokenize. Accepts the same inputs as `tokenize()`.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
+
+        Returns:
+            A `(tokens, start_offsets, end_offsets)` tuple. `tokens` is the
+            output of `tokenize()`. `start_offsets` and `end_offsets` hold the
+            inclusive start and exclusive end offset of each token.
+        """
+        raise NotImplementedError(
+            "No implementation of `tokenize_with_offsets()` was found for "
             f"{self.__class__.__name__}."
         )
 
