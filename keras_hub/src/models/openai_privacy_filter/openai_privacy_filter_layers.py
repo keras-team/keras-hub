@@ -1,3 +1,5 @@
+import inspect
+
 import keras
 from keras import ops
 
@@ -389,6 +391,13 @@ class OpenAIPrivacyFilterTopKRouter(keras.layers.Layer):
         self.num_experts = num_experts
         self.top_k = top_k
         self.kernel_initializer = keras.initializers.get(kernel_initializer)
+        # `is_stable=False` keeps the `torch.topk` path, which LiteRT can
+        # export; Keras versions before 3.16 have no `is_stable` argument.
+        self._top_k_kwargs = (
+            {"is_stable": False}
+            if "is_stable" in inspect.signature(ops.top_k).parameters
+            else {}
+        )
 
     def build(self, hidden_states_shape):
         self.router_dense = _Float32RouterDense(
@@ -407,7 +416,7 @@ class OpenAIPrivacyFilterTopKRouter(keras.layers.Layer):
             ops.cast(self.router_dense.kernel, "float32"),
         ) + ops.cast(self.router_dense.bias, "float32")
         routing_weights, selected_experts = ops.top_k(
-            router_logits, k=self.top_k
+            router_logits, k=self.top_k, **self._top_k_kwargs
         )
         routing_weights = ops.softmax(routing_weights, axis=-1)
         # Additional scaling: divide by top_k
