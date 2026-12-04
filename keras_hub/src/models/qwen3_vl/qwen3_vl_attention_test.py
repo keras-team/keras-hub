@@ -1,5 +1,6 @@
 from unittest import mock
 
+import keras
 import numpy as np
 from keras import ops
 
@@ -138,3 +139,29 @@ class Qwen3VLAttentionTest(TestCase):
     def test_update_index_without_cache_raises(self):
         with self.assertRaisesRegex(ValueError, "should not be set"):
             _attention()(self.x, cache=None, cache_update_index=0)
+
+    def test_compute_output_spec(self):
+        layer = _attention(dtype="mixed_float16")
+        layer.build((2, 6, 32))
+        x = keras.KerasTensor((2, 6, 32), dtype="float32")
+        for spec in (layer.compute_output_spec(x), layer(x)):
+            self.assertIsInstance(spec, keras.KerasTensor)
+            self.assertEqual(spec.shape, (2, 6, 32))
+            self.assertEqual(spec.dtype, "float16")
+
+        cache = keras.KerasTensor((2, 2, 6, 2, HEAD_DIM), dtype="float32")
+        for output_spec, cache_spec in (
+            layer.compute_output_spec(x, cache=cache),
+            layer(x, cache=cache),
+        ):
+            self.assertIsInstance(output_spec, keras.KerasTensor)
+            self.assertEqual(output_spec.shape, (2, 6, 32))
+            self.assertEqual(output_spec.dtype, "float16")
+            self.assertIsInstance(cache_spec, keras.KerasTensor)
+            self.assertEqual(cache_spec.shape, cache.shape)
+            self.assertEqual(cache_spec.dtype, "float16")
+
+        with self.assertRaisesRegex(ValueError, "should not be set"):
+            layer.compute_output_spec(x, cache=None, cache_update_index=0)
+        with self.assertRaisesRegex(ValueError, "should not be set"):
+            layer(x, cache=None, cache_update_index=0)
