@@ -73,12 +73,200 @@ def extract_response(text):
     return text.strip()
 
 
-def count_keras_params(backbone):
+def count_keras_params(backbone, exclude_name_substrings=()):
     """Count unique parameters (handles tied weights)."""
     from keras import ops
 
-    unique = {id(w): w for w in backbone.weights}.values()
+    unique = {
+        id(w): w
+        for w in backbone.weights
+        if not any(sub in w.name for sub in exclude_name_substrings)
+    }.values()
     return sum(ops.convert_to_numpy(w).size for w in unique)
+
+
+def download_with_retry(
+    url, cache_dir=None, cache_name=None, timeout=60, retries=3
+):
+    """Download `url` with retries, optionally caching under `cache_dir`."""
+    import time
+
+    import requests
+
+    cache_path = None
+    if cache_dir is not None and cache_name is not None:
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_path = os.path.join(cache_dir, cache_name)
+        if os.path.exists(cache_path):
+            with open(cache_path, "rb") as f:
+                return f.read()
+
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            response = requests.get(url, timeout=timeout)
+            response.raise_for_status()
+            data = response.content
+            if cache_path is not None:
+                with open(cache_path, "wb") as f:
+                    f.write(data)
+            return data
+        except Exception as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(2 * attempt)
+    raise last_err
+
+
+def load_test_image(url, cache_dir=None, cache_name=None, timeout=30):
+    """Download an image URL and return an RGB `PIL.Image`."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    data = download_with_retry(
+        url, cache_dir=cache_dir, cache_name=cache_name, timeout=timeout
+    )
+    return Image.open(BytesIO(data)).convert("RGB")
+
+
+def download_test_video(
+    url, cache_dir=None, cache_name=None, timeout=60, raise_on_error=False
+):
+    """Download a video URL and decode it to `(T, H, W, C)` uint8 frames."""
+    from io import BytesIO
+
+    try:
+        import av
+    except ImportError:
+        print(
+            "Warning: PyAV not installed; skipping video download. "
+            "Install with `pip install av`."
+        )
+        return None
+    try:
+        data = download_with_retry(
+            url, cache_dir=cache_dir, cache_name=cache_name, timeout=timeout
+        )
+        container = av.open(BytesIO(data))
+        frames = [
+            f.to_ndarray(format="rgb24") for f in container.decode(video=0)
+        ]
+        return np.stack(frames)
+    except Exception as exc:
+        if raise_on_error:
+            raise
+        print(
+            f"Warning: could not download test video ({exc}); "
+            "skipping video verification."
+        )
+        return None
+
+
+def load_audio_waveform(path, target_sr=16000, fallback_silence_seconds=None):
+    """Load an audio file and resample to `target_sr` Hz."""
+    import soundfile as sf
+
+    try:
+        raw_audio, sr = sf.read(path)
+        if sr != target_sr:
+            from scipy import signal
+
+            raw_audio = signal.resample(
+                raw_audio, int(len(raw_audio) * target_sr / sr)
+            )
+        return raw_audio
+    except Exception as exc:
+        if fallback_silence_seconds is None:
+            raise
+        print(f"Warning: could not read audio ({exc}), using silence.")
+        return np.zeros(
+            (target_sr * fallback_silence_seconds,), dtype=np.float32
+        )
+
+
+def ensure_bos_prefix(hf_inputs, bos_id, update_mm_token_type_ids=True):
+    """Prepend `bos_id` to `hf_inputs['input_ids']` if not already present."""
+    import torch
+
+    if bos_id is not None and hf_inputs["input_ids"][0, 0].item() != bos_id:
+        bos = torch.full(
+            (hf_inputs["input_ids"].shape[0], 1),
+            bos_id,
+            dtype=hf_inputs["input_ids"].dtype,
+            device=hf_inputs["input_ids"].device,
+        )
+        hf_inputs["input_ids"] = torch.cat([bos, hf_inputs["input_ids"]], dim=1)
+        if "attention_mask" in hf_inputs:
+            hf_inputs["attention_mask"] = torch.ones_like(
+                hf_inputs["input_ids"]
+            )
+        if update_mm_token_type_ids and "mm_token_type_ids" in hf_inputs:
+            mm_pad = torch.zeros(
+                (hf_inputs["mm_token_type_ids"].shape[0], 1),
+                dtype=hf_inputs["mm_token_type_ids"].dtype,
+                device=hf_inputs["mm_token_type_ids"].device,
+            )
+            hf_inputs["mm_token_type_ids"] = torch.cat(
+                [mm_pad, hf_inputs["mm_token_type_ids"]], dim=1
+            )
+    return hf_inputs
+
+
+def verify_token_ids(label, preprocessor, prompt, hf_token_ids, **media_kwargs):
+    """Assert KH-preprocessed token IDs match HF token IDs for any modality."""
+    from keras import ops
+
+    kh_inputs = preprocessor.generate_preprocess(
+        {"prompts": [prompt], **{k: [v] for k, v in media_kwargs.items()}},
+        sequence_length=hf_token_ids.shape[1],
+    )
+    kh_token_ids = ops.convert_to_numpy(kh_inputs["token_ids"])
+    np.testing.assert_array_equal(kh_token_ids, hf_token_ids)
+    print(f"✓ [{label}] Token IDs match.")
+
+
+def verify_generate(
+    label,
+    kh_model,
+    prompt,
+    hf_generated_text,
+    max_length=2048 + 64,
+    strip_prompt=False,
+    prompt_markers=("<start_of_turn>model\n", "<|turn>model\n"),
+    assistant_model=None,
+    **media_kwargs,
+):
+    """Run KH `.generate()` and compare output against HF-generated text."""
+    generate_kwargs = {"max_length": max_length}
+    if strip_prompt:
+        generate_kwargs["strip_prompt"] = True
+    if assistant_model is not None:
+        generate_kwargs["assistant_model"] = assistant_model
+    kh_output = kh_model.generate(
+        {"prompts": [prompt], **{k: [v] for k, v in media_kwargs.items()}},
+        **generate_kwargs,
+    )
+    kh_text = kh_output[0] if isinstance(kh_output, list) else kh_output
+
+    if not strip_prompt and isinstance(kh_text, str):
+        if kh_text.startswith(prompt):
+            kh_text = kh_text[len(prompt) :]
+        else:
+            for marker in prompt_markers:
+                idx = kh_text.rfind(marker)
+                if idx != -1:
+                    kh_text = kh_text[idx + len(marker) :]
+                    break
+
+    matched = str(kh_text).strip() == (hf_generated_text or "").strip()
+    if strip_prompt:
+        print(f"\n[{label}]🔶 HF generate output: {hf_generated_text!r}")
+        print(f"[{label}]🔶 KH generate output: {kh_text!r} (match={matched})")
+    else:
+        print(f"\n[{label}]🔶 HF generate output:\n  {hf_generated_text}")
+        print(f"[{label}]🔶 KH generate output:\n  {kh_text}")
+    return matched
 
 
 def test_parameter_count(keras_backbone, hf_param_count):

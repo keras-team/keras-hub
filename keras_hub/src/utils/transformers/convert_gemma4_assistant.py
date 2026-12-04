@@ -5,22 +5,34 @@ from keras_hub.src.samplers.top_k_sampler import TopKSampler
 from keras_hub.src.samplers.top_p_sampler import TopPSampler
 from keras_hub.src.utils.preset_utils import check_file_exists
 from keras_hub.src.utils.preset_utils import load_json
-from keras_hub.src.utils.transformers.convert_gemma4 import (
-    _convert_decoder_block,
-)
-from keras_hub.src.utils.transformers.convert_gemma4 import (
-    convert_backbone_config as target_convert_config,
-)
 
 backbone_cls = Gemma4Backbone
+
+
+def check_backbone_class(transformers_config):
+    _ = transformers_config["model_type"]
+    return Gemma4Backbone
 
 
 def convert_backbone_config(transformers_config):
     """Map a Transformers config dict → Gemma4Backbone keyword arguments
     for assistant.
     """
-    # Delegate to the target model's backbone config converter.
-    config = target_convert_config(transformers_config)
+    model_type = transformers_config["model_type"]
+    if model_type == "gemma4_unified_assistant":
+        from keras_hub.src.utils.transformers import (
+            convert_gemma4_unified as target_module,
+        )
+    else:
+        from keras_hub.src.utils.transformers import (
+            convert_gemma4 as target_module,
+        )
+    config = target_module.convert_backbone_config(transformers_config)
+    if (
+        model_type == "gemma4_unified_assistant"
+        and config.get("num_kv_shared_layers", 0) == 0
+    ):
+        config["num_kv_shared_layers"] = config["num_layers"]
     return config
 
 
@@ -73,6 +85,9 @@ def load_task_config(preset, transformers_config):
 
 def convert_weights(backbone, loader, transformers_config):
     """Port Gemma4Assistant Backbone weights (inner model) from HF."""
+    from keras_hub.src.utils.transformers.convert_gemma4 import (
+        _convert_decoder_block,
+    )
 
     def hf_key(suffix):
         return f"model.{suffix}"

@@ -12,6 +12,8 @@ from keras_hub.src.models.modern_bert.modern_bert_masked_lm import (
 from keras_hub.src.models.vit.vit_image_classifier import ViTImageClassifier
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.transformers import convert_bert
+from keras_hub.src.utils.transformers import convert_gemma4_assistant
+from keras_hub.src.utils.transformers import convert_gemma4_unified
 from keras_hub.src.utils.transformers import convert_vit
 from keras_hub.src.utils.transformers.convert_mobile_bert_test import (
     write_hf_preset,
@@ -248,3 +250,94 @@ class TransformersPresetLoaderTest(TestCase):
             self.assertIsInstance(vit_task, ViTImageClassifier)
             self.assertIsInstance(vit_loader_task, ViTImageClassifier)
             self.assertIsInstance(mb_task, ModernBertMaskedLM)
+
+    def test_gemma4_unified_assistant_routing(self):
+        config_assistant = {
+            "model_type": "gemma4_unified_assistant",
+            "architectures": ["Gemma4UnifiedAssistantForCausalLM"],
+        }
+        config_unified = {
+            "model_type": "gemma4_unified",
+            "architectures": ["Gemma4UnifiedForCausalLM"],
+        }
+
+        loader_assistant = TransformersPresetLoader(
+            "hf://dummy", config_assistant
+        )
+        self.assertIs(loader_assistant.converter, convert_gemma4_assistant)
+
+        loader_unified = TransformersPresetLoader("hf://dummy", config_unified)
+        self.assertIs(loader_unified.converter, convert_gemma4_unified)
+
+        for unsupported in ("gemma4_unified_vision", "gemma4_unified_audio"):
+            with self.assertRaises(ValueError):
+                TransformersPresetLoader(
+                    "hf://dummy", {"model_type": unsupported}
+                )
+
+    def test_gemma4_unified_converters_preserve_user_subclasses(self):
+        from keras_hub.src.models.gemma4_unified.gemma4_unified_audio_converter import (  # noqa: E501
+            Gemma4UnifiedAudioConverter,
+        )
+        from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (  # noqa: E501
+            Gemma4UnifiedImageConverter,
+        )
+        from keras_hub.src.models.gemma4_unified.gemma4_unified_video_converter import (  # noqa: E501
+            Gemma4UnifiedVideoConverter,
+        )
+
+        class CustomImageConverter(Gemma4UnifiedImageConverter):
+            pass
+
+        class CustomAudioConverter(Gemma4UnifiedAudioConverter):
+            pass
+
+        class CustomVideoConverter(Gemma4UnifiedVideoConverter):
+            pass
+
+        cfg = {
+            "model_type": "gemma4_unified",
+            "vision_config": {
+                "patch_size": 4,
+                "pooling_kernel_size": 2,
+                "num_soft_tokens": 4,
+            },
+            "audio_config": {"audio_embed_dim": 16},
+        }
+        proc = {
+            "image_processor": {
+                "do_resize": True,
+                "do_rescale": False,
+                "do_normalize": False,
+                "max_soft_tokens": 4,
+            },
+            "feature_extractor": {
+                "audio_samples_per_token": 16,
+                "sampling_rate": 16000,
+            },
+            "video_processor": {
+                "do_resize": True,
+                "do_rescale": False,
+                "do_normalize": False,
+                "num_frames": 2,
+                "max_soft_tokens": 4,
+                "patch_size": 4,
+                "pooling_kernel_size": 2,
+            },
+        }
+        preset_dir = self._write_preset(
+            cfg, extra_files={"processor_config.json": proc}
+        )
+        loader = TransformersPresetLoader(preset_dir, cfg)
+        self.assertIsInstance(
+            loader.load_image_converter(CustomImageConverter),
+            CustomImageConverter,
+        )
+        self.assertIsInstance(
+            loader.load_audio_converter(CustomAudioConverter),
+            CustomAudioConverter,
+        )
+        self.assertIsInstance(
+            loader.load_video_converter(CustomVideoConverter),
+            CustomVideoConverter,
+        )

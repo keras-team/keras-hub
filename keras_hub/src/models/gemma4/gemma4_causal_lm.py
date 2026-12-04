@@ -239,6 +239,7 @@ class Gemma4CausalLM(CausalLM):
         audio_indices=None,
         audio_mask=None,
         cache_update_mask=None,
+        vision_valid_mask=None,
     ):
         """Forward pass of `Gemma4CausalLM` with cache.
 
@@ -290,11 +291,14 @@ class Gemma4CausalLM(CausalLM):
             scaled_img_embeddings = img_embeddings * ops.cast(
                 float(self.backbone.hidden_dim) ** -0.5, img_embeddings.dtype
             )
-            x = self.backbone.interleave_embeddings(
-                image_embeddings=scaled_img_embeddings,
-                text_embeddings=text_embeddings,
-                vision_indices=vision_indices,
-            )
+            interleave_kwargs = {
+                "image_embeddings": scaled_img_embeddings,
+                "text_embeddings": text_embeddings,
+                "vision_indices": vision_indices,
+            }
+            if vision_valid_mask is not None:
+                interleave_kwargs["valid_mask"] = vision_valid_mask
+            x = self.backbone.interleave_embeddings(**interleave_kwargs)
         else:
             x = text_embeddings
 
@@ -399,6 +403,7 @@ class Gemma4CausalLM(CausalLM):
         audio_embeddings=None,
         audio_indices=None,
         audio_mask=None,
+        vision_valid_mask=None,
     ):
         """Build an empty cache for use with `call_with_cache()`."""
         batch_size = ops.shape(token_ids)[0]
@@ -429,6 +434,7 @@ class Gemma4CausalLM(CausalLM):
             audio_indices=audio_indices,
             audio_mask=audio_mask,
             cache_update_mask=None,
+            vision_valid_mask=vision_valid_mask,
         )
         return hidden_states, cache
 
@@ -501,10 +507,14 @@ class Gemma4CausalLM(CausalLM):
                     "pixel_position_ids": pixel_position_ids,
                 }
             )
+            vision_valid_mask = self.backbone._get_vision_valid_mask(
+                pixel_position_ids
+            )
         else:
             img_embeddings = None
             vision_mask = None
             vision_indices = None
+            vision_valid_mask = None
 
         # Determine if we have actual audio clips to process.
         # audio_mel is (B, num_clips, T, feat) when batched, or
@@ -546,6 +556,7 @@ class Gemma4CausalLM(CausalLM):
             audio_embeddings=audio_embeddings,
             audio_indices=audio_indices,
             audio_mask=audio_mask,
+            vision_valid_mask=vision_valid_mask,
         )
 
         # Compute the lengths of all user-inputted token ids.

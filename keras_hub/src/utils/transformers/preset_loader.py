@@ -22,6 +22,7 @@ from keras_hub.src.utils.transformers import convert_gemma3
 from keras_hub.src.utils.transformers import convert_gemma3n
 from keras_hub.src.utils.transformers import convert_gemma4
 from keras_hub.src.utils.transformers import convert_gemma4_assistant
+from keras_hub.src.utils.transformers import convert_gemma4_unified
 from keras_hub.src.utils.transformers import convert_gpt2
 from keras_hub.src.utils.transformers import convert_gpt_neo_x
 from keras_hub.src.utils.transformers import convert_gpt_oss
@@ -97,8 +98,10 @@ class TransformersPresetLoader(PresetLoader):
             self.converter = convert_gemma4
         elif model_type == "embedding_gemma2":
             self.converter = convert_embedding_gemma2
-        elif model_type == "gemma4_assistant":
+        elif model_type in ("gemma4_assistant", "gemma4_unified_assistant"):
             self.converter = convert_gemma4_assistant
+        elif model_type in ("gemma4_unified", "gemma4_unified_text"):
+            self.converter = convert_gemma4_unified
         elif model_type == "gpt2":
             self.converter = convert_gpt2
         elif model_type == "gpt_oss":
@@ -171,6 +174,8 @@ class TransformersPresetLoader(PresetLoader):
             )
 
     def check_backbone_class(self):
+        if hasattr(self.converter, "check_backbone_class"):
+            return self.converter.check_backbone_class(self.config)
         return self.converter.backbone_cls
 
     def load_backbone(self, cls, load_weights, **kwargs):
@@ -221,8 +226,15 @@ class TransformersPresetLoader(PresetLoader):
     def load_task(self, cls, load_weights, load_task_weights, **kwargs):
         architectures = self.config.get("architectures")
         architecture = architectures[0] if architectures else None
+        from keras_hub.src.models.gemma4.gemma4_assistant_causal_lm import (
+            Gemma4AssistantCausalLM,
+        )
+
         is_classifier = issubclass(cls, ImageClassifier)
-        is_assistant = architecture == "Gemma4AssistantForCausalLM"
+        is_assistant = architecture in (
+            "Gemma4AssistantForCausalLM",
+            "Gemma4UnifiedAssistantForCausalLM",
+        ) and issubclass(cls, Gemma4AssistantCausalLM)
         # `convert_head` is only defined for task-specific heads (e.g.
         # ModernBERT's MaskedLM prediction head). Gate on the task class
         # itself, not just on whether the converter happens to define
