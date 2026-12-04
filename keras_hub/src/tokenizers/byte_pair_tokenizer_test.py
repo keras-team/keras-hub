@@ -4,6 +4,7 @@ from keras.src.saving import serialization_lib
 
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tokenizers.byte_pair_tokenizer import BytePairTokenizer
+from keras_hub.src.tokenizers.byte_pair_tokenizer import bytes_to_unicode
 from keras_hub.src.tokenizers.byte_pair_tokenizer import split_strings_for_bpe
 
 VOCAB_PATH = keras.utils.get_file(
@@ -275,3 +276,23 @@ class BytePairTokenizerPreSplitTest(TestCase):
         merges = ["1 2", "12 3", "123 4"]
         tokenizer = BytePairTokenizer(vocabulary=vocab, merges=merges)
         self.assertAllEqual(tokenizer("1234"), [6])
+
+    def test_python_and_tf_workflows_agree(self):
+        vocab = {c: i for i, c in enumerate(bytes_to_unicode()[1])}
+        merges = ["Ġ Ġ", "Ġ b", "t h", "th e", "Ġ t", "1 2", "12 3", "123 4"]
+        for merge in merges:
+            vocab[merge.replace(" ", "")] = len(vocab)
+        inputs = [
+            "a  b",
+            "  the the",
+            "it's 12345 and 1234",
+            "line one\n  indented\nthe end",
+        ]
+        python_tokenizer = BytePairTokenizer(
+            vocabulary=vocab, merges=merges, _allow_python_workflow=True
+        )
+        tf_tokenizer = BytePairTokenizer(
+            vocabulary=vocab, merges=merges, _allow_python_workflow=False
+        )
+        for text in inputs:
+            self.assertAllEqual(python_tokenizer(text), tf_tokenizer(text))

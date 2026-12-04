@@ -59,3 +59,18 @@ class Llama3TokenizerTest(TestCase):
                 preset=preset,
                 input_data=self.input_data,
             )
+
+    def test_digits_are_grouped_in_threes(self):
+        merges = ["1 2", "12 3", "123 4"]
+        vocab = {"1": 0, "2": 1, "3": 2, "4": 3, "12": 4, "123": 5, "1234": 6}
+        for token in [
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eot_id|>",
+        ]:
+            vocab[token] = len(vocab)
+        tokenizer = Llama3Tokenizer(vocabulary=vocab, merges=merges)
+        # "1234" is pre-split into "123" and "4", so "1234" is never formed.
+        self.assertAllEqual(tokenizer("1234"), [5, 3])
