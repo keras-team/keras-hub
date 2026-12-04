@@ -378,9 +378,17 @@ class BytePairTokenizer(tokenizer.Tokenizer):
         # Create ranking of merge rules, this is the same as order of merge
         # pairs in `self.merges`.
         self.merge_ranks_lookup_default = len(self.merges) + 1
+        merge_keys = self.merges
+        merge_ranks = list(range(len(self.merges)))
+        if not merge_keys:
+            # TensorFlow cannot build an empty hash table. Map the empty
+            # string, which is never a merge pair as pairs are joined with a
+            # space, to the default rank so that every lookup misses.
+            merge_keys = [""]
+            merge_ranks = [self.merge_ranks_lookup_default]
         self.merge_ranks = create_static_hashtable(
-            self.merges,
-            list(range(len(self.merges))),
+            merge_keys,
+            merge_ranks,
             default=self.merge_ranks_lookup_default,
         )
 
