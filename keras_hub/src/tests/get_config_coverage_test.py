@@ -2,11 +2,9 @@ import ast
 import importlib
 import inspect
 import pathlib
-import pkgutil
 import textwrap
 
 import keras
-import pytest
 
 from keras_hub.src.models.task import Task
 from keras_hub.src.tests.test_case import TestCase
@@ -14,11 +12,13 @@ from keras_hub.src.tokenizers.tokenizer import Tokenizer
 
 SRC_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-# `self`, and the arguments that the base Keras classes serialize.
-SKIPPED_ARGUMENTS = ("self", "name", "dtype", "trainable")
-
 # Constructor arguments that are left out of `get_config()` on purpose, as
 # `{(class, argument): reason}`. An entry also covers the subclasses.
+# If a class serializes an argument dynamically (for example via
+# `config.update(self._kwargs)`, `{**extra}`, a constant key, `setdefault()`,
+# or a helper method) so the static scan cannot see it, either write the key
+# explicitly in `get_config()` or extend `_analyze_get_config()` instead of
+# adding it here.
 INTENTIONAL = {
     (Tokenizer, "vocabulary"): "Saved as an asset file by `save_assets()`.",
     (Tokenizer, "merges"): "Saved as an asset file by `save_assets()`.",
@@ -26,7 +26,7 @@ INTENTIONAL = {
 }
 
 # Constructor arguments that `get_config()` leaves out today, as
-# `{module: {class name: [arguments]}}`, from a scan on 2026-11-13. This list
+# `{module: {class name: [arguments]}}`, from a scan on 2026-12-04. This list
 # may only shrink: serialize the argument and remove its entry here.
 KNOWN_GAPS = {
     "keras_hub.src.models.blip2.blip2_seq_2_seq_lm_preprocessor": {
@@ -69,6 +69,8 @@ KNOWN_GAPS = {
         "DINOV2PatchEmbedding": ["data_format"],
     },
     "keras_hub.src.models.dinov3.dinov3_layers": {
+        # Serialized under `query_bias`, `key_bias`, `value_bias`, `proj_bias`;
+        # fix by renaming those keys to match `__init__`.
         "DINOV3Attention": [
             "use_query_bias",
             "use_key_bias",
@@ -97,6 +99,7 @@ KNOWN_GAPS = {
     },
     "keras_hub.src.models.gemma4.gemma4_vision_encoder": {
         "Gemma4VisionAveragePooling": ["image_size"],
+        "Gemma4VisionEncoder": ["dtype"],
     },
     "keras_hub.src.models.hgnetv2.hgnetv2_image_classifier": {
         "HGNetV2ImageClassifier": ["head_dtype"],
@@ -123,6 +126,7 @@ KNOWN_GAPS = {
         ],
     },
     "keras_hub.src.models.llama.llama_rotary_embedding": {
+        # Serialized as `original_max_embeddings`; fix by renaming the key.
         "LlamaRotaryEmbedding": ["pretraining_sequence_length"],
     },
     "keras_hub.src.models.llama3.llama3_tokenizer": {
@@ -153,14 +157,28 @@ KNOWN_GAPS = {
     "keras_hub.src.models.mobilenet.mobilenet_image_classifier": {
         "MobileNetImageClassifier": ["head_dtype"],
     },
+    "keras_hub.src.models.mobilenetv5.mobilenetv5_backbone": {
+        "MobileNetV5Backbone": ["dtype"],
+    },
     "keras_hub.src.models.mobilenetv5.mobilenetv5_image_classifier": {
         "MobileNetV5ImageClassifier": ["head_dtype"],
     },
     "keras_hub.src.models.mobilenetv5.mobilenetv5_utils": {
         "SelectAdaptivePool2d": ["channel_axis"],
     },
+    "keras_hub.src.models.modern_bert.modern_bert_masked_lm": {
+        "ModernBertMaskedLM": ["dtype"],
+    },
     "keras_hub.src.models.moonshine.moonshine_audio_to_text_preprocessor": {
         "MoonshineAudioToTextPreprocessor": ["decoder_sequence_length"],
+    },
+    "keras_hub.src.models.moonshine.moonshine_multi_head_attention": {
+        "MoonshineMultiHeadAttention": [
+            "attention_bias",
+            "attention_dropout",
+            "use_causal_mask",
+            "apply_rotary_embedding",
+        ],
     },
     "keras_hub.src.models.parseq.parseq_tokenizer": {
         "PARSeqTokenizer": [
@@ -178,11 +196,11 @@ KNOWN_GAPS = {
     "keras_hub.src.models.qwen3.qwen3_attention": {
         "Qwen3Attention": ["head_dim", "layer_norm_epsilon"],
     },
-    "keras_hub.src.models.qwen3.qwen3_decoder": {
-        "Qwen3TransformerDecoder": ["head_dim", "sliding_window_size"],
-    },
     "keras_hub.src.models.qwen3.qwen3_layernorm": {
         "Qwen3LayerNorm": ["head_dim"],
+    },
+    "keras_hub.src.models.qwen3_5.qwen3_5_vision_encoder": {
+        "Qwen3_5VisionEncoder": ["dtype"],
     },
     "keras_hub.src.models.qwen_moe.qwen_moe_backbone": {
         "QwenMoeBackbone": ["router_aux_loss_coefficient"],
@@ -210,6 +228,7 @@ KNOWN_GAPS = {
         "RetinaNetObjectDetector": [
             "classification_head_prior_probability",
             "activation",
+            "dtype",
         ],
     },
     "keras_hub.src.models.roformer_v2.roformer_v2_attention": {
@@ -306,72 +325,181 @@ KNOWN_GAPS = {
 }
 
 
-def literal_keys(function):
-    """Returns every key that `function` writes as a literal."""
+def _iter_src_modules():
+    """Yields dotted names of non-test modules under `keras_hub.src`."""
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        relative = path.relative_to(SRC_ROOT)
+        if path.name.endswith("_test.py") or "tests" in relative.parts:
+            continue
+        parts = relative.with_suffix("").parts
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if parts:
+            yield "keras_hub.src." + ".".join(parts)
+
+
+def _is_super_get_config_call(node):
+    """Returns whether `node` calls a parent class's `get_config()`."""
+    if not (
+        isinstance(node.func, ast.Attribute) and node.func.attr == "get_config"
+    ):
+        return False
+    value = node.func.value
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "super"
+    ):
+        return True
+    return bool(
+        node.args
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "self"
+    )
+
+
+def _analyze_get_config(function):
+    """Extracts literal config writes, deletions, and parent chaining.
+
+    Returns:
+        A tuple `(keys, deleted, calls_super)`: string literal keys written to
+        the config, keys removed via `del config[...]` or `.pop(...)`, and
+        whether `function` calls a parent `get_config()`.
+    """
     tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
     keys = set()
-    for node in ast.walk(tree):
+    deleted = set()
+    calls_super = False
+
+    def visit(node):
+        nonlocal calls_super
         if isinstance(node, ast.Dict):
-            keys.update(
-                k.value for k in node.keys if isinstance(k, ast.Constant)
-            )
-        elif isinstance(node, ast.Subscript):
-            if isinstance(node.slice, ast.Constant):
-                keys.add(node.slice.value)
+            for key, value in zip(node.keys, node.values):
+                if key is None:
+                    visit(value)
+                elif isinstance(key, ast.Constant) and isinstance(
+                    key.value, str
+                ):
+                    keys.add(key.value)
+            return
+        if isinstance(node, ast.Assign) and all(
+            isinstance(target, ast.Subscript) for target in node.targets
+        ):
+            for target in node.targets:
+                visit(target)
+            return
+        if isinstance(node, ast.Subscript):
+            if isinstance(node.slice, ast.Constant) and isinstance(
+                node.slice.value, str
+            ):
+                if isinstance(node.ctx, ast.Store):
+                    keys.add(node.slice.value)
+                elif isinstance(node.ctx, ast.Del):
+                    deleted.add(node.slice.value)
         elif isinstance(node, ast.Call):
-            keys.update(k.arg for k in node.keywords if k.arg)
+            if _is_super_get_config_call(node):
+                calls_super = True
+            is_dict = isinstance(node.func, ast.Name) and node.func.id == "dict"
+            is_update = (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "update"
+            )
+            if is_dict or is_update:
+                keys.update(k.arg for k in node.keywords if k.arg)
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "pop"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                deleted.add(node.args[0].value)
+            if not (is_dict or is_update):
+                return
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(tree)
+    return keys, deleted, calls_super
+
+
+def literal_keys(function):
+    """Returns every key that `function` writes as a literal."""
+    keys, _, _ = _analyze_get_config(function)
     return keys
 
 
-def is_keras_hub(cls):
-    return cls.__module__.startswith("keras_hub.")
-
-
-def is_intentional(cls, argument):
+def _is_intentional(cls, argument):
+    """Returns whether `(cls, argument)` is explicitly omitted on purpose."""
     return any(
         issubclass(cls, base) and argument == name for base, name in INTENTIONAL
+    )
+
+
+def _uses_dynamic_keras_config(owner):
+    """Returns whether `owner.get_config()` populates config keys dynamically.
+
+    Base `keras.layers.Layer` and `keras.Operation` auto-populate constructor
+    arguments via Keras's auto-config mechanism, and `LossFunctionWrapper`
+    serializes `self._fn_kwargs` dynamically.
+    """
+    if owner in (keras.layers.Layer, keras.Operation):
+        return True
+    return (
+        not owner.__module__.startswith("keras_hub.")
+        and owner.__name__ == "LossFunctionWrapper"
     )
 
 
 def get_config_gaps():
     """Scans `keras_hub.src` (tests excluded) for unserialized arguments.
 
-    A class is scanned if it defines `__init__` and its nearest `get_config()`
-    is keras-hub code. An argument is a gap if no keras-hub `get_config()` in
-    the MRO writes it as a literal key.
+    A class is scanned if it defines `__init__` and has a `get_config()` whose
+    nearest implementation is not a dynamic Keras base (`Layer`, `Operation`,
+    or `LossFunctionWrapper`). An argument is a gap if the chained
+    `get_config()` methods in the MRO do not write it as a literal key (or
+    delete it via `del config[...]` / `.pop(...)`).
 
     Returns:
         A tuple `(gaps, unimported)`: `{class path: [arguments]}`, and the
-        modules that could not be imported in this environment.
+        modules that could not be imported due to missing optional dependencies.
     """
     gaps = {}
     unimported = set()
-    modules = pkgutil.walk_packages([str(SRC_ROOT)], "keras_hub.src.")
-    for module_name in sorted(module.name for module in modules):
-        if module_name.endswith("_test") or ".tests." in module_name:
-            continue
+    for module_name in _iter_src_modules():
         try:
             module = importlib.import_module(module_name)
-        except ImportError:
+        except ImportError as e:
+            if (e.name or "").startswith("keras_hub"):
+                raise
             unimported.add(module_name)
             continue
         for _, cls in inspect.getmembers(module, inspect.isclass):
             if cls.__module__ != module_name or "__init__" not in cls.__dict__:
                 continue
             owners = [c for c in cls.__mro__ if "get_config" in c.__dict__]
-            if not owners or not is_keras_hub(owners[0]):
+            if not owners or _uses_dynamic_keras_config(owners[0]):
                 continue
+            chain = []
+            for owner in owners:
+                owner_keys, owner_deleted, calls_super = _analyze_get_config(
+                    owner.__dict__["get_config"]
+                )
+                chain.append((owner_keys, owner_deleted))
+                if not calls_super:
+                    break
             keys = set()
-            for owner in filter(is_keras_hub, owners):
-                keys |= literal_keys(owner.__dict__["get_config"])
+            for owner_keys, owner_deleted in reversed(chain):
+                keys -= owner_deleted
+                keys |= owner_keys
             parameters = inspect.signature(cls.__init__).parameters.values()
             missing = [
                 p.name
                 for p in parameters
                 if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
-                and p.name not in SKIPPED_ARGUMENTS
+                and p.name != "self"
                 and p.name not in keys
-                and not is_intentional(cls, p.name)
+                and not _is_intentional(cls, p.name)
             ]
             if missing:
                 gaps[f"{module_name}.{cls.__name__}"] = missing
@@ -379,10 +507,6 @@ def get_config_gaps():
 
 
 class GetConfigCoverageTest(TestCase):
-    @pytest.mark.skipif(
-        keras.config.backend() == "openvino",
-        reason="The scan does not depend on the backend.",
-    )
     def test_get_config_returns_every_constructor_argument(self):
         gaps, unimported = get_config_gaps()
         known_gaps = {
@@ -403,18 +527,88 @@ class GetConfigCoverageTest(TestCase):
         message = []
         if new:
             message += [
-                "No keras-hub `get_config()` of these classes or their "
-                "parents has these constructor arguments as a literal key, "
-                "so `from_config()` silently rebuilds the object with their "
-                "default values. Store each one in `__init__` and add it to "
-                "`get_config()`, as "
+                "No chained `get_config()` of these classes or their parents "
+                "writes these constructor arguments as a literal key, so "
+                "`from_config()` either raises on required arguments or "
+                "silently rebuilds optional ones with their defaults. Store "
+                "each one in `__init__` and add it to `get_config()` (as "
                 "https://github.com/keras-team/keras-hub/pull/3200 does for "
-                "`data_format`:"
+                "`data_format`). If an argument is omitted on purpose, add it "
+                "to `INTENTIONAL`; if `get_config()` populates it dynamically, "
+                "write the key explicitly or extend `_analyze_get_config()`:"
             ] + new
         if fixed:
             message += [
-                "These arguments are serialized now; remove them from "
+                "These entries in KNOWN_GAPS are now serialized or their "
+                "classes were renamed, moved, or deleted; remove them from "
                 "KNOWN_GAPS:"
             ] + fixed
         if message:
             self.fail("\n".join(message))
+
+    def test_literal_keys(self):
+        def positive(self):
+            config = super().get_config()
+            config["from_subscript"] = self.a
+            config.update({"from_dict": self.b}, from_update_kw=self.c)
+            extra = dict(from_dict_call=self.d)
+            return {**config, **extra, "from_return": self.e}
+
+        self.assertEqual(
+            literal_keys(positive),
+            {
+                "from_subscript",
+                "from_dict",
+                "from_update_kw",
+                "from_dict_call",
+                "from_return",
+            },
+        )
+
+        def negative(self):
+            config = super().get_config()
+            _ = config["read_key"]
+            del config["deleted_key"]
+            config.pop("popped_key", None)
+            config["kept_key"] = {"nested_in_subscript": 1}
+            self.helper(helper_kw=1, data_format="channels_last")
+            return {
+                "top_key": {"nested_in_dict": 2},
+                "sub_call": self.helper(another_kw=3),
+            }
+
+        self.assertEqual(
+            literal_keys(negative), {"kept_key", "top_key", "sub_call"}
+        )
+
+    def test_analyze_get_config_deletions_and_super(self):
+        def with_super_and_deletions(self):
+            config = super().get_config()
+            del config["removed_del"]
+            config.pop("removed_pop", None)
+            config["added"] = 1
+            return config
+
+        keys, deleted, calls_super = _analyze_get_config(
+            with_super_and_deletions
+        )
+        self.assertEqual(keys, {"added"})
+        self.assertEqual(deleted, {"removed_del", "removed_pop"})
+        self.assertTrue(calls_super)
+
+        def without_super(self):
+            sub = self.backbone.get_config()
+            return {"backbone": sub}
+
+        keys, deleted, calls_super = _analyze_get_config(without_super)
+        self.assertEqual(keys, {"backbone"})
+        self.assertEqual(deleted, set())
+        self.assertFalse(calls_super)
+
+        def unpacked_super(self):
+            return {**super().get_config(), "added": 1}
+
+        keys, deleted, calls_super = _analyze_get_config(unpacked_super)
+        self.assertEqual(keys, {"added"})
+        self.assertEqual(deleted, set())
+        self.assertTrue(calls_super)
