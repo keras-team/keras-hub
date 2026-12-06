@@ -18,6 +18,9 @@ from keras_hub.src.layers.modeling.f_net_encoder import (
 from keras_hub.src.layers.modeling.masked_lm_head import (
     MaskedLMHead as MaskedLMHead,
 )
+from keras_hub.src.layers.modeling.multimodal_rotary_embedding import (
+    MultimodalRotaryEmbedding as MultimodalRotaryEmbedding,
+)
 from keras_hub.src.layers.modeling.non_max_supression import (
     NonMaxSuppression as NonMaxSuppression,
 )
@@ -141,6 +144,9 @@ from keras_hub.src.models.hgnetv2.hgnetv2_image_converter import (
 from keras_hub.src.models.metaclip_2.metaclip_2_image_converter import (
     MetaCLIP2ImageConverter as MetaCLIP2ImageConverter,
 )
+from keras_hub.src.models.mistral3.mistral3_image_converter import (
+    Mistral3ImageConverter as Mistral3ImageConverter,
+)
 from keras_hub.src.models.mit.mit_image_converter import (
     MiTImageConverter as MiTImageConverter,
 )
@@ -153,17 +159,44 @@ from keras_hub.src.models.mobilenetv5.mobilenetv5_image_converter import (
 from keras_hub.src.models.moonshine.moonshine_audio_converter import (
     MoonshineAudioConverter as MoonshineAudioConverter,
 )
+from keras_hub.src.models.muse_glimmer.muse_glimmer_image_converter import (
+    MuseGlimmerImageConverter as MuseGlimmerImageConverter,
+)
+from keras_hub.src.models.muse_glimmer.muse_glimmer_video_converter import (
+    MuseGlimmerVideoConverter as MuseGlimmerVideoConverter,
+)
 from keras_hub.src.models.pali_gemma.pali_gemma_image_converter import (
     PaliGemmaImageConverter as PaliGemmaImageConverter,
 )
 from keras_hub.src.models.parseq.parseq_image_converter import (
     PARSeqImageConverter as PARSeqImageConverter,
 )
+from keras_hub.src.models.qwen2_5_vl.qwen2_5_vl_image_converter import (
+    Qwen2_5VLImageConverter as Qwen2_5VLImageConverter,
+)
+from keras_hub.src.models.qwen2_5_vl.qwen2_5_vl_video_converter import (
+    Qwen2_5VLVideoConverter as Qwen2_5VLVideoConverter,
+)
+from keras_hub.src.models.qwen2_vl.qwen2_vl_image_converter import (
+    Qwen2VLImageConverter as Qwen2VLImageConverter,
+)
+from keras_hub.src.models.qwen2_vl.qwen2_vl_video_converter import (
+    Qwen2VLVideoConverter as Qwen2VLVideoConverter,
+)
 from keras_hub.src.models.qwen3_5.qwen3_5_image_converter import (
     Qwen3_5ImageConverter as Qwen3_5ImageConverter,
 )
 from keras_hub.src.models.qwen3_5.qwen3_5_video_converter import (
     Qwen3_5VideoConverter as Qwen3_5VideoConverter,
+)
+from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_converter import (
+    Qwen3ASRAudioConverter as Qwen3ASRAudioConverter,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_image_converter import (
+    Qwen3VLImageConverter as Qwen3VLImageConverter,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_video_converter import (
+    Qwen3VLVideoConverter as Qwen3VLVideoConverter,
 )
 from keras_hub.src.models.resnet.resnet_image_converter import (
     ResNetImageConverter as ResNetImageConverter,
@@ -206,6 +239,12 @@ from keras_hub.src.models.segformer.segformer_image_converter import (
 )
 from keras_hub.src.models.siglip.siglip_image_converter import (
     SigLIPImageConverter as SigLIPImageConverter,
+)
+from keras_hub.src.models.smolvlm2.smolvlm2_image_converter import (
+    SmolVLM2ImageConverter as SmolVLM2ImageConverter,
+)
+from keras_hub.src.models.smolvlm2.smolvlm2_video_converter import (
+    SmolVLM2VideoConverter as SmolVLM2VideoConverter,
 )
 from keras_hub.src.models.swin_transformer.swin_transformer_image_converter import (
     SwinTransformerImageConverter as SwinTransformerImageConverter,

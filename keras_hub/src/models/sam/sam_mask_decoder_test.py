@@ -1,7 +1,10 @@
+import keras
+from keras import ops
 from keras import random
 
 from keras_hub.src.models.sam.sam_mask_decoder import SAMMaskDecoder
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.keras_utils import running_on_gpu
 
 
 class SAMMaskDecoderTest(TestCase):
@@ -34,6 +37,7 @@ class SAMMaskDecoderTest(TestCase):
         }
 
     def test_layer_basics(self):
+        is_tf_gpu = keras.config.backend() == "tensorflow" and running_on_gpu()
         self.run_layer_test(
             cls=SAMMaskDecoder,
             init_kwargs=self.init_kwargs,
@@ -44,4 +48,28 @@ class SAMMaskDecoderTest(TestCase):
             },
             expected_num_trainable_weights=120,
             run_precision_checks=False,
+            run_training_check=not is_tf_gpu,
         )
+        if is_tf_gpu:
+            # TODO: Remove once `requirements-tensorflow-cuda.txt` upgrades past
+            # TF 2.20, whose XLA Triton emitter fails to legalize `tt.reshape`
+            # under `jit_compile=True` with Keras 3.16 (keras-team/keras#23782).
+            class TestModel(keras.Model):
+                def __init__(self, layer):
+                    super().__init__()
+                    self.layer = layer
+
+                def call(self, x):
+                    return self.layer(**x)
+
+            layer = SAMMaskDecoder(**self.init_kwargs)
+            output_data = layer(**self.inputs)
+            input_data = {
+                k: ops.convert_to_numpy(v) for k, v in self.inputs.items()
+            }
+            output_data = {
+                k: ops.convert_to_numpy(v) for k, v in output_data.items()
+            }
+            model = TestModel(layer)
+            model.compile(optimizer="sgd", loss="mse", jit_compile=False)
+            model.fit(input_data, output_data, verbose=0)

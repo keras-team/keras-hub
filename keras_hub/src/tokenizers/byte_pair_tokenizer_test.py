@@ -1,9 +1,13 @@
+from unittest import mock
+
 import keras
-import tensorflow as tf
+import pytest
 from keras.src.saving import serialization_lib
 
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tokenizers.byte_pair_tokenizer import BytePairTokenizer
+from keras_hub.src.tokenizers.byte_pair_tokenizer import split_strings_for_bpe
+from keras_hub.src.utils.tensor_utils import tf
 
 VOCAB_PATH = keras.utils.get_file(
     None,
@@ -51,9 +55,11 @@ class BytePairTokenizerTest(TestCase):
         self.assertAllEqual(call_output, expected)
         self.assertAllEqual(tokenize_output, expected)
 
+    @pytest.mark.requires_tf
+    def test_tokenize_tensor_input(self):
         input_data = tf.convert_to_tensor(["brown.", "black."])
         encoded = self.tokenizer(input_data)
-        self.assertAllEqual(encoded, expected)
+        self.assertAllEqual(encoded, [[31876, 4], [14178, 4]])
 
     def test_tokenize_string_output(self):
         input_data = ["quick brown fox.", "slow black bear."]
@@ -90,6 +96,24 @@ class BytePairTokenizerTest(TestCase):
         )
         output = tokenizer("sp")
         self.assertAllEqual(output, [0])
+
+    def test_tokenize_with_more_than_ten_special_tokens(self):
+        # The TensorFlow placeholders are `ĴA`, `ĴB`, ..., `ĴBA`, so from the
+        # eleventh token on a placeholder starts with an earlier one.
+        tokens = [f"<|t{i}|>" for i in range(12)]
+        vocab = {"sp": 0, "s": 1, "p": 2}
+        for token in tokens:
+            vocab[token] = len(vocab)
+        tokenizer = BytePairTokenizer(
+            vocabulary=vocab,
+            merges=["s p"],
+            unsplittable_tokens=tokens,
+            _allow_python_workflow=self._allow_python_workflow,
+        )
+        for token in tokens:
+            self.assertAllEqual(tokenizer(token), [vocab[token]])
+        output = tokenizer(f"sp{tokens[10]}{tokens[1]}")
+        self.assertAllEqual(output, [0, vocab[tokens[10]], vocab[tokens[1]]])
 
     def test_tokenize_prefix_space(self):
         input_data = ["brown.", "black."]
@@ -134,6 +158,121 @@ class BytePairTokenizerTest(TestCase):
             self.tokenizer.id_to_token(self.tokenizer.vocabulary_size())
         with self.assertRaises(ValueError):
             self.tokenizer.id_to_token(-1)
+
+    def test_tf_workflow_without_tensorflow_raises(self):
+        if not self._allow_python_workflow:
+            self.skipTest("Already tested in BytePairTokenizerTest.")
+        with mock.patch("keras_hub.src.utils.tensor_utils.tf", None):
+            tokenizer = BytePairTokenizer(
+                vocabulary=VOCAB_PATH,
+                merges=MERGE_PATH,
+                _allow_python_workflow=False,
+            )
+            revived = BytePairTokenizer.from_config(tokenizer.get_config())
+            self.assertEqual(set(dir(tokenizer)), set(dir(revived)))
+            self.run_serialization_test(tokenizer)
+
+            stale = BytePairTokenizer(
+                vocabulary={"a": 0, "b": 1, "ab": 2},
+                merges=["a b"],
+                _allow_python_workflow=True,
+            )
+            self.assertIsNotNone(stale._tokenizer)
+            stale._allow_python_workflow = False
+            stale.set_vocabulary_and_merges(
+                {"a": 0, "b": 1, "ab": 2},
+                ["a b"],
+            )
+            self.assertIsNone(stale._tokenizer)
+
+            # A failed TF build must not leave partial state behind.
+            vocabulary = tokenizer.vocabulary
+            with self.assertRaisesRegex(ImportError, "requires `tensorflow`"):
+                tokenizer._set_vocabulary_and_merges_tf({"x": 0}, [])
+            self.assertIs(tokenizer.vocabulary, vocabulary)
+
+            with self.assertRaisesRegex(ImportError, "requires `tensorflow`"):
+                tokenizer.tokenize("brown.")
+
+    def test_token_to_id(self):
+        tokenizer = BytePairTokenizer(
+            vocabulary={"a": 0, "b": 1, "ab": 2},
+            merges=["a b"],
+            _allow_python_workflow=self._allow_python_workflow,
+        )
+        self.assertEqual(tokenizer.token_to_id("ab"), 2)
+        with self.assertRaises(ValueError):
+            tokenizer.token_to_id("missing")
+
+    def test_bpe_subclasses_tf_workflow_without_tensorflow(self):
+        if not self._allow_python_workflow:
+            self.skipTest("Already tested in BytePairTokenizerTest.")
+        from keras_hub.src.models.clip.clip_tokenizer import CLIPTokenizer
+        from keras_hub.src.models.gpt2.gpt2_tokenizer import GPT2Tokenizer
+        from keras_hub.src.models.roberta.roberta_tokenizer import (
+            RobertaTokenizer,
+        )
+        from keras_hub.src.models.sam3.sam3_tokenizer import SAM3Tokenizer
+
+        cases = [
+            (
+                CLIPTokenizer,
+                {
+                    "a": 0,
+                    "b": 1,
+                    "ab": 2,
+                    "<|startoftext|>": 3,
+                    "<|endoftext|>": 4,
+                },
+                4,
+            ),
+            (
+                SAM3Tokenizer,
+                {
+                    "a": 0,
+                    "b": 1,
+                    "ab": 2,
+                    "<|startoftext|>": 3,
+                    "<|endoftext|>": 4,
+                },
+                4,
+            ),
+            (
+                GPT2Tokenizer,
+                {"a": 0, "b": 1, "ab": 2, "<|endoftext|>": 3},
+                3,
+            ),
+            (
+                RobertaTokenizer,
+                {
+                    "a": 0,
+                    "b": 1,
+                    "ab": 2,
+                    "<s>": 3,
+                    "<pad>": 4,
+                    "</s>": 5,
+                    "<mask>": 6,
+                },
+                5,
+            ),
+        ]
+        with mock.patch("keras_hub.src.utils.tensor_utils.tf", None):
+            for cls, vocab, expected_end_id in cases:
+                tok = cls(
+                    vocabulary=vocab,
+                    merges=["a b"],
+                    _allow_python_workflow=False,
+                )
+                self.assertEqual(tok.end_token_id, expected_end_id)
+                self.assertEqual(
+                    tok.id_to_token(expected_end_id), tok.end_token
+                )
+                revived = cls.from_config(tok.get_config())
+                self.assertEqual(set(dir(tok)), set(dir(revived)))
+                with self.assertRaisesRegex(
+                    ImportError, "requires `tensorflow`"
+                ):
+                    tok.tokenize("ab")
 
     def test_whitespace_split(self):
         input_data = "\n\n\n  s"
@@ -199,6 +338,16 @@ class BytePairTokenizerTest(TestCase):
                 tokenizer.set_vocabulary_and_merges(vocab_path, merges_path)
 
 
+class _CharSplitBytePairTokenizer(BytePairTokenizer):
+    """Splits on every non-space character in the TensorFlow workflow."""
+
+    def _split_strings_tf(self, inputs):
+        return split_strings_for_bpe(
+            inputs, self.unsplittable_tokens, split_pattern_1=r"\S"
+        )
+
+
+@pytest.mark.requires_tf
 class BytePairTokenizerTFTest(BytePairTokenizerTest):
     """Set `_allow_python_workflow=False` to test TF execution."""
 
@@ -210,3 +359,21 @@ class BytePairTokenizerTFTest(BytePairTokenizerTest):
             merges=MERGE_PATH,
             _allow_python_workflow=self._allow_python_workflow,
         )
+
+    def test_split_strings_tf_override_is_used(self):
+        # A subclass can replace the TensorFlow pre-split through the
+        # `_split_strings_tf` hook and its `split_pattern_1` argument.
+        kwargs = {
+            "vocabulary": {"sp": 0, "s": 1, "p": 2},
+            "merges": ["s p"],
+            "_allow_python_workflow": False,
+        }
+        self.assertAllEqual(BytePairTokenizer(**kwargs)("sp"), [0])
+        self.assertAllEqual(_CharSplitBytePairTokenizer(**kwargs)("sp"), [1, 2])
+
+    def test_split_strings_for_bpe_marker_after_spaces(self):
+        # The `६` marker is excluded from the character after a space, so a
+        # run of spaces before a literal `६` stays one piece and the marker
+        # itself is dropped.
+        pieces = split_strings_for_bpe(tf.constant(["a  \u096c"]))
+        self.assertEqual(pieces.to_list(), [[b"a", b"  "]])

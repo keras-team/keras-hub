@@ -83,14 +83,29 @@ from keras_hub.src.models.mistral.mistral_tokenizer import (
 from keras_hub.src.models.mistral.mistral_tokenizer import (
     MistralTokenizer as MistralTokenizer,
 )
+from keras_hub.src.models.mistral3.mistral3_tokenizer import (
+    Mistral3Tokenizer as Mistral3Tokenizer,
+)
 from keras_hub.src.models.mixtral.mixtral_tokenizer import (
     MixtralTokenizer as MixtralTokenizer,
+)
+from keras_hub.src.models.mobile_bert.mobile_bert_tokenizer import (
+    MobileBertTokenizer as MobileBertTokenizer,
 )
 from keras_hub.src.models.modern_bert.modern_bert_tokenizer import (
     ModernBertTokenizer as ModernBertTokenizer,
 )
 from keras_hub.src.models.moonshine.moonshine_tokenizer import (
     MoonshineTokenizer as MoonshineTokenizer,
+)
+from keras_hub.src.models.mpnet.mpnet_tokenizer import (
+    MPNetTokenizer as MPNetTokenizer,
+)
+from keras_hub.src.models.muse_glimmer.muse_glimmer_tokenizer import (
+    MuseGlimmerTokenizer as MuseGlimmerTokenizer,
+)
+from keras_hub.src.models.openai_privacy_filter.openai_privacy_filter_tokenizer import (
+    OpenAIPrivacyFilterTokenizer as OpenAIPrivacyFilterTokenizer,
 )
 from keras_hub.src.models.opt.opt_tokenizer import OPTTokenizer as OPTTokenizer
 from keras_hub.src.models.pali_gemma.pali_gemma_tokenizer import (
@@ -108,6 +123,12 @@ from keras_hub.src.models.qwen.qwen_tokenizer import (
 from keras_hub.src.models.qwen.qwen_tokenizer import (
     QwenTokenizer as QwenTokenizer,
 )
+from keras_hub.src.models.qwen2_5_vl.qwen2_5_vl_tokenizer import (
+    Qwen2_5VLTokenizer as Qwen2_5VLTokenizer,
+)
+from keras_hub.src.models.qwen2_vl.qwen2_vl_tokenizer import (
+    Qwen2VLTokenizer as Qwen2VLTokenizer,
+)
 from keras_hub.src.models.qwen3.qwen3_tokenizer import (
     Qwen3Tokenizer as Qwen3Tokenizer,
 )
@@ -117,8 +138,14 @@ from keras_hub.src.models.qwen3_5.qwen3_5_tokenizer import (
 from keras_hub.src.models.qwen3_5_moe.qwen3_5_moe_tokenizer import (
     Qwen3_5MoeTokenizer as Qwen3_5MoeTokenizer,
 )
+from keras_hub.src.models.qwen3_asr.qwen3_asr_tokenizer import (
+    Qwen3ASRTokenizer as Qwen3ASRTokenizer,
+)
 from keras_hub.src.models.qwen3_moe.qwen3_moe_tokenizer import (
     Qwen3MoeTokenizer as Qwen3MoeTokenizer,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_tokenizer import (
+    Qwen3VLTokenizer as Qwen3VLTokenizer,
 )
 from keras_hub.src.models.qwen_moe.qwen_moe_tokenizer import (
     QwenMoeTokenizer as QwenMoeTokenizer,
@@ -143,6 +170,9 @@ from keras_hub.src.models.smollm3.smollm3_tokenizer import (
 )
 from keras_hub.src.models.smollm3.smollm3_tokenizer import (
     SmolLM3Tokenizer as SmolLMTokenizer,
+)
+from keras_hub.src.models.smolvlm2.smolvlm2_tokenizer import (
+    SmolVLM2Tokenizer as SmolVLM2Tokenizer,
 )
 from keras_hub.src.models.t5.t5_tokenizer import T5Tokenizer as T5Tokenizer
 from keras_hub.src.models.t5gemma.t5gemma_tokenizer import (

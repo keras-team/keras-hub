@@ -63,7 +63,7 @@ class DINOV3Backbone(FeaturePyramidBackbone):
         dtype: string or `keras.mixed_precision.DTypePolicy`. The dtype to use
             for the models computations and weights. Note that some
             computations, such as softmax and layer normalization will always
-            be done a float32 precision regardless of dtype.
+            be done in float32 precision regardless of dtype.
 
     Example:
     ```python
@@ -232,6 +232,7 @@ class DINOV3Backbone(FeaturePyramidBackbone):
         self.rope_theta = rope_theta
         self.apply_layernorm = apply_layernorm
         self.pyramid_outputs = pyramid_outputs
+        self.data_format = data_format
 
     def get_config(self):
         config = super().get_config()
@@ -258,6 +259,7 @@ class DINOV3Backbone(FeaturePyramidBackbone):
                 "image_shape": self.image_shape,
                 "rope_theta": self.rope_theta,
                 "apply_layernorm": self.apply_layernorm,
+                "data_format": self.data_format,
             }
         )
         return config
