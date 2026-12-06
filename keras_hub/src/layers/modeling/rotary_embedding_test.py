@@ -400,3 +400,18 @@ class RotaryEmbeddingTest(TestCase):
         full = layer(inputs)
         step = layer(inputs[:, -1:], start_index=23)
         self.assertAllClose(step, full[:, -1:], atol=1e-5)
+
+    def test_dynamic_rope_scaling_with_denominator_dim_of_two(self):
+        # `denominator_dim - 2` is zero, so the layer clamps it to 1. The
+        # scaled base must stay finite: 100 * (4 * 24 / 16 - 3) ** 2 = 900.
+        layer = RotaryEmbedding(
+            max_wavelength=100.0,
+            rope_type="dynamic",
+            scaling_factor=4.0,
+            original_max_position_embeddings=16,
+            denominator_dim=2,
+        )
+        self.assertAllClose(
+            layer._get_dynamic_inverse_freq(8, seq_len=24),
+            1.0 / 900.0 ** np.arange(4),
+        )

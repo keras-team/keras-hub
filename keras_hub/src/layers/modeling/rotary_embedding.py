@@ -296,8 +296,10 @@ class RotaryEmbedding(keras.layers.Layer):
             seq_len = original_max
         seq_len = ops.maximum(ops.cast(seq_len, "float32"), original_max)
         factor = ops.cast(self.scaling_factor, "float32")
+        # Clamp `dim - 2` so that a dimension of 2 does not divide by zero.
         base = ops.cast(self.max_wavelength, "float32") * ops.power(
-            factor * seq_len / original_max - (factor - 1), dim / (dim - 2)
+            factor * seq_len / original_max - (factor - 1),
+            dim / ops.maximum(dim - 2.0, 1.0),
         )
         return 1.0 / ops.power(base, idx / dim)
 
