@@ -33,6 +33,7 @@ from keras_hub.src.samplers.top_k_sampler import TopKSampler
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
 from keras_hub.src.utils.tensor_utils import convert_to_numpy
+from keras_hub.src.utils.tensor_utils import tf
 
 # TF32 matmuls on GPU drift by up to 1e-3 between cached and full passes.
 _CACHE_TOL = 5e-3 if running_on_gpu() else 1e-4
@@ -53,8 +54,6 @@ def _full_precision_matmul():
         with jax.default_matmul_precision("highest"):
             yield
     elif backend == "tensorflow":
-        import tensorflow as tf
-
         enabled = tf.config.experimental.tensor_float_32_execution_enabled()
         tf.config.experimental.enable_tensor_float_32_execution(False)
         try:
@@ -274,9 +273,7 @@ class MuseGlimmerCausalLMTest(TestCase, parameterized.TestCase):
             "vision_indices": ops.convert_to_tensor(vision_indices[None, :]),
         }
 
-        output = self.multimodal_causal_lm.generate(
-            inputs, max_length=sequence_length, stop_token_ids=None
-        )
+        output = self.multimodal_causal_lm.generate(inputs, stop_token_ids=None)
         self.assertEqual(ops.shape(output["token_ids"]), (1, sequence_length))
 
     def _multimodal_generate_inputs(
@@ -338,14 +335,14 @@ class MuseGlimmerCausalLMTest(TestCase, parameterized.TestCase):
             int(row_lengths.min()) - 1,
         )
         batch_output = self.multimodal_causal_lm.generate(
-            batch_inputs, max_length=sequence_length, stop_token_ids=None
+            batch_inputs, stop_token_ids=None
         )
         for row, prompt in enumerate(prompts):
             row_inputs = self._multimodal_generate_inputs(
                 [prompt], sequence_length, image_seeds=[row]
             )
             row_output = self.multimodal_causal_lm.generate(
-                row_inputs, max_length=sequence_length, stop_token_ids=None
+                row_inputs, stop_token_ids=None
             )
             self.assertAllEqual(
                 batch_output["token_ids"][row], row_output["token_ids"][0]
@@ -368,9 +365,7 @@ class MuseGlimmerCausalLMTest(TestCase, parameterized.TestCase):
         padding_mask = np.zeros_like(convert_to_numpy(inputs["padding_mask"]))
         padding_mask[:, :prompt_length] = 1
         inputs = {**inputs, "padding_mask": padding_mask}
-        output = self.multimodal_causal_lm.generate(
-            inputs, max_length=sequence_length, stop_token_ids=None
-        )
+        output = self.multimodal_causal_lm.generate(inputs, stop_token_ids=None)
         # The full forward pass sees the image features at every prompt
         # position. Each generated token must follow its last logit.
         generated = ops.convert_to_numpy(output["token_ids"])
@@ -439,12 +434,9 @@ class MuseGlimmerCausalLMTest(TestCase, parameterized.TestCase):
         )
         self.assertLessEqual(max_length - block_size, last_image_position)
         assistant = self._make_multimodal_assistant(block_size)
-        plain = self.multimodal_causal_lm.generate(
-            inputs, max_length=max_length, stop_token_ids=None
-        )
+        plain = self.multimodal_causal_lm.generate(inputs, stop_token_ids=None)
         assisted = self.multimodal_causal_lm.generate(
             inputs,
-            max_length=max_length,
             stop_token_ids=None,
             assistant_model=assistant,
         )
@@ -697,7 +689,7 @@ class MuseGlimmerCausalLMTest(TestCase, parameterized.TestCase):
         for sampler in ("beam", "contrastive"):
             self.multimodal_causal_lm.compile(sampler=sampler)
             output = self.multimodal_causal_lm.generate(
-                inputs, max_length=12, stop_token_ids=None
+                inputs, stop_token_ids=None
             )
             self.assertEqual(ops.shape(output["token_ids"]), (1, 12))
 

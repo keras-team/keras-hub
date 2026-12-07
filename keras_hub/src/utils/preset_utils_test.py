@@ -1,4 +1,5 @@
 import json
+import ntpath
 import os
 from unittest import mock
 
@@ -12,11 +13,15 @@ from keras_hub.src.models.albert.albert_text_classifier import (
 from keras_hub.src.models.bert.bert_backbone import BertBackbone
 from keras_hub.src.models.bert.bert_tokenizer import BertTokenizer
 from keras_hub.src.models.gemma.gemma_backbone import GemmaBackbone
+from keras_hub.src.models.preprocessor import Preprocessor
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.tokenizers.tokenizer import Tokenizer
 from keras_hub.src.utils.keras_utils import sharded_weights_available
 from keras_hub.src.utils.preset_utils import CONFIG_FILE
 from keras_hub.src.utils.preset_utils import get_file
+from keras_hub.src.utils.preset_utils import tf_copy_gfile_to_cache
 from keras_hub.src.utils.preset_utils import upload_preset
+from keras_hub.src.utils.tensor_utils import tf
 
 try:
     from kagglehub.exceptions import KaggleApiHTTPError
@@ -141,6 +146,7 @@ class PresetUtilsTest(TestCase):
             BertBackbone.from_preset(preset_dir)
 
     @pytest.mark.large
+    @pytest.mark.requires_tf
     def test_tf_file_io(self):
         # Load a model from Kaggle to use as a test model.
         preset = "bert_tiny_en_uncased"
@@ -249,3 +255,50 @@ class PresetUtilsTest(TestCase):
         with mock.patch("huggingface_hub.hf_hub_download", side_effect=error):
             with self.assertRaises(FileNotFoundError):
                 get_file("hf://username/bert_base_en", "missing.json")
+
+    @parameterized.product(
+        cls=[Tokenizer, Preprocessor],
+        config_file=[
+            "../outside.json",
+            "/abs/outside.json",
+            "my.tokenizer.json",
+            "tokenizer.JSON",
+        ],
+    )
+    def test_invalid_config_file(self, cls, config_file):
+        pattern = r"\[A-Za-z0-9\]\[A-Za-z0-9_-\]\*\\\.json"
+        with self.assertRaisesRegex(ValueError, pattern):
+            cls(config_file=config_file)
+
+        temp_dir = self.get_temp_dir()
+        preset_dir = os.path.join(temp_dir, "preset")
+        layer = cls()
+        layer.config_file = config_file
+        with self.assertRaisesRegex(ValueError, pattern):
+            layer.save_to_preset(preset_dir)
+        self.assertEqual(os.listdir(temp_dir), ["preset"])
+        self.assertEqual(os.listdir(preset_dir), [])
+
+    def test_custom_config_file(self):
+        tokenizer = Tokenizer(config_file="clip_l_tokenizer.json")
+        self.assertEqual(tokenizer.config_file, "clip_l_tokenizer.json")
+
+    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed")
+    def test_tf_copy_gfile_to_cache_uses_posix_url(self):
+        with (
+            mock.patch.object(tf.io.gfile, "copy") as mock_copy,
+            mock.patch.dict("os.environ", {"KERAS_HOME": "C:\\keras"}),
+            mock.patch("os.access", return_value=True),
+            mock.patch("os.makedirs"),
+            mock.patch("os.path", ntpath),
+            mock.patch("ntpath.exists", return_value=False),
+        ):
+            tf_copy_gfile_to_cache(
+                "gs://bucket/model", "assets/tokenizer/vocabulary.txt"
+            )
+
+        mock_copy.assert_called_once()
+        copy_url = mock_copy.call_args[0][0]
+        self.assertEqual(
+            copy_url, "gs://bucket/model/assets/tokenizer/vocabulary.txt"
+        )

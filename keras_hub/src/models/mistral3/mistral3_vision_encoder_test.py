@@ -1,5 +1,6 @@
 import keras
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.mistral3.mistral3_vision_encoder import (
@@ -33,6 +34,7 @@ from keras_hub.src.models.mistral3.mistral3_vision_encoder import (
     compute_image_placeholder_indices,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class Mistral3VisionEncoderTest(TestCase):
@@ -424,11 +426,9 @@ class Mistral3VisionEncoderTest(TestCase):
         )
         self.assertAllEqual(indices, np.array([[-1]]))
 
+    @pytest.mark.requires_tf
+    @pytest.mark.tf_only
     def test_image_text_embedding_merger_zero_images_with_dynamic_shapes(self):
-        if keras.config.backend() != "tensorflow":
-            self.skipTest("Uses `tf.function` with unknown dimensions.")
-        import tensorflow as tf
-
         @tf.function(
             input_signature=[
                 tf.TensorSpec([None, 5, 3], tf.float32),
