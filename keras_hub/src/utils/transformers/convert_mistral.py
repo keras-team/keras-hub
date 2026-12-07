@@ -89,7 +89,6 @@ def convert_weights(backbone, loader, transformers_config):
     loader.port_weight(
         keras_variable=backbone.token_embedding.embeddings,
         hf_weight_key="model.embed_tokens.weight",
-        hook_fn=lambda hf_tensor, _: hf_tensor,
     )
     loader.port_weight(
         keras_variable=backbone.token_embedding.reverse_embeddings,
@@ -105,12 +104,10 @@ def convert_weights(backbone, loader, transformers_config):
         loader.port_weight(
             keras_variable=decoder_layer._self_attention_layernorm.scale,
             hf_weight_key=f"model.layers.{index}.input_layernorm.weight",
-            hook_fn=lambda hf_tensor, _: hf_tensor,
         )
         loader.port_weight(
             keras_variable=decoder_layer._feedforward_layernorm.scale,
             hf_weight_key=f"model.layers.{index}.post_attention_layernorm.weight",
-            hook_fn=lambda hf_tensor, _: hf_tensor,
         )
 
         # Attention layers
@@ -164,7 +161,6 @@ def convert_weights(backbone, loader, transformers_config):
     loader.port_weight(
         keras_variable=backbone.layer_norm.scale,
         hf_weight_key="model.norm.weight",
-        hook_fn=lambda hf_tensor, _: hf_tensor,
     )
 
 
