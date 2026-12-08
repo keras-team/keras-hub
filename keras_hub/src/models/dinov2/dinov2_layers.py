@@ -113,6 +113,9 @@ class DINOV2Embedding(layers.Layer):
             `(518, 518)`.
         antialias_in_interpolation: bool. Whether to use antialiasing in the
             interpolation of the position embeddings. Defaults to `False`.
+        interpolation_mode: str. The resize method used to interpolate the
+            position embeddings, `"bicubic"` or `"bilinear"`. Defaults to
+            `"bicubic"`.
         data_format: `None` or str. If specified, either `"channels_last"` or
             `"channels_first"`. The ordering of the dimensions in the
             inputs. `"channels_last"` corresponds to inputs with shape
@@ -136,6 +139,7 @@ class DINOV2Embedding(layers.Layer):
         dropout_rate=0.0,
         position_embedding_shape=(518, 518),
         antialias_in_interpolation=False,
+        interpolation_mode="bicubic",
         data_format=None,
         **kwargs,
     ):
@@ -151,6 +155,7 @@ class DINOV2Embedding(layers.Layer):
         self.use_mask_token = bool(use_mask_token)
         self.dropout_rate = float(dropout_rate)
         self.antialias_in_interpolation = bool(antialias_in_interpolation)
+        self.interpolation_mode = interpolation_mode
         self.data_format = standardize_data_format(data_format)
         self.interpolated_num_patches = (
             self.image_shape[0] // self.patch_size
@@ -223,6 +228,7 @@ class DINOV2Embedding(layers.Layer):
                 source_shape=self.position_embedding_shape,
                 target_shape=self.image_shape,
                 antialias=self.antialias_in_interpolation,
+                interpolation=self.interpolation_mode,
             )
         )
 
@@ -273,6 +279,7 @@ class DINOV2Embedding(layers.Layer):
                 "dropout_rate": self.dropout_rate,
                 "position_embedding_shape": self.position_embedding_shape,
                 "antialias_in_interpolation": self.antialias_in_interpolation,
+                "interpolation_mode": self.interpolation_mode,
             }
         )
         return config
@@ -302,6 +309,7 @@ class DINOV2Embedding(layers.Layer):
         source_shape,
         target_shape,
         antialias=False,
+        interpolation="bicubic",
     ):
         """Interpolate position embeddings to match the target image shape.
 
@@ -346,7 +354,7 @@ class DINOV2Embedding(layers.Layer):
         interpolated_patch_position_embeddings = ops.image.resize(
             ops.cast(patch_position_embeddings, "float32"),
             size=(new_height, new_width),
-            interpolation="bicubic",
+            interpolation=interpolation,
             antialias=antialias,
             data_format="channels_last",
         )
@@ -373,12 +381,15 @@ class DINOV2Embedding(layers.Layer):
                 source_shape=self.position_embedding_shape,
                 target_shape=self.image_shape,
                 antialias=self.antialias_in_interpolation,
+                interpolation=self.interpolation_mode,
             )
         )
         diff = ops.sum(
-            ops.subtract(
-                original_interpolated_position_embeddings,
-                self.interpolated_position_embeddings,
+            ops.abs(
+                ops.subtract(
+                    original_interpolated_position_embeddings,
+                    self.interpolated_position_embeddings,
+                )
             )
         )
         return ops.cond(
@@ -394,6 +405,7 @@ class DINOV2Embedding(layers.Layer):
                     source_shape=self.image_shape,
                     target_shape=self.position_embedding_shape,
                     antialias=self.antialias_in_interpolation,
+                    interpolation=self.interpolation_mode,
                 )
             )
         super().save_own_variables(store)
@@ -411,6 +423,7 @@ class DINOV2Embedding(layers.Layer):
                 source_shape=self.position_embedding_shape,
                 target_shape=self.image_shape,
                 antialias=self.antialias_in_interpolation,
+                interpolation=self.interpolation_mode,
             )
         )
 

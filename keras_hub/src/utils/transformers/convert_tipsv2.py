@@ -19,61 +19,114 @@ from keras_hub.src.models.tipsv2.tipsv2_vision_encoder import (
 
 backbone_cls = TIPSv2Backbone
 
-# Vision function name → (embed_dim, depth, num_heads, mlp_ratio)
-_VISION_CONFIGS = {
-    "vit_base": (768, 12, 12, 4.0),
-    "vit_large": (1024, 24, 16, 4.0),
-    "vit_so400m": (1152, 27, 16, 4304 / 1152),
-    "vit_giant2": (1536, 40, 24, 4.0),
+# (hidden_size, num_hidden_layers) → (num_heads, mlp_ratio). HF's
+# `TIPSv2Config` maps the same geometry to its `vit_*` factory
+# (`_VISION_FN_BY_GEOMETRY` in configuration_tips.py); heads and MLP ratio
+# are fixed by that factory and are not stored in config.json.
+_VISION_HEADS_AND_MLP_RATIO = {
+    (768, 12): (12, 4.0),  # vit_base
+    (1024, 24): (16, 4.0),  # vit_large
+    (1152, 27): (16, 4304 / 1152),  # vit_so400m
+    (1536, 40): (24, 4.0),  # vit_giant2
 }
+
+# Defaults HF's `TIPSv2Config.__init__` applies when a key is absent from
+# `vision_config` / `text_config` (configuration_tips.py, revision
+# ed1e4dc6). Mirrored so a converted model is built exactly like the HF
+# reference; there is no other source for an omitted value.
+_HF_VISION_DEFAULTS = {
+    "hidden_size": 768,
+    "num_hidden_layers": 12,
+    "patch_size": 14,
+    "image_size": 448,
+    "use_swiglu_ffn": False,
+    "layerscale_value": 1.0,
+    "num_register_tokens": 1,
+}
+_HF_TEXT_DEFAULTS = {
+    "hidden_size": 768,
+    "intermediate_size": 3072,
+    "num_attention_heads": 12,
+    "num_hidden_layers": 12,
+    "vocab_size": 32000,
+    "max_position_embeddings": 64,
+}
+
+
+def _hf_value(section, defaults, key):
+    """`section[key]`, or HF's own default for `key` when it is absent."""
+    if key in section:
+        return section[key]
+    return defaults[key]
+
+
+def _encoder_kwargs(transformers_config):
+    """Map the nested HF config.json to encoder constructor kwargs."""
+    vision = transformers_config["vision_config"]
+    text = transformers_config["text_config"]
+
+    hidden_size = _hf_value(vision, _HF_VISION_DEFAULTS, "hidden_size")
+    depth = _hf_value(vision, _HF_VISION_DEFAULTS, "num_hidden_layers")
+    if (hidden_size, depth) not in _VISION_HEADS_AND_MLP_RATIO:
+        raise ValueError(
+            "Unsupported TIPSv2 vision geometry: "
+            f"hidden_size={hidden_size}, num_hidden_layers={depth}. "
+            f"Supported: {sorted(_VISION_HEADS_AND_MLP_RATIO)}"
+        )
+    num_heads, mlp_ratio = _VISION_HEADS_AND_MLP_RATIO[(hidden_size, depth)]
+    img_size = _hf_value(vision, _HF_VISION_DEFAULTS, "image_size")
+    use_swiglu = _hf_value(vision, _HF_VISION_DEFAULTS, "use_swiglu_ffn")
+    vision_kwargs = {
+        "patch_size": _hf_value(vision, _HF_VISION_DEFAULTS, "patch_size"),
+        "hidden_dim": hidden_size,
+        "num_layers": depth,
+        "num_heads": num_heads,
+        "mlp_ratio": mlp_ratio,
+        "init_values": _hf_value(
+            vision, _HF_VISION_DEFAULTS, "layerscale_value"
+        ),
+        "num_register_tokens": _hf_value(
+            vision, _HF_VISION_DEFAULTS, "num_register_tokens"
+        ),
+        "ffn_layer": "swiglu" if use_swiglu else "mlp",
+        "image_shape": (img_size, img_size, 3),
+        "position_embedding_shape": (img_size, img_size, 3),
+        # HF builds the vision encoder with `interpolate_antialias=True` and
+        # `interpolate_offset=0.0` (modeling_tips.py), and its
+        # `interpolate_pos_encoding` resizes with `mode="bilinear"`
+        # (image_encoder.py). Neither is in config.json.
+        "antialias_in_interpolation": True,
+        "interpolation_mode": "bilinear",
+    }
+
+    text_hidden = _hf_value(text, _HF_TEXT_DEFAULTS, "hidden_size")
+    text_kwargs = {
+        "vocabulary_size": _hf_value(text, _HF_TEXT_DEFAULTS, "vocab_size"),
+        "embedding_dim": text_hidden,
+        "hidden_dim": text_hidden,
+        "num_layers": _hf_value(text, _HF_TEXT_DEFAULTS, "num_hidden_layers"),
+        "num_heads": _hf_value(text, _HF_TEXT_DEFAULTS, "num_attention_heads"),
+        "intermediate_dim": _hf_value(
+            text, _HF_TEXT_DEFAULTS, "intermediate_size"
+        ),
+        "max_sequence_length": _hf_value(
+            text, _HF_TEXT_DEFAULTS, "max_position_embeddings"
+        ),
+    }
+    # config.json stores the pretrained value as `temperature_init_value`;
+    # HF's `TIPSv2Config` exposes it as `config.temperature` at runtime.
+    temperature = transformers_config["temperature_init_value"]
+    return vision_kwargs, text_kwargs, temperature
 
 
 def convert_backbone_config(transformers_config):
     """Build KerasHub config from the HF config.json."""
-    # Vision architecture params (depth, num_heads, mlp_ratio) are not
-    # stored in config.json — they are implicit in the vision_fn factory
-    # function name, so we need a lookup table.
-    vision_fn = transformers_config["vision_fn"]
-    embed_dim, depth, num_heads, mlp_ratio = _VISION_CONFIGS[vision_fn]
-
-    img_size = transformers_config["img_size"]
-    patch_size = transformers_config["patch_size"]
-    ffn_layer = transformers_config["ffn_layer"]
-    init_values = transformers_config["init_values"]
-    num_register_tokens = transformers_config["num_register_tokens"]
-
-    text_hidden_size = transformers_config["text_hidden_size"]
-    text_mlp_dim = transformers_config["text_mlp_dim"]
-    text_num_heads = transformers_config["text_num_heads"]
-    text_num_layers = transformers_config["text_num_layers"]
-    vocab_size = transformers_config["vocab_size"]
-    max_len = transformers_config["max_len"]
-    temperature = transformers_config["temperature"]
-
-    vision_encoder = TIPSv2VisionEncoder(
-        patch_size=patch_size,
-        hidden_dim=embed_dim,
-        num_layers=depth,
-        num_heads=num_heads,
-        mlp_ratio=mlp_ratio,
-        init_values=init_values,
-        num_register_tokens=num_register_tokens,
-        ffn_layer=ffn_layer,
-        image_shape=(img_size, img_size, 3),
+    vision_kwargs, text_kwargs, temperature = _encoder_kwargs(
+        transformers_config
     )
-    text_encoder = TIPSv2TextEncoder(
-        vocabulary_size=vocab_size,
-        embedding_dim=text_hidden_size,
-        hidden_dim=text_hidden_size,
-        num_layers=text_num_layers,
-        num_heads=text_num_heads,
-        intermediate_dim=text_mlp_dim,
-        max_sequence_length=max_len,
-    )
-
     return {
-        "vision_encoder": vision_encoder,
-        "text_encoder": text_encoder,
+        "vision_encoder": TIPSv2VisionEncoder(**vision_kwargs),
+        "text_encoder": TIPSv2TextEncoder(**text_kwargs),
         "temperature": temperature,
     }
 
@@ -110,14 +163,27 @@ def convert_weights(backbone, loader, transformers_config):
         "vision_encoder.cls_token",
     )
 
-    # Position embeddings.
+    # Position embeddings. The checkpoint table is at `image_shape`, so it
+    # is also the interpolated table the forward pass uses.
+    embeddings = vision.embeddings
+    if embeddings.position_embedding_shape != embeddings.image_shape:
+        raise ValueError(
+            "TIPSv2 conversion expects `position_embedding_shape` to equal "
+            "`image_shape`. Received: position_embedding_shape="
+            f"{embeddings.position_embedding_shape}, "
+            f"image_shape={embeddings.image_shape}"
+        )
     loader.port_weight(
-        vision.embeddings.position_embeddings,
+        embeddings.position_embeddings,
+        "vision_encoder.pos_embed",
+    )
+    loader.port_weight(
+        embeddings.interpolated_position_embeddings,
         "vision_encoder.pos_embed",
     )
 
     # Register tokens.
-    if vision.embeddings.register_tokens is not None:
+    if vision.num_register_tokens > 0:
         loader.port_weight(
             vision.embeddings.register_tokens,
             "vision_encoder.register_tokens",
@@ -125,12 +191,12 @@ def convert_weights(backbone, loader, transformers_config):
 
     # Patch embedding (Conv2D).
     loader.port_weight(
-        vision.embeddings.patch_embedding.projection.kernel,
+        vision.embeddings.patch_embeddings.projection.kernel,
         "vision_encoder.patch_embed.proj.weight",
         hook_fn=lambda x, _: np.transpose(x, (2, 3, 1, 0)),
     )
     loader.port_weight(
-        vision.embeddings.patch_embedding.projection.bias,
+        vision.embeddings.patch_embeddings.projection.bias,
         "vision_encoder.patch_embed.proj.bias",
     )
 
@@ -153,8 +219,7 @@ def convert_weights(backbone, loader, transformers_config):
         port_ln(block.norm2, f"{prefix}.norm2")
 
         # MLP / SwiGLU.
-        ffn_layer = transformers_config.get("ffn_layer", "mlp")
-        if ffn_layer == "swiglu":
+        if vision.ffn_layer == "swiglu":
             port_dense(block.mlp.w12, f"{prefix}.mlp.w12")
             port_dense(block.mlp.w3, f"{prefix}.mlp.w3")
         else:

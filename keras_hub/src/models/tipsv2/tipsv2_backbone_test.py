@@ -97,6 +97,30 @@ class TIPSv2BackboneTest(TestCase):
             np.all(np.isfinite(ops.convert_to_numpy(outputs["text_embedding"])))
         )
 
+    def test_from_config_routes_image_shape(self):
+        backbone = TIPSv2Backbone(**self.init_kwargs)
+        config = backbone.get_config()
+        # `from_preset(..., image_shape=...)` merges `image_shape` into the
+        # top-level config; the shallow merge here shares the nested dicts.
+        resized = TIPSv2Backbone.from_config(
+            {**config, "image_shape": (42, 42, 3)}
+        )
+        self.assertEqual(tuple(resized.vision_encoder.image_shape), (42, 42, 3))
+        outputs = resized(
+            {
+                **self.input_data,
+                "images": np.random.rand(2, 42, 42, 3).astype("float32"),
+            }
+        )
+        self.assertEqual(
+            outputs["vision_patch_embeddings"].shape, (2, 9, self.hidden_dim)
+        )
+        # The caller's config is left untouched.
+        self.assertEqual(
+            tuple(config["vision_encoder"]["config"]["image_shape"]),
+            (self.image_size, self.image_size, 3),
+        )
+
     def test_swiglu_variant(self):
         """Test with SwiGLU FFN (used by g/14 variant)."""
         vision_encoder = TIPSv2VisionEncoder(

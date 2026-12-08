@@ -1,11 +1,15 @@
 """Tests for TIPSv2 layers."""
 
+import math
+
 import numpy as np
 from keras import ops
 
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2LayerScale
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2MLP
-from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2PatchEmbedding
+from keras_hub.src.models.tipsv2.tipsv2_layers import (
+    TIPSv2SinusoidalPositionEmbedding,
+)
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2SwiGLU
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2TextAttention
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2TextBlock
@@ -13,6 +17,7 @@ from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2TextMLP
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2VisionAttention
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2VisionBlock
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.keras_utils import running_on_gpu
 
 
 class TIPSv2LayerScaleTest(TestCase):
@@ -39,33 +44,6 @@ class TIPSv2LayerScaleTest(TestCase):
         config = layer.get_config()
         self.assertEqual(config["dim"], 32)
         self.assertEqual(config["init_values"], 1e-5)
-
-
-class TIPSv2PatchEmbeddingTest(TestCase):
-    def test_output_shape(self):
-        layer = TIPSv2PatchEmbedding(
-            hidden_dim=64, patch_size=14, image_size=28
-        )
-        x = np.random.rand(2, 28, 28, 3).astype("float32")
-        out = layer(x)
-        # 28/14 = 2 patches per side → 4 patches total.
-        self.assertEqual(out.shape, (2, 4, 64))
-
-    def test_different_patch_size(self):
-        layer = TIPSv2PatchEmbedding(hidden_dim=32, patch_size=7, image_size=28)
-        x = np.random.rand(1, 28, 28, 3).astype("float32")
-        out = layer(x)
-        # 28/7 = 4 patches per side → 16 patches total.
-        self.assertEqual(out.shape, (1, 16, 32))
-
-    def test_get_config(self):
-        layer = TIPSv2PatchEmbedding(
-            hidden_dim=64, patch_size=14, image_size=224
-        )
-        config = layer.get_config()
-        self.assertEqual(config["hidden_dim"], 64)
-        self.assertEqual(config["patch_size"], 14)
-        self.assertEqual(config["image_size"], 224)
 
 
 class TIPSv2VisionAttentionTest(TestCase):
@@ -207,6 +185,29 @@ class TIPSv2VisionBlockTest(TestCase):
         self.assertEqual(config["ffn_layer"], "swiglu")
 
 
+class TIPSv2SinusoidalPositionEmbeddingTest(TestCase):
+    def _closed_form(self, seq_len, dim):
+        num_timescales = dim // 2
+        increment = math.log(10000.0) / max(num_timescales - 1, 1)
+        inv_timescales = np.exp(-increment * np.arange(num_timescales))
+        scaled = np.arange(seq_len)[:, None] * inv_timescales[None, :]
+        table = np.concatenate([np.sin(scaled), np.cos(scaled)], axis=-1)
+        if dim % 2:
+            table = np.pad(table, [[0, 0], [0, 1]])
+        return table
+
+    def test_table_values(self):
+        for dim in (6, 7):
+            layer = TIPSv2SinusoidalPositionEmbedding(
+                max_sequence_length=8, embedding_dim=dim
+            )
+            out = ops.convert_to_numpy(layer(np.zeros((2, 5, dim), "float32")))
+            self.assertEqual(out.shape, (2, 5, dim))
+            self.assertAllClose(
+                out[0], self._closed_form(5, dim), atol=1e-5, rtol=0
+            )
+
+
 class TIPSv2TextAttentionTest(TestCase):
     def test_output_shape(self):
         layer = TIPSv2TextAttention(d_model=32, num_heads=4)
@@ -226,6 +227,43 @@ class TIPSv2TextAttentionTest(TestCase):
         out = ops.convert_to_numpy(layer(x, mask))
         # The output should still be finite even with heavy masking.
         self.assertTrue(np.all(np.isfinite(out)))
+
+    def test_fully_masked_row_is_finite(self):
+        layer = TIPSv2TextAttention(d_model=32, num_heads=4)
+        x = np.random.rand(2, 4, 32).astype("float32")
+        mask = np.array([[1, 1, 0, 0], [0, 0, 0, 0]], dtype="float32")
+        out = ops.convert_to_numpy(layer(x, mask))
+        self.assertTrue(np.all(np.isfinite(out)))
+        # The fully masked row does not change the other row.
+        first_row = ops.convert_to_numpy(layer(x[:1], mask[:1]))
+        atol = 1e-3 if running_on_gpu() else 1e-5
+        self.assertAllClose(out[:1], first_row, atol=atol, rtol=0)
+
+    def test_matches_neg_inf_reference(self):
+        d_model, num_heads, seq_len = 32, 4, 5
+        head_dim = d_model // num_heads
+        layer = TIPSv2TextAttention(d_model=d_model, num_heads=num_heads)
+        x = np.random.default_rng(0).standard_normal((2, seq_len, d_model))
+        x = x.astype("float32")
+        mask = np.array([[1, 1, 1, 0, 0], [1, 0, 1, 1, 0]], dtype="float32")
+        out = ops.convert_to_numpy(layer(x, mask))
+
+        w_in = ops.convert_to_numpy(layer.in_proj.kernel)
+        b_in = ops.convert_to_numpy(layer.in_proj.bias)
+        w_out = ops.convert_to_numpy(layer.out_proj.kernel)
+        b_out = ops.convert_to_numpy(layer.out_proj.bias)
+        qkv = (x @ w_in + b_in).reshape(2, seq_len, 3, num_heads, head_dim)
+        q, k, v = qkv.transpose(2, 0, 3, 1, 4)
+        scores = q @ k.transpose(0, 1, 3, 2) * head_dim**-0.5
+        scores = np.where(mask[:, None, None, :] > 0, scores, -np.inf)
+        probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        probs = probs / probs.sum(axis=-1, keepdims=True)
+        heads = (probs @ v).transpose(0, 2, 1, 3).reshape(2, seq_len, d_model)
+        expected = heads @ w_out + b_out
+        # GPU: TF32 matmuls vs the fp64 NumPy reference. A100 worst case over
+        # 25 seeds was 9.2e-4 (TF), so 3e-3 keeps >= 3x headroom.
+        atol = 3e-3 if running_on_gpu() else 1e-5
+        self.assertAllClose(out, expected, atol=atol, rtol=0)
 
     def test_get_config(self):
         layer = TIPSv2TextAttention(d_model=64, num_heads=8)

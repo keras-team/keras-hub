@@ -1,10 +1,12 @@
 import os
 
 import keras
+import numpy as np
 import pytest
 from keras import ops
 
 from keras_hub.src.models.dinov2.dinov2_backbone import DINOV2Backbone
+from keras_hub.src.models.dinov2.dinov2_layers import DINOV2Embedding
 from keras_hub.src.tests.test_case import TestCase
 
 
@@ -85,6 +87,65 @@ class DINOV2BackboneTest(TestCase):
         }
         restored_output = restored_model(input_data)
         self.assertNotEqual(model_output.shape, restored_output.shape)
+
+    def test_position_embedding_interpolation_defaults_to_bicubic(self):
+        # 140px -> 70px resizes a 10x10 grid to 5x5, a downsample where
+        # bicubic and bilinear differ.
+        model = DINOV2Backbone(
+            **{**self.init_kwargs, "position_embedding_shape": (140, 140, 3)}
+        )
+        embeddings = model.embeddings
+        self.assertEqual(embeddings.interpolation_mode, "bicubic")
+        args = (embeddings.position_embeddings, 14, (140, 140), (70, 70))
+        interpolate = DINOV2Embedding._interpolate_position_embeddings
+        bicubic = interpolate(*args, interpolation="bicubic")
+        self.assertAllClose(
+            embeddings.interpolated_position_embeddings, bicubic
+        )
+        # The static helper's default (used by convert_dinov2) is bicubic too.
+        self.assertAllClose(interpolate(*args), bicubic)
+        self.assertNotAllClose(
+            bicubic, interpolate(*args, interpolation="bilinear")
+        )
+
+    def test_position_embedding_finetune_round_trip(self):
+        # Native resolution, so the save-time write-back is an exact copy.
+        init_kwargs = {
+            **self.init_kwargs,
+            "position_embedding_shape": self.init_kwargs["image_shape"],
+        }
+        model = DINOV2Backbone(**init_kwargs)
+        interpolated = model.embeddings.interpolated_position_embeddings
+        rng = np.random.default_rng(0)
+        # Non-uniform, since LayerNorm cancels a constant shift. The positive
+        # update is the case the signed-sum check missed (its signed
+        # difference from the stored table sums below zero); a negative one
+        # was always written back.
+        for sign in (1.0, -1.0):
+            with self.subTest(sign=sign):
+                update = sign * rng.uniform(
+                    0.05, 0.1, size=tuple(interpolated.shape)
+                )
+                update = update.astype("float32")
+                interpolated.assign(ops.convert_to_numpy(interpolated) + update)
+                tuned_table = ops.convert_to_numpy(interpolated)
+                tuned_output = model(self.input_data)
+
+                path = os.path.join(self.get_temp_dir(), "dinov2.weights.h5")
+                model.save_weights(path)
+                reloaded = DINOV2Backbone(**init_kwargs)
+                reloaded.load_weights(path)
+                self.assertAllClose(
+                    reloaded.embeddings.interpolated_position_embeddings,
+                    tuned_table,
+                    atol=1e-6,
+                )
+                self.assertAllClose(
+                    tuned_output,
+                    reloaded(self.input_data),
+                    atol=1e-6,
+                    rtol=1e-6,
+                )
 
     @pytest.mark.kaggle_key_required
     @pytest.mark.extra_large

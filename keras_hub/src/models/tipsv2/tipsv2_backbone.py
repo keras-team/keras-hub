@@ -4,6 +4,8 @@ A dual-encoder contrastive vision-language backbone that combines a
 DINOv2-style ViT vision encoder with a custom text transformer encoder.
 """
 
+import copy
+
 from keras import layers
 
 from keras_hub.src.api_export import keras_hub_export
@@ -25,8 +27,9 @@ class TIPSv2Backbone(Backbone):
     Args:
         vision_encoder: `TIPSv2VisionEncoder`. The vision encoder.
         text_encoder: `TIPSv2TextEncoder`. The text encoder.
-        temperature: float. Learned contrastive temperature. Defaults to
-            `0.01`.
+        temperature: float. Contrastive temperature from the checkpoint
+            config (`temperature_init_value`). Stored for reference; not
+            applied in the forward pass. Defaults to `0.01`.
         dtype: str or Policy. Dtype for computations. Defaults to `None`.
 
     Example:
@@ -165,7 +168,15 @@ class TIPSv2Backbone(Backbone):
 
     @classmethod
     def from_config(cls, config, custom_objects=None):
-        config = config.copy()
+        # Deep copy: the nested encoder configs are shared with the caller
+        # (e.g. the preset loader's cached config).
+        config = copy.deepcopy(config)
+
+        # `from_preset(..., image_shape=...)` puts `image_shape` at the top
+        # level; it belongs to the vision encoder.
+        image_shape = config.pop("image_shape", None)
+        if image_shape is not None:
+            config["vision_encoder"]["config"]["image_shape"] = image_shape
 
         # Propagate dtype to submodels if needed.
         if "dtype" in config and config["dtype"] is not None:

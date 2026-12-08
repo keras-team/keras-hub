@@ -58,67 +58,6 @@ class TIPSv2LayerScale(keras.layers.Layer):
         return config
 
 
-class TIPSv2PatchEmbedding(keras.layers.Layer):
-    """2D image to patch embedding: (B, H, W, C) -> (B, N, D).
-
-    Applies a Conv2D with kernel_size=patch_size and stride=patch_size,
-    then flattens the spatial dimensions.
-
-    Args:
-        hidden_dim: int. Output embedding dimension.
-        patch_size: int. Size of each square patch.
-        image_size: int. Expected input image size (height=width).
-        data_format: str. Data format for the Conv2D layer.
-    """
-
-    def __init__(
-        self,
-        hidden_dim,
-        patch_size,
-        image_size,
-        data_format=None,
-        **kwargs,
-    ):
-        super().__init__(**kwargs)
-        self.hidden_dim = hidden_dim
-        self.patch_size = patch_size
-        self.image_size = image_size
-        self.num_patches = (image_size // patch_size) ** 2
-
-        self.projection = layers.Conv2D(
-            filters=hidden_dim,
-            kernel_size=patch_size,
-            strides=patch_size,
-            padding="valid",
-            data_format=data_format,
-            dtype=self.dtype_policy,
-            name="projection",
-        )
-
-    def build(self, input_shape):
-        self.projection.build(input_shape)
-        self.built = True
-
-    def call(self, x):
-        # x: (B, H, W, C)
-        x = self.projection(x)  # (B, H', W', D)
-        # Flatten spatial dims.
-        shape = ops.shape(x)
-        x = ops.reshape(x, (shape[0], -1, self.hidden_dim))  # (B, N, D)
-        return x
-
-    def get_config(self):
-        config = super().get_config()
-        config.update(
-            {
-                "hidden_dim": self.hidden_dim,
-                "patch_size": self.patch_size,
-                "image_size": self.image_size,
-            }
-        )
-        return config
-
-
 class TIPSv2VisionAttention(keras.layers.Layer):
     """Multi-head attention with fused QKV projection.
 
@@ -479,10 +418,12 @@ class TIPSv2VisionBlock(keras.layers.Layer):
 class TIPSv2SinusoidalPositionEmbedding(keras.layers.Layer):
     """Sinusoidal positional embedding (computed, not learned).
 
-    Generates position embeddings using sin/cos functions with geometric
-    timescale progression, matching the TIPSv2 text encoder reference.
+    Takes an input tensor and returns a position embedding tensor of the
+    same shape, computed using sin/cos functions. This layer broadcasts
+    the embedding to match the input's batch and sequence dimensions.
 
     Args:
+        max_sequence_length: int. Maximum supported sequence length.
         embedding_dim: int. Dimension of the positional embedding.
         min_timescale: int. Minimum timescale. Defaults to `1`.
         max_timescale: int. Maximum timescale. Defaults to `10000`.
@@ -490,17 +431,20 @@ class TIPSv2SinusoidalPositionEmbedding(keras.layers.Layer):
 
     def __init__(
         self,
+        max_sequence_length,
         embedding_dim,
         min_timescale=1,
         max_timescale=10000,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self.max_sequence_length = max_sequence_length
         self.embedding_dim = embedding_dim
         self.min_timescale = min_timescale
         self.max_timescale = max_timescale
 
-    def call(self, seq_length):
+    def build(self, input_shape):
+        # Pre-compute the full position embedding table at build time.
         num_timescales = self.embedding_dim // 2
         log_timescale_increment = math.log(
             float(self.max_timescale) / float(self.min_timescale)
@@ -510,26 +454,56 @@ class TIPSv2SinusoidalPositionEmbedding(keras.layers.Layer):
             ops.cast(ops.arange(num_timescales), "float32")
             * (-log_timescale_increment)
         )
-        # positions: (1, seq_length, 1)
-        position = ops.cast(ops.arange(seq_length), "float32")[None, :, None]
-        # inv_timescales: (1, 1, num_timescales)
-        inv_timescales = inv_timescales[None, None, :]
+        position = ops.cast(ops.arange(self.max_sequence_length), "float32")[
+            :, None
+        ]
+        inv_timescales = inv_timescales[None, :]
 
-        scaled_time = position * inv_timescales  # (1, seq, num_ts)
+        scaled_time = position * inv_timescales  # (max_len, num_ts)
         signal = ops.concatenate(
             [ops.sin(scaled_time), ops.cos(scaled_time)], axis=-1
-        )  # (1, seq, embedding_dim) or (1, seq, embedding_dim-1)
+        )  # (max_len, embedding_dim)
 
         # Pad if embedding_dim is odd.
         if self.embedding_dim % 2 != 0:
-            signal = ops.pad(signal, [[0, 0], [0, 0], [0, 1]])
+            signal = ops.pad(signal, [[0, 0], [0, 1]])
 
-        return signal
+        # Store as non-trainable weight for serialization.
+        self.pos_table = self.add_weight(
+            name="pos_table",
+            shape=(self.max_sequence_length, self.embedding_dim),
+            initializer="zeros",
+            trainable=False,
+        )
+        self.pos_table.assign(signal)
+        self.built = True
+
+    def call(self, inputs):
+        """Return position embeddings matching input sequence length.
+
+        Args:
+            inputs: Tensor of shape (B, seq_len, D).
+
+        Returns:
+            Tensor of shape (B, seq_len, D) with position embeddings.
+        """
+        seq_length = ops.shape(inputs)[-2]
+        # Slice the pre-computed table to match seq_length.
+        # Explicitly convert Variable to tensor for JAX tracing.
+        pos_table = ops.convert_to_tensor(self.pos_table)
+        pos_embed = ops.slice(
+            pos_table, (0, 0), (seq_length, self.embedding_dim)
+        )
+        return ops.broadcast_to(pos_embed, ops.shape(inputs))
+
+    def compute_output_shape(self, input_shape):
+        return input_shape
 
     def get_config(self):
         config = super().get_config()
         config.update(
             {
+                "max_sequence_length": self.max_sequence_length,
                 "embedding_dim": self.embedding_dim,
                 "min_timescale": self.min_timescale,
                 "max_timescale": self.max_timescale,
@@ -602,7 +576,8 @@ class TIPSv2TextAttention(keras.layers.Layer):
     """Multi-head attention for the TIPSv2 text encoder.
 
     Uses a fused in_proj (Q/K/V concatenated) and applies a padding mask.
-    The mask converts padding positions to additive -inf.
+    Padded keys are masked inside `keras.layers.Softmax`, which keeps rows
+    where every key is padded finite.
 
     Args:
         d_model: int. Model dimension.
@@ -630,6 +605,11 @@ class TIPSv2TextAttention(keras.layers.Layer):
             name="out_proj",
         )
         self.out_proj.build(input_shape)
+        self._softmax = keras.layers.Softmax(
+            axis=-1,
+            dtype="float32",
+            name="attention_softmax",
+        )
         self.built = True
 
     def call(self, x, mask):
@@ -651,17 +631,9 @@ class TIPSv2TextAttention(keras.layers.Layer):
         attn = ops.matmul(q, ops.transpose(k, (0, 1, 3, 2)))  # (B,H,S,S)
         attn = attn * self.scale
 
-        # Build additive attention mask from padding mask.
-        # mask: (B, seq) → attn_mask: (B, 1, 1, seq)
-        attn_mask = mask[:, None, None, :]
-        attn_mask = ops.where(
-            attn_mask > 0,
-            ops.zeros_like(attn),
-            ops.full_like(attn, float("-inf")),
-        )
-        attn = attn + attn_mask
-
-        attn = ops.softmax(attn, axis=-1)
+        # Mask padded keys. mask: (B, seq) -> (B, 1, 1, seq).
+        attn = self._softmax(attn, mask=mask[:, None, None, :])
+        attn = ops.cast(attn, self.compute_dtype)
         x = ops.matmul(attn, v)  # (B, H, S, Dh)
         x = ops.transpose(x, (0, 2, 1, 3))  # (B, S, H, Dh)
         x = ops.reshape(x, (b, seq_len, self.d_model))

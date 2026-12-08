@@ -1,9 +1,16 @@
 """Preprocessor for TIPSv2 models."""
 
+import keras
+
 from keras_hub.src.api_export import keras_hub_export
+from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
 from keras_hub.src.models.preprocessor import Preprocessor
 from keras_hub.src.models.tipsv2.tipsv2_backbone import TIPSv2Backbone
+from keras_hub.src.models.tipsv2.tipsv2_image_converter import (
+    TIPSv2ImageConverter,
+)
 from keras_hub.src.models.tipsv2.tipsv2_tokenizer import TIPSv2Tokenizer
+from keras_hub.src.utils.tensor_utils import preprocessing_function
 
 
 @keras_hub_export("keras_hub.models.TIPSv2Preprocessor")
@@ -13,18 +20,19 @@ class TIPSv2Preprocessor(Preprocessor):
     This preprocessing layer provides functionality for preprocessing inputs
     for TIPSv2 models. It handles both image and text preprocessing.
 
-    This layer will tokenize and pad/truncate text inputs, and resize/scale
-    image inputs using the configured image converter.
+    Text is tokenized and padded or truncated to `sequence_length` with pad
+    id `0`. No start or end token is added, matching the TIPSv2 text
+    encoder. Images are resized and rescaled by the image converter.
 
     Args:
         tokenizer: `TIPSv2Tokenizer`. The tokenizer for text inputs.
         image_converter: `TIPSv2ImageConverter`. The image converter for
-            image inputs.
+            image inputs. Defaults to `None`.
         sequence_length: int. Maximum text sequence length. Defaults to
             `64`.
 
     Call arguments:
-        x: dict. Input data containing "images" and/or text fields.
+        x: dict. Input data with an `"images"` key, a `"text"` key, or both.
         y: optional label data.
         sample_weight: optional sample weights.
         sequence_length: optional override for max sequence length.
@@ -43,3 +51,56 @@ class TIPSv2Preprocessor(Preprocessor):
 
     backbone_cls = TIPSv2Backbone
     tokenizer_cls = TIPSv2Tokenizer
+    image_converter_cls = TIPSv2ImageConverter
+
+    def __init__(
+        self,
+        tokenizer,
+        image_converter=None,
+        sequence_length=64,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.tokenizer = tokenizer
+        self.image_converter = image_converter
+        self.sequence_length = sequence_length
+        self.packer = None
+
+    def build(self, input_shape):
+        # Defer packer creation to `build()` so that we can be sure tokenizer
+        # assets have loaded when restoring a saved model.
+        self.packer = StartEndPacker(
+            pad_value=0,
+            sequence_length=self.sequence_length,
+            return_padding_mask=True,
+        )
+        self.built = True
+
+    @preprocessing_function
+    def call(
+        self,
+        x,
+        y=None,
+        sample_weight=None,
+        sequence_length=None,
+    ):
+        sequence_length = sequence_length or self.sequence_length
+        outputs = {}
+        if "text" in x:
+            token_ids, padding_mask = self.packer(
+                self.tokenizer(x["text"]),
+                sequence_length=sequence_length,
+            )
+            outputs["token_ids"] = token_ids
+            outputs["padding_mask"] = padding_mask
+        if "images" in x:
+            images = x["images"]
+            if self.image_converter:
+                images = self.image_converter(images)
+            outputs["images"] = images
+        return keras.utils.pack_x_y_sample_weight(outputs, y, sample_weight)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"sequence_length": self.sequence_length})
+        return config

@@ -5,141 +5,13 @@ aligned with text embeddings. Outputs CLS token, register tokens, and
 per-patch spatial tokens.
 """
 
-import math
-
-import keras
 from keras import layers
-from keras import ops
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.backbone import Backbone
-from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2PatchEmbedding
+from keras_hub.src.models.dinov2.dinov2_layers import DINOV2Embedding
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2VisionBlock
 from keras_hub.src.utils.keras_utils import standardize_data_format
-
-
-class TIPSv2VisionEmbedding(keras.layers.Layer):
-    """Embedding layer for TIPSv2 vision encoder.
-
-    Converts images to patch embeddings, prepends CLS token, adds
-    positional embeddings, and inserts register tokens.
-
-    Args:
-        hidden_dim: int. Token embedding dimension.
-        patch_size: int. Size of each square patch.
-        image_size: int. Expected input image size (height=width).
-        num_register_tokens: int. Number of register tokens.
-        data_format: str. Data format for conv.
-    """
-
-    def __init__(
-        self,
-        hidden_dim,
-        patch_size,
-        image_size,
-        num_register_tokens=1,
-        data_format=None,
-        **kwargs,
-    ):
-        super().__init__(**kwargs)
-        self.hidden_dim = hidden_dim
-        self.patch_size = patch_size
-        self.image_size = image_size
-        self.num_register_tokens = num_register_tokens
-        self.num_patches = (image_size // patch_size) ** 2
-
-        self.patch_embedding = TIPSv2PatchEmbedding(
-            hidden_dim=hidden_dim,
-            patch_size=patch_size,
-            image_size=image_size,
-            data_format=data_format,
-            dtype=self.dtype_policy,
-            name="patch_embedding",
-        )
-
-    def build(self, input_shape):
-        self.cls_token = self.add_weight(
-            name="cls_token",
-            shape=(1, 1, self.hidden_dim),
-            initializer="zeros",
-            trainable=True,
-        )
-        self.position_embeddings = self.add_weight(
-            name="position_embeddings",
-            shape=(1, self.num_patches + 1, self.hidden_dim),
-            initializer=keras.initializers.TruncatedNormal(stddev=0.02),
-            trainable=True,
-        )
-        if self.num_register_tokens > 0:
-            self.register_tokens = self.add_weight(
-                name="register_tokens",
-                shape=(1, self.num_register_tokens, self.hidden_dim),
-                initializer=keras.initializers.TruncatedNormal(stddev=1e-6),
-                trainable=True,
-            )
-        else:
-            self.register_tokens = None
-        self.patch_embedding.build(input_shape)
-        self.built = True
-
-    def _interpolate_pos_encoding(self, x):
-        """Interpolate position embeddings to match actual input."""
-        pos_embed = ops.cast(self.position_embeddings, dtype=x.dtype)
-        cls_pos = pos_embed[:, :1]
-        patch_pos = pos_embed[:, 1:]
-
-        dim = self.hidden_dim
-        w0 = self.image_size // self.patch_size
-        h0 = self.image_size // self.patch_size
-        num_patches_dim = int(math.sqrt(self.num_patches))
-
-        patch_pos = ops.reshape(
-            patch_pos, (1, num_patches_dim, num_patches_dim, dim)
-        )
-        patch_pos = ops.image.resize(
-            patch_pos, size=(h0, w0), interpolation="bilinear"
-        )
-        patch_pos = ops.reshape(patch_pos, (1, -1, dim))
-        return ops.concatenate([cls_pos, patch_pos], axis=1)
-
-    def call(self, inputs):
-        batch_size = ops.shape(inputs)[0]
-
-        # Patch embed.
-        x = self.patch_embedding(inputs)  # (B, N, D)
-
-        # Prepend CLS token.
-        cls_tokens = ops.broadcast_to(
-            self.cls_token, (batch_size, 1, self.hidden_dim)
-        )
-        x = ops.concatenate([cls_tokens, x], axis=1)  # (B, N+1, D)
-
-        # Add position embeddings.
-        x = x + self._interpolate_pos_encoding(x)
-
-        # Insert register tokens after CLS.
-        if self.register_tokens is not None:
-            reg = ops.broadcast_to(
-                self.register_tokens,
-                (batch_size, self.num_register_tokens, self.hidden_dim),
-            )
-            x = ops.concatenate(
-                [x[:, :1], reg, x[:, 1:]], axis=1
-            )  # (B, 1+R+N, D)
-
-        return x
-
-    def get_config(self):
-        config = super().get_config()
-        config.update(
-            {
-                "hidden_dim": self.hidden_dim,
-                "patch_size": self.patch_size,
-                "image_size": self.image_size,
-                "num_register_tokens": self.num_register_tokens,
-            }
-        )
-        return config
 
 
 @keras_hub_export("keras_hub.models.TIPSv2VisionEncoder")
@@ -147,9 +19,13 @@ class TIPSv2VisionEncoder(Backbone):
     """TIPSv2 vision encoder based on DINOv2 ViT architecture.
 
     This encoder processes images through patch embedding, adds positional
-    embeddings (with interpolation support for arbitrary resolutions),
-    prepends a CLS token and register tokens, then applies a stack of
-    transformer blocks. The output provides CLS, register, and patch tokens.
+    embeddings, prepends a CLS token and register tokens, then applies a
+    stack of transformer blocks. The output provides CLS, register, and
+    patch tokens.
+
+    The position embeddings are stored at `position_embedding_shape` and
+    interpolated to `image_shape` when the model is built, so a saved preset
+    can be loaded at a different resolution by passing `image_shape`.
 
     The default constructor gives a fully customizable, randomly initialized
     model. To load preset architectures and weights, use `from_preset`.
@@ -165,8 +41,18 @@ class TIPSv2VisionEncoder(Backbone):
         num_register_tokens: int. Number of register tokens.
             Defaults to `1`.
         ffn_layer: str. FFN type, "mlp" or "swiglu". Defaults to `"mlp"`.
-        image_shape: tuple. Input shape (H, W, C). Defaults to
-            `(448, 448, 3)`.
+        image_shape: tuple. Input shape (H, W, C). Height and width must be
+            equal. Defaults to `(448, 448, 3)`.
+        position_embedding_shape: tuple or `None`. The input shape the
+            position embeddings were trained at, in the same layout as
+            `image_shape`. The embeddings are interpolated from this shape
+            to `image_shape`. Defaults to `None`, which uses `image_shape`.
+        antialias_in_interpolation: bool. Whether to antialias the
+            interpolation of the position embeddings. The reference TIPSv2
+            encoder interpolates with antialiasing. Defaults to `True`.
+        interpolation_mode: str. The resize method used to interpolate the
+            position embeddings, `"bilinear"` or `"bicubic"`. The reference
+            TIPSv2 encoder uses bilinear. Defaults to `"bilinear"`.
         data_format: str. Image data format. Defaults to `None`.
         dtype: str or Policy. Dtype for computations. Defaults to `None`.
 
@@ -198,22 +84,47 @@ class TIPSv2VisionEncoder(Backbone):
         num_register_tokens=1,
         ffn_layer="mlp",
         image_shape=(448, 448, 3),
+        position_embedding_shape=None,
+        antialias_in_interpolation=True,
+        interpolation_mode="bilinear",
         data_format=None,
         dtype=None,
         **kwargs,
     ):
         data_format = standardize_data_format(data_format)
+        image_shape = tuple(image_shape)
+        if position_embedding_shape is None:
+            position_embedding_shape = image_shape
+        position_embedding_shape = tuple(position_embedding_shape)
         if data_format == "channels_last":
-            height = image_shape[0]
+            height, width = image_shape[0], image_shape[1]
+            pos_height, pos_width = (
+                position_embedding_shape[0],
+                position_embedding_shape[1],
+            )
         else:
-            height = image_shape[1]
+            height, width = image_shape[1], image_shape[2]
+            pos_height, pos_width = (
+                position_embedding_shape[1],
+                position_embedding_shape[2],
+            )
+        if height != width:
+            raise ValueError(
+                "`TIPSv2VisionEncoder` expects the height and width to be the "
+                f"same in `image_shape`. Received: image_shape={image_shape}"
+            )
 
         # === Layers ===
-        self.embeddings = TIPSv2VisionEmbedding(
+        self.embeddings = DINOV2Embedding(
             hidden_dim=hidden_dim,
             patch_size=patch_size,
-            image_size=height,
+            image_shape=(height, width),
             num_register_tokens=num_register_tokens,
+            use_mask_token=False,
+            dropout_rate=0.0,
+            position_embedding_shape=(pos_height, pos_width),
+            antialias_in_interpolation=antialias_in_interpolation,
+            interpolation_mode=interpolation_mode,
             data_format=data_format,
             dtype=dtype,
             name="embeddings",
@@ -275,6 +186,9 @@ class TIPSv2VisionEncoder(Backbone):
         self.num_register_tokens = num_register_tokens
         self.ffn_layer = ffn_layer
         self.image_shape = image_shape
+        self.position_embedding_shape = position_embedding_shape
+        self.antialias_in_interpolation = antialias_in_interpolation
+        self.interpolation_mode = interpolation_mode
 
     def get_config(self):
         config = super().get_config()
@@ -289,6 +203,9 @@ class TIPSv2VisionEncoder(Backbone):
                 "num_register_tokens": self.num_register_tokens,
                 "ffn_layer": self.ffn_layer,
                 "image_shape": self.image_shape,
+                "position_embedding_shape": self.position_embedding_shape,
+                "antialias_in_interpolation": self.antialias_in_interpolation,
+                "interpolation_mode": self.interpolation_mode,
             }
         )
         return config

@@ -4,112 +4,15 @@ A transformer text encoder with sinusoidal positional embeddings,
 ReLU-activated masked MLP, and masked global average pooling.
 """
 
-import math
-
-import keras
 from keras import layers
 from keras import ops
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.backbone import Backbone
+from keras_hub.src.models.tipsv2.tipsv2_layers import (
+    TIPSv2SinusoidalPositionEmbedding,
+)
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2TextBlock
-
-
-class TIPSv2SinusoidalPositionEmbedding(keras.layers.Layer):
-    """Sinusoidal positional embedding (computed, not learned).
-
-    Takes an input tensor and returns a position embedding tensor of the
-    same shape, computed using sin/cos functions. This layer broadcasts
-    the embedding to match the input's batch and sequence dimensions.
-
-    Args:
-        max_sequence_length: int. Maximum supported sequence length.
-        embedding_dim: int. Dimension of the positional embedding.
-        min_timescale: int. Minimum timescale. Defaults to `1`.
-        max_timescale: int. Maximum timescale. Defaults to `10000`.
-    """
-
-    def __init__(
-        self,
-        max_sequence_length,
-        embedding_dim,
-        min_timescale=1,
-        max_timescale=10000,
-        **kwargs,
-    ):
-        super().__init__(**kwargs)
-        self.max_sequence_length = max_sequence_length
-        self.embedding_dim = embedding_dim
-        self.min_timescale = min_timescale
-        self.max_timescale = max_timescale
-
-    def build(self, input_shape):
-        # Pre-compute the full position embedding table at build time.
-        num_timescales = self.embedding_dim // 2
-        log_timescale_increment = math.log(
-            float(self.max_timescale) / float(self.min_timescale)
-        ) / max(num_timescales - 1, 1)
-
-        inv_timescales = self.min_timescale * ops.exp(
-            ops.cast(ops.arange(num_timescales), "float32")
-            * (-log_timescale_increment)
-        )
-        position = ops.cast(ops.arange(self.max_sequence_length), "float32")[
-            :, None
-        ]
-        inv_timescales = inv_timescales[None, :]
-
-        scaled_time = position * inv_timescales  # (max_len, num_ts)
-        signal = ops.concatenate(
-            [ops.sin(scaled_time), ops.cos(scaled_time)], axis=-1
-        )  # (max_len, embedding_dim)
-
-        # Pad if embedding_dim is odd.
-        if self.embedding_dim % 2 != 0:
-            signal = ops.pad(signal, [[0, 0], [0, 1]])
-
-        # Store as non-trainable weight for serialization.
-        self.pos_table = self.add_weight(
-            name="pos_table",
-            shape=(self.max_sequence_length, self.embedding_dim),
-            initializer="zeros",
-            trainable=False,
-        )
-        self.pos_table.assign(signal)
-        self.built = True
-
-    def call(self, inputs):
-        """Return position embeddings matching input sequence length.
-
-        Args:
-            inputs: Tensor of shape (B, seq_len, D).
-
-        Returns:
-            Tensor of shape (B, seq_len, D) with position embeddings.
-        """
-        seq_length = ops.shape(inputs)[-2]
-        # Slice the pre-computed table to match seq_length.
-        # Explicitly convert Variable to tensor for JAX tracing.
-        pos_table = ops.convert_to_tensor(self.pos_table)
-        pos_embed = ops.slice(
-            pos_table, (0, 0), (seq_length, self.embedding_dim)
-        )
-        return ops.broadcast_to(pos_embed, ops.shape(inputs))
-
-    def compute_output_shape(self, input_shape):
-        return input_shape
-
-    def get_config(self):
-        config = super().get_config()
-        config.update(
-            {
-                "max_sequence_length": self.max_sequence_length,
-                "embedding_dim": self.embedding_dim,
-                "min_timescale": self.min_timescale,
-                "max_timescale": self.max_timescale,
-            }
-        )
-        return config
 
 
 @keras_hub_export("keras_hub.models.TIPSv2TextEncoder")
@@ -229,7 +132,7 @@ class TIPSv2TextEncoder(Backbone):
         # Masked global average pooling.
         # Zero out padding positions, sum, divide by valid count.
         x = x * mask[..., None]
-        valid_count = ops.sum(mask, axis=1, keepdims=True) + 1e-8
+        valid_count = ops.maximum(ops.sum(mask, axis=1, keepdims=True), 1.0)
         x = ops.sum(x, axis=1) / valid_count  # (B, D)
 
         super().__init__(

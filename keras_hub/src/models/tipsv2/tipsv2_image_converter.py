@@ -12,7 +12,8 @@ class TIPSv2ImageConverter(ImageConverter):
     Resizes images and scales pixel values to [0, 1].
     Unlike CLIP/SigLIP, TIPSv2 does NOT apply ImageNet normalization.
 
-    The default image size is 448x448 as used in all TIPSv2 variants.
+    Presets set `image_size` to the checkpoint resolution (448x448 for all
+    released TIPSv2 variants).
     """
 
     backbone_cls = TIPSv2Backbone
