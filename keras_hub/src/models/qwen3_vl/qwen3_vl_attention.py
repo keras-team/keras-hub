@@ -274,14 +274,18 @@ class Qwen3VLAttention(keras.layers.Layer):
         rotary_embeddings=None,
         training=None,
     ):
-        output_spec = keras.KerasTensor(
+        output = keras.KerasTensor(
             hidden_states.shape, dtype=self.compute_dtype
         )
-        if cache is not None:
-            return output_spec, keras.KerasTensor(
-                cache.shape, dtype=self.compute_dtype
-            )
-        return output_spec
+        if cache is None:
+            if cache_update_index is not None:
+                raise ValueError(
+                    "`cache_update_index` should not be set if `cache` is "
+                    f"`None`. Received: cache={cache}, "
+                    f"cache_update_index={cache_update_index}"
+                )
+            return output
+        return output, keras.KerasTensor(cache.shape, dtype=self.compute_dtype)
 
     def get_config(self):
         config = super().get_config()

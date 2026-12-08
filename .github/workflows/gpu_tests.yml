@@ -7,6 +7,17 @@ on:
     types: [labeled, synchronize]
   release:
     types: [created]
+  workflow_call:
+    inputs:
+      keras_version:
+        description: 'Keras version to test (keras-stable or keras-nightly)'
+        type: string
+        default: 'keras-stable'
+    secrets:
+      KAGGLE_KEY:
+        required: false
+      KAGGLE_USERNAME:
+        required: false
 
 permissions:
   contents: read
@@ -35,10 +46,12 @@ jobs:
       run: echo "Superseded by ${HEAD_SHA}"
 
   gpu_tests:
-    # Only run on pushes to master, releases or when "run-gpu-tests" is added
+    # Only run on pushes to master, releases, nightly runs, or when "run-gpu-tests" is added
     if: |
       github.event_name == 'push' ||
       github.event_name == 'release' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event.action == 'labeled' && github.event.label.name == 'run-gpu-tests')
 
     strategy:
@@ -55,7 +68,7 @@ jobs:
             version: no-tensorflow
         shard: [1, 2, 3, 4]
 
-    name: GPU tests (${{ matrix.config.backend }}, ${{ matrix.config.version }}, shard ${{ matrix.shard }})
+    name: GPU tests (${{ matrix.config.backend }}, ${{ matrix.config.version }}${{ inputs.keras_version == 'keras-nightly' && ', keras-nightly' || '' }}, shard ${{ matrix.shard }})
     runs-on: linux-x86-g2-32-l4-1gpu
     timeout-minutes: 300
 
@@ -95,6 +108,12 @@ jobs:
         pip install huggingface_hub keras-nightly --no-cache-dir --progress-bar off
         pip install --no-deps -e "." --progress-bar off
         python -c "import importlib.util; from keras_hub.src.utils import tensor_utils; assert importlib.util.find_spec('tensorflow') is None; assert importlib.util.find_spec('tensorflow_text') is None; assert tensor_utils.tf is None; assert tensor_utils.tf_text is None"
+
+    - name: Pin Keras Nightly
+      if: ${{ inputs.keras_version == 'keras-nightly' }}
+      run: |
+        pip uninstall -y keras
+        pip install keras-nightly --no-cache-dir --progress-bar off
 
     - name: Test with pytest
       id: pytest
