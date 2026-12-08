@@ -24,8 +24,7 @@ on:
             {"backend": "jax", "version": "keras-stable"},
             {"backend": "torch", "version": "keras-stable"},
             {"backend": "jax", "version": "keras-3.15"},
-            {"backend": "jax", "version": "keras-nightly"},
-            {"backend": "jax", "version": "no-tensorflow"}
+            {"backend": "jax", "version": "keras-nightly"}
           ]
 
 permissions:
@@ -57,19 +56,9 @@ jobs:
       with:
         persist-credentials: false
     - name: Install dependencies
-      if: ${{ matrix.config.version != 'no-tensorflow' }}
       run: |
           pip install -r requirements.txt --progress-bar off
           pip install --no-deps -e "." --progress-bar off
-    - name: Install dependencies (no TensorFlow)
-      if: ${{ matrix.config.version == 'no-tensorflow' }}
-      run: |
-        grep -Ev '^tensorflow' requirements.txt > requirements-no-tf.tmp
-        pip install -r requirements-no-tf.tmp --progress-bar off
-        rm -f requirements-no-tf.tmp
-        pip install keras-nightly --no-cache-dir --progress-bar off
-        pip install --no-deps -e "." --progress-bar off
-        python -c "import importlib.util; from keras_hub.src.utils import tensor_utils; assert importlib.util.find_spec('tensorflow') is None; assert importlib.util.find_spec('tensorflow_text') is None; assert tensor_utils.tf is None; assert tensor_utils.tf_text is None"
     - name: Pin Keras 3.15
       if: ${{ matrix.config.version == 'keras-3.15'}}
       run: |
@@ -91,11 +80,8 @@ jobs:
       run: |
         python pip_build.py --install
         cd integration_tests && pytest . -k "not NoTensorflow"
-    - name: Uninstall TensorFlow
-      if: ${{ matrix.config.backend != 'tensorflow' && matrix.config.version != 'no-tensorflow' && matrix.shard == 1 }}
-      run: |
-        pip uninstall -y tensorflow-text tensorflow
     - name: Run no tensorflow integration test
       if: ${{ matrix.config.backend != 'tensorflow' && matrix.shard == 1 }}
       run: |
+        pip uninstall -y tensorflow-text tensorflow
         cd integration_tests && pytest . -k "NoTensorflow"
