@@ -15,6 +15,18 @@ on:
         description: 'Timeout in minutes for each test job'
         type: number
         default: 120
+      configs:
+        description: 'JSON array of {backend, version} matrix configs to run'
+        type: string
+        default: >-
+          [
+            {"backend": "tensorflow", "version": "keras-stable"},
+            {"backend": "jax", "version": "keras-stable"},
+            {"backend": "torch", "version": "keras-stable"},
+            {"backend": "jax", "version": "keras-3.15"},
+            {"backend": "jax", "version": "keras-nightly"},
+            {"backend": "jax", "version": "no-tensorflow"}
+          ]
 
 permissions:
   contents: read
@@ -25,19 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config:
-          - backend: tensorflow
-            version: keras-stable
-          - backend: jax
-            version: keras-stable
-          - backend: torch
-            version: keras-stable
-          - backend: jax
-            version: keras-3.14
-          - backend: jax
-            version: keras-nightly
-          - backend: jax
-            version: no-tensorflow
+        config: ${{ fromJSON(inputs.configs) }}
         shard: ${{ fromJSON(inputs.shards) }}
 
     container:
@@ -70,12 +70,11 @@ jobs:
         pip install keras-nightly --no-cache-dir --progress-bar off
         pip install --no-deps -e "." --progress-bar off
         python -c "import importlib.util; from keras_hub.src.utils import tensor_utils; assert importlib.util.find_spec('tensorflow') is None; assert importlib.util.find_spec('tensorflow_text') is None; assert tensor_utils.tf is None; assert tensor_utils.tf_text is None"
-    - name: Pin Keras 3.14
-      if: ${{ matrix.config.version == 'keras-3.14'}}
+    - name: Pin Keras 3.15
+      if: ${{ matrix.config.version == 'keras-3.15'}}
       run: |
-        pip uninstall -y keras jaxlib jax
-        pip install keras==3.14.0 --progress-bar off
-        pip install jax==0.10.0 --progress-bar off
+        pip uninstall -y keras
+        pip install keras==3.15.1 --progress-bar off
     - name: Pin Keras Nightly
       if: ${{ matrix.config.version == 'keras-nightly'}}
       run: |

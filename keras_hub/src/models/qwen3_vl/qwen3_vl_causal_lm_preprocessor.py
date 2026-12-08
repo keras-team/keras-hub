@@ -169,10 +169,11 @@ class Qwen3VLCausalLMPreprocessor(CausalLMPreprocessor):
 
     A prompt marks where each image goes with `<|image_pad|>` and where each
     video goes with `<|video_pad|>`. Media are consumed in the order of the
-    markers. Like the HF processor, each image marker is expanded to one pad
-    token per merged patch, and a video marker is replaced by the blocks
-    below while the `<|vision_start|>` and `<|vision_end|>` that the chat
-    template puts around it are kept. Each video is cut into chunks of
+    markers. Like the HF processor (`transformers >= 5.25.0`), each image
+    marker is expanded to one pad token per merged patch, and a video marker
+    (including the `<|vision_start|><|video_pad|><|vision_end|>` wrapper that
+    the chat template puts around it) is replaced as a whole by the per-chunk
+    timestamped vision blocks below. Each video is cut into chunks of
     `temporal_patch_size` frames, and each chunk gets a `<t seconds>` text
     prefix, where `t` is the mean timestamp of the frames in the chunk,
     followed by its own vision start, pad tokens and vision end.
@@ -480,8 +481,11 @@ class Qwen3VLCausalLMPreprocessor(CausalLMPreprocessor):
             prompt order, and the image and per-chunk video grids.
         """
         tok = self.tokenizer
+        wrapped_video = (
+            tok.vision_start_token + tok.video_token + tok.vision_end_token
+        )
         pattern = re.compile(
-            f"(?P<video>{re.escape(tok.video_token)})"
+            f"(?P<video>{re.escape(wrapped_video)}|{re.escape(tok.video_token)})"
             f"|(?P<image>{re.escape(tok.image_token)})"
         )
         merge = self._merge_size
