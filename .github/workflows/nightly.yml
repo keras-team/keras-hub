@@ -22,6 +22,10 @@ jobs:
           {"backend": "torch", "version": "keras-nightly"},
           {"backend": "tensorflow", "version": "keras-nightly"}
         ]
+  tf_free_tests:
+    uses: ./.github/workflows/tf_free_tests.yml # zizmor: ignore[self-repository]
+    with:
+      timeout: 240
   gpu_nightly_tests:
     uses: ./.github/workflows/gpu_tests.yml # zizmor: ignore[self-repository]
     with:
