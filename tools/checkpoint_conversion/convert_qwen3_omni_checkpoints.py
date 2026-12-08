@@ -578,7 +578,7 @@ def _keras_logit_diff(
                 if sel.any():
                     d = diff[sel]
                     sums[split] += float(d.sum())
-                    maxs[split] = max(maxs[split], float(d.max()))
+                    maxs[split] = float(np.maximum(maxs[split], d.max()))
                     counts[split] += int(d.size)
             del chunk, diff
         if n > 0:
@@ -613,10 +613,7 @@ def _compare_modality(keras_model, cache_dir, dtype_str, name, x):
 
     # The sequence length must fit the expanded prompt, the generated
     # tokens and the padding positions the generation-time media shape
-    # bucketing writes to. The cached HF lengths are exactly the expanded
-    # prompt length (token parity) and the generation length, so size
-    # from them with slack instead of a fixed generous budget: every
-    # slack position is one greedy decode step of a very large model.
+    # bucketing writes to.
     hf_generated = arrays.get("generated_ids")
     longest = len(hf_ids)
     if hf_generated is not None:
@@ -653,13 +650,7 @@ def _compare_modality(keras_model, cache_dir, dtype_str, name, x):
         result["token_parity"] = True
 
     # == Logit comparison over the valid positions ==
-    # Following the qwen3_vl validation precedent, the comparison splits
-    # text and vision pad positions: only the text positions and the last
-    # position are gated, the vision positions are reported. HF's own
-    # attention implementations and releases differ at the vision pad
-    # positions by more than any meaningful cross-framework tolerance
-    # (transformers 5.14.1 vs 5.23.0: 3.1e-3 image, 1.3e-1 video), and
-    # the logits at those positions are never consumed for generation.
+    # Following the qwen3_vl validation precedent
     _log_rss(f"{name}: before backbone forward")
     tokenizer = keras_model.preprocessor.tokenizer
     vision_ids = [tokenizer.image_token_id, tokenizer.video_token_id]
@@ -793,16 +784,15 @@ def validate_video_output(keras_model, cache_dir, dtype_str):
     if keras_model.backbone.vision_encoder is None:
         print("\n-> Skipping video validation (no vision encoder).")
         return None
+    meta = {}
+    meta_path = os.path.join(cache_dir, "video.json")
+    if os.path.exists(meta_path):
+        with open(meta_path) as f:
+            meta = json.load(f)
+    if meta.get("skipped"):
+        print("\n-> Skipping video validation (HF forward pass failed).")
+        return None
     if not os.path.exists(os.path.join(cache_dir, "video.npz")):
-        meta_path = os.path.join(cache_dir, "video.json")
-        if os.path.exists(meta_path):
-            with open(meta_path) as f:
-                meta = json.load(f)
-            if meta.get("skipped"):
-                print(
-                    "\n-> Skipping video validation (HF forward pass failed)."
-                )
-                return None
         print("\n-> Skipping video validation (no cached HF output).")
         return None
 
@@ -810,7 +800,6 @@ def validate_video_output(keras_model, cache_dir, dtype_str):
     print("VIDEO VALIDATION")
     print("=" * 50)
 
-    _, meta = _load_arrays(cache_dir, "video")
     frames_dir = os.path.join(cache_dir, "video_frames")
     frame_names = meta.get("frames", [])
     frames = [

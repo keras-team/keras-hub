@@ -14,6 +14,10 @@ EXTRA_SPECIAL_TOKENS = (
     "<|quad_start|>",
     "<|quad_end|>",
     "<|vision_pad|>",
+    "<tts_pad>",
+    "<tts_text_bos>",
+    "<tts_text_eod>",
+    "<tts_text_bos_single>",
 )
 
 

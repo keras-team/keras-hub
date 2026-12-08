@@ -935,19 +935,21 @@ class KerasPresetSaver:
         if hasattr(preprocessor, "config_file"):
             config_file = validate_config_file(preprocessor.config_file)
         self._save_serialized_object(preprocessor, config_file)
-        # Save only the converters/tokenizer that are direct attributes of
-        # the preprocessor. Converters nested inside other converters (e.g.
-        # the image converter a video converter uses internally) are restored
-        # through their parent's config
-        for attr in (
-            "tokenizer",
-            "image_converter",
-            "video_converter",
-            "audio_converter",
-        ):
-            layer = getattr(preprocessor, attr, None)
-            if layer is not None and hasattr(layer, "save_to_preset"):
+        # Save only the outermost savable layers. Nested preprocessors save
+        # their own tokenizers when saved themselves, and converters nested
+        # inside other converters (e.g. the image converter a video
+        # converter uses internally, or the default one every video
+        # converter builds) are restored through their parent's config.
+        covered = set()
+        for layer in preprocessor._flatten_layers(include_self=False):
+            if id(layer) in covered:
+                continue
+            if hasattr(layer, "save_to_preset"):
                 layer.save_to_preset(self.preset_dir)
+                covered.update(
+                    id(nested)
+                    for nested in layer._flatten_layers(include_self=False)
+                )
 
     def _recursive_pop(self, config, key):
         """Remove a key from a nested config object"""

@@ -329,6 +329,20 @@ class Qwen3OmniCausalLMTest(TestCase):
         self.assertEqual(len(batched), 2)
         self.assertEqual(batched[1], alone)
 
+        # Same for audio: the re-fed slots must keep their audio features.
+        audio = (
+            np.random.RandomState(0)
+            .uniform(-1, 1, size=(3200,))
+            .astype("float32")
+        )
+        prompt = "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        alone = causal_lm.generate({"prompts": prompt, "audio": [audio]})
+        batched = causal_lm.generate(
+            {"prompts": [" air", prompt], "audio": [[], [audio]]}
+        )
+        self.assertEqual(len(batched), 2)
+        self.assertEqual(batched[1], alone)
+
     def test_generate_strip_prompt(self):
         causal_lm = Qwen3OmniCausalLM(**self.init_kwargs)
         prompt = " airplane at airport"

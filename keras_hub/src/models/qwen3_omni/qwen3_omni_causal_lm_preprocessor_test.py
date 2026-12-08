@@ -285,7 +285,7 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         positions = keras.ops.convert_to_numpy(x["position_ids"])[0]
         # The default fps is 1.0, so one temporal patch covers
         # `temporal_patch_size / fps = 2` seconds, and the second chunk's
-        # time channel jumps by `2 * position_id_per_seconds = 50`.
+        # time channel jumps by `2 * position_id_per_seconds = 26`.
         self.assertAllEqual(
             positions[:13],
             [
@@ -296,12 +296,12 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
                 [3, 3, 4],
                 [3, 4, 3],
                 [3, 4, 4],
-                [53, 3, 3],
-                [53, 3, 4],
-                [53, 4, 3],
-                [53, 4, 4],
-                [54, 54, 54],
-                [55, 55, 55],
+                [29, 3, 3],
+                [29, 3, 4],
+                [29, 4, 3],
+                [29, 4, 4],
+                [30, 30, 30],
+                [31, 31, 31],
             ],
         )
 
@@ -315,7 +315,7 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         )
         positions = keras.ops.convert_to_numpy(x["position_ids"])[0]
         # At fps 2.0 one temporal patch is 1 second, so the jump is
-        # `1 * position_id_per_seconds = 25` instead of 50.
+        # `1 * position_id_per_seconds = 13` instead of 26.
         self.assertAllEqual(
             positions[3:13],
             [
@@ -323,12 +323,12 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
                 [3, 3, 4],
                 [3, 4, 3],
                 [3, 4, 4],
-                [28, 3, 3],
-                [28, 3, 4],
-                [28, 4, 3],
-                [28, 4, 4],
-                [29, 29, 29],
-                [30, 30, 30],
+                [16, 3, 3],
+                [16, 3, 4],
+                [16, 4, 3],
+                [16, 4, 4],
+                [17, 17, 17],
+                [18, 18, 18],
             ],
         )
         # The token stream does not depend on fps.
@@ -722,17 +722,52 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         import os
         import tempfile
 
+        nested = Qwen2VLImageConverter(
+            patch_size=4,
+            temporal_patch_size=2,
+            merge_size=2,
+            min_pixels=32,
+            max_pixels=1000,
+        )
+        video_converter = Qwen3OmniVideoConverter(
+            image_converter=nested,
+            min_pixels=16,
+            max_pixels=1000,
+        )
+        preprocessor = Qwen3OmniCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=self.image_converter,
+            video_converter=video_converter,
+            audio_converter=self.audio_converter,
+        )
         with tempfile.TemporaryDirectory() as preset_dir:
-            self.preprocessor.save_to_preset(preset_dir)
-            config = json.load(
-                open(os.path.join(preset_dir, "image_converter.json"))
-            )
+            preprocessor.save_to_preset(preset_dir)
+            with open(os.path.join(preset_dir, "image_converter.json")) as f:
+                config = json.load(f)
             self.assertEqual(config["class_name"], "Qwen2VLImageConverter")
             self.assertEqual(config["config"]["min_pixels"], 16)
-            config = json.load(
-                open(os.path.join(preset_dir, "video_converter.json"))
-            )
+            with open(os.path.join(preset_dir, "video_converter.json")) as f:
+                config = json.load(f)
             self.assertEqual(config["class_name"], "Qwen3OmniVideoConverter")
+
+    def test_audio_only_preprocessor(self):
+        # Without vision converters the audio path must not touch vision
+        # geometry, mirroring `_empty_media_inputs`.
+        preprocessor = Qwen3OmniCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            audio_converter=self.audio_converter,
+            sequence_length=64,
+        )
+        sample = {"prompts": [AUDIO_PROMPT], "audio": [[self.audio]]}
+        x = preprocessor.generate_preprocess(sample)
+        self.assertNotIn("pixel_values", x)
+        self.assertNotIn("vision_indices", x)
+        self.assertIn("audio_indices", x)
+        x, y, sample_weight = keras.utils.unpack_x_y_sample_weight(
+            preprocessor(sample)
+        )
+        self.assertNotIn("pixel_values", x)
+        self.assertIn("audio_indices", x)
 
     @pytest.mark.extra_large
     def test_all_presets(self):

@@ -23,6 +23,19 @@ from keras_hub.src.models.qwen3_omni.qwen3_omni_tokenizer import (
 from keras_hub.src.models.qwen3_omni.qwen3_omni_video_converter import (
     Qwen3OmniVideoConverter,
 )
+from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm_preprocessor import (
+    _bucket,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm_preprocessor import _dense
+from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm_preprocessor import (
+    _fps_list,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm_preprocessor import (
+    _is_ragged,
+)
+from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm_preprocessor import (
+    _to_rgb,
+)
 from keras_hub.src.utils.tensor_utils import canonicalize_python_string_inputs
 from keras_hub.src.utils.tensor_utils import (
     convert_preprocessing_outputs_python,
@@ -147,14 +160,6 @@ def _mrope_positions_hf(
     return positions
 
 
-def _is_ragged(x):
-    return tf is not None and isinstance(x, tf.RaggedTensor)
-
-
-def _dense(x):
-    return convert_to_numpy(x.to_tensor() if _is_ragged(x) else x)
-
-
 def _media_list(item, ndim):
     """Normalize the media of one sample to a list of RGB numpy arrays."""
     if item is None:
@@ -170,17 +175,6 @@ def _media_list(item, ndim):
     return [_to_rgb(m, ndim) for m in items]
 
 
-def _to_rgb(array, ndim):
-    """Convert grayscale and RGBA pixels to RGB, as PIL `convert("RGB")`."""
-    if array.ndim == ndim - 1:
-        array = array[..., None]
-    if array.shape[-1] == 1:
-        return np.repeat(array, 3, axis=-1)
-    if array.shape[-1] == 4:
-        return array[..., :3]
-    return array
-
-
 def _audio_list(item):
     """Normalize the audio of one sample to a list of 1-D waveforms."""
     if item is None:
@@ -193,36 +187,6 @@ def _audio_list(item):
     if array.ndim == 1:
         return [array]
     return [row for row in array]
-
-
-def _fps_list(item, count, default):
-    """Normalize the source frame rates of one sample to one per video."""
-    if item is None:
-        return [default] * count
-    if isinstance(item, (list, tuple)):
-        item = [convert_to_numpy(fps).tolist() for fps in item]
-    else:
-        item = convert_to_numpy(item).tolist()
-    if not isinstance(item, list):
-        return [float(item)] * count
-    if len(item) != count:
-        raise ValueError(
-            "`video_fps` must have one entry per video. Received "
-            f"{len(item)} entries for {count} videos."
-        )
-    return [float(f) for f in item]
-
-
-def _bucket(size, unit):
-    """Round `size` up to `unit` times `2**k` or `1.5 * 2**k`."""
-    units = -(-size // unit)
-    if units <= 2:
-        return units * unit
-    power = 2
-    while power * 2 < units:
-        power *= 2
-    bucket = power * 3 // 2 if units <= power * 3 // 2 else power * 2
-    return bucket * unit
 
 
 @keras_hub_export("keras_hub.models.Qwen3OmniCausalLMPreprocessor")
@@ -252,7 +216,7 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
         add_start_token=False,
         add_end_token=True,
         default_video_fps=1.0,
-        position_id_per_seconds=25.0,
+        position_id_per_seconds=13.0,
         **kwargs,
     ):
         super().__init__(
@@ -300,6 +264,9 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
     @property
     def _merge_size(self):
         converter = self.image_converter or self.video_converter
+        if converter is None:
+            # No vision inputs: the merge only scales vision tokens.
+            return 1
         merge = getattr(converter, "spatial_merge_size", None)
         return merge or converter.merge_size
 
@@ -432,7 +399,7 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
         flat = tf.nest.flatten(x)
         lead = [None] * tf.convert_to_tensor(x["prompts"]).shape.rank
         sequence_length = int(sequence_length)
-        size = (self.image_converter or self.video_converter).patch_size
+        converter = self.image_converter or self.video_converter
         mel = (
             self.audio_converter.num_mels
             if self.audio_converter is not None
@@ -442,10 +409,16 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
             "token_ids": ([sequence_length], tf.int32),
             "padding_mask": ([sequence_length], tf.bool),
             "position_ids": ([sequence_length, 3], tf.int32),
-            "pixel_values": ([None, None, size, size, 3], tf.float32),
-            "image_grid_thw": ([None, 3], tf.int32),
-            "vision_indices": ([None], tf.int32),
         }
+        if converter is not None:
+            size = converter.patch_size
+            specs.update(
+                {
+                    "pixel_values": ([None, None, size, size, 3], tf.float32),
+                    "image_grid_thw": ([None, 3], tf.int32),
+                    "vision_indices": ([None], tf.int32),
+                }
+            )
         if self.audio_converter is not None:
             specs.update(
                 {
@@ -677,7 +650,8 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
             [row[:sequence_length] for row in types],
             [row[:sequence_length] for row in padding_mask],
             samples,
-            width=max_clips * rows_per_clip,
+            max_clips,
+            rows_per_clip,
         )
         # == positions ==
         position_ids = []
@@ -701,24 +675,26 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
 
         # == assemble host outputs ==
         converter = self.image_converter or self.video_converter
-        patch_shape = (
-            converter.temporal_patch_size,
-            converter.patch_size,
-            converter.patch_size,
-            3,
-        )
         pieces, grids = [], []
-        for sample in samples:
-            pieces += [
-                convert_to_numpy(p).astype("float32") for p in sample["patches"]
-            ]
-            missing = num_patches - sum(len(p) for p in sample["patches"])
-            if missing:
-                pieces.append(np.zeros((missing,) + patch_shape, "float32"))
-            grids.append(
-                sample["grids"]
-                + [[0, 0, 0]] * (max_items - len(sample["grids"]))
+        if converter is not None:
+            patch_shape = (
+                converter.temporal_patch_size,
+                converter.patch_size,
+                converter.patch_size,
+                3,
             )
+            for sample in samples:
+                pieces += [
+                    convert_to_numpy(p).astype("float32")
+                    for p in sample["patches"]
+                ]
+                missing = num_patches - sum(len(p) for p in sample["patches"])
+                if missing:
+                    pieces.append(np.zeros((missing,) + patch_shape, "float32"))
+                grids.append(
+                    sample["grids"]
+                    + [[0, 0, 0]] * (max_items - len(sample["grids"]))
+                )
         mel = (
             self.audio_converter.num_mels
             if self.audio_converter is not None
@@ -751,17 +727,22 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
             "position_ids": to_tensor(
                 [r[:sequence_length] for r in position_ids], "int32"
             ),
-            "pixel_values": np.reshape(
-                np.concatenate(pieces)
-                if pieces
-                else np.zeros((0,) + patch_shape, "float32"),
-                (batch_size, num_patches) + patch_shape,
-            ),
-            "image_grid_thw": np.reshape(
-                to_tensor(grids, "int32"), (batch_size, max_items, 3)
-            ),
-            "vision_indices": to_tensor(vision_indices, "int32"),
         }
+        if converter is not None:
+            x.update(
+                {
+                    "pixel_values": np.reshape(
+                        np.concatenate(pieces)
+                        if pieces
+                        else np.zeros((0,) + patch_shape, "float32"),
+                        (batch_size, num_patches) + patch_shape,
+                    ),
+                    "image_grid_thw": np.reshape(
+                        to_tensor(grids, "int32"), (batch_size, max_items, 3)
+                    ),
+                    "vision_indices": to_tensor(vision_indices, "int32"),
+                }
+            )
         if self.audio_converter is not None:
             x.update(
                 {
@@ -827,17 +808,19 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
                 indices[b] += [free[i % len(free)] for i in range(missing)]
         return indices
 
-    def _audio_indices(self, types, padding_mask, samples, width):
+    def _audio_indices(
+        self, types, padding_mask, samples, clips_per_sample, rows_per_clip
+    ):
         """Positions for the audio feature rows of each sample.
 
         The rows of every clip are contiguous in the encoder output, with
         the valid rows first. Every clip contributes its audio token
         positions followed by padding positions for the rows its valid
         tokens do not use, so the row order matches the indices.
+        `clips_per_sample` and `rows_per_clip` are the feature layout
+        values, including any generation-time bucketing.
         """
         indices = []
-        clips_per_sample = max([len(s["audio"]) for s in samples] + [0])
-        rows_per_clip = width // clips_per_sample if clips_per_sample else 0
         for b, sample in enumerate(samples):
             runs = []
             for i, kind in enumerate(types[b]):

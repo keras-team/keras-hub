@@ -49,8 +49,10 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
     thinker_config = transformers_config.get("thinker_config", {})
     text_config = thinker_config.get("text_config", transformers_config)
     # transformers 4.x stores `rope_scaling`, 5.x stores `rope_parameters`.
-    rope_params = text_config.get("rope_parameters") or text_config.get(
-        "rope_scaling", {}
+    rope_params = (
+        text_config.get("rope_parameters")
+        or text_config.get("rope_scaling")
+        or {}
     )
     rope_theta = rope_params.get("rope_theta")
     if rope_theta is None:
@@ -667,7 +669,7 @@ def load_video_converter_config(preset, transformers_config):
     image_converter = _build_image_converter(preset, transformers_config)
     try:
         video_cfg = load_json(preset, "video_preprocessor_config.json")
-    except Exception:
+    except FileNotFoundError:
         video_cfg = {}
     return {
         "image_converter": image_converter,
@@ -699,7 +701,7 @@ def load_preprocessor_config(preset, transformers_config):
     thinker_config = transformers_config.get("thinker_config", {})
     return {
         # Position ids scale media time by this factor; the released
-        # checkpoints use 25, but it is a per-checkpoint setting.
+        # checkpoints use 13, but it is a per-checkpoint setting.
         "position_id_per_seconds": float(
             thinker_config.get("position_id_per_seconds", 25.0)
         ),

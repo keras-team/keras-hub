@@ -34,7 +34,8 @@ class Qwen3OmniCausalLM(CausalLM):
         self.preprocessor = preprocessor
         # === Functional model ===
         inputs = backbone.input
-        outputs = backbone(inputs)
+        hidden_states = backbone(inputs)
+        outputs = backbone.token_embedding(hidden_states, reverse=True)
         super().__init__(
             inputs=inputs,
             outputs=outputs,
@@ -42,36 +43,14 @@ class Qwen3OmniCausalLM(CausalLM):
         )
 
     def __call__(self, inputs, *args, **kwargs):
-        if isinstance(inputs, dict):
-            outputs = self.backbone(inputs, *args, **kwargs)
-        else:
-            outputs = self.backbone(
-                self._add_position_ids(inputs), *args, **kwargs
-            )
-        return self.backbone.token_embedding(outputs, reverse=True)
+        return super().__call__(
+            self.backbone._fill_inputs(inputs), *args, **kwargs
+        )
 
     def call(self, inputs, *args, **kwargs):
         # The JAX trainer runs `predict`, `fit` and `evaluate` through
         # `stateless_call`, which skips `__call__`.
-        if isinstance(inputs, dict):
-            outputs = self.backbone.call(inputs, *args, **kwargs)
-        else:
-            outputs = self.backbone.call(
-                self._add_position_ids(inputs), *args, **kwargs
-            )
-        return self.backbone.token_embedding(outputs, reverse=True)
-
-    def compute_loss(self, x, y, y_pred, sample_weight, **kwargs):
-        return super().compute_loss(
-            x, y, y_pred, ops.cast(sample_weight, "int32"), **kwargs
-        )
-
-    @staticmethod
-    def _add_position_ids(inputs):
-        return {
-            "token_ids": inputs["token_ids"],
-            "padding_mask": inputs["padding_mask"],
-        }
+        return super().call(self.backbone._fill_inputs(inputs), *args, **kwargs)
 
     def score(
         self,
