@@ -2,10 +2,10 @@
 # install these; Dependabot proposes the bumps.
 # Library deps.
 dm-tree==0.1.10
-regex==2026.11.30
+regex==2026.12.6
 rich==15.0.0
 kagglehub==1.0.3
-kagglesdk==0.1.38
+kagglesdk==0.1.39
 tokenizers==0.23.3
 sentencepiece==0.2.3
 # Tooling deps.
@@ -25,12 +25,12 @@ rouge-score==0.1.2
 tensorflow-datasets==4.9.10
 safetensors==0.8.0
 pillow==13.0.0
-transformers==5.25.1
+transformers==5.26.0
 # Transitive deps.
 numpy==2.4.6
-huggingface-hub==2.5.0
+huggingface-hub==2.6.0
 protobuf==7.36.2
 absl-py==2.5.1
 ml-dtypes==0.7.0
 optree==0.20.0
-keras==3.15.1
+keras==3.16.0
