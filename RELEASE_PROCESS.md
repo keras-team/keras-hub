@@ -76,8 +76,8 @@ Use the following steps to create an `X.Y.0` release.
 
    Publishing a GitHub release will automatically kick off a PyPI release, as
    configured by [this file](.github/workflows/publish-to-pypi.yml) (which
-   triggers on `release: [published]`, so you can save a draft first and click
-   "Publish release" whenever ready).
+   triggers on `release` with `types: [published]`, so you can save a draft
+   first and click "Publish release" whenever ready).
 
 4. Wait a few minutes until the release appears on pypi, then test out the
    release by running `pip install keras-hub==X.Y.0.dev0`.
@@ -192,8 +192,8 @@ to push certain fixes out to our users.
 
    Publishing a GitHub release will automatically kick off a PyPI release, as
    configured by [this file](.github/workflows/publish-to-pypi.yml) (which
-   triggers on `release: [published]`, so you can save a draft first and click
-   "Publish release" whenever ready).
+   triggers on `release` with `types: [published]`, so you can save a draft
+   first and click "Publish release" whenever ready).
 
 4. Wait a few minutes until the release appears on pypi, then test out the
    release by running `pip install keras-hub==X.Y.Z.dev0`.
