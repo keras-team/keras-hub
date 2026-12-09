@@ -129,3 +129,19 @@ jobs:
         path: .github/test_durations/${{ matrix.backend }}.json
         if-no-files-found: ignore
         retention-days: 14
+
+  tf_free_gpu_tests:
+    # Same triggers as gpu_tests above.
+    if: |
+      github.event_name == 'push' ||
+      github.event_name == 'release' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'run-gpu-tests')
+    uses: ./.github/workflows/tf_free_tests.yml # zizmor: ignore[self-repository]
+    with:
+      device: gpu
+      timeout: 300
+    secrets:
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
