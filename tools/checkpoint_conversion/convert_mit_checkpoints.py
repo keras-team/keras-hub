@@ -103,7 +103,7 @@ def load_hf_model(hf_preset, save_dir):
     """Load the reference model and re-save it as safetensors."""
     print(f"-> Loading {hf_preset} with transformers...")
     hf_model = SegformerForSemanticSegmentation.from_pretrained(
-        hf_preset, dtype=torch.float32
+        hf_preset, torch_dtype=torch.float32
     ).eval()
     hf_model.save_pretrained(save_dir)
     return hf_model
