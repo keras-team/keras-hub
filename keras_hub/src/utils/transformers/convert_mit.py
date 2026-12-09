@@ -169,7 +169,7 @@ def load_image_converter_config(preset, transformers_config):
         return None
     preprocessor_config = load_json(preset, "preprocessor_config.json")
 
-    scale = None
+    scale = 1.0
     offset = None
     rescale_factor = 1.0
     if preprocessor_config.get("do_rescale", True):
