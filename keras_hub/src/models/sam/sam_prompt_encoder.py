@@ -260,25 +260,6 @@ class SAMPromptEncoder(keras.layers.Layer):
             return broadcasted_embed
 
         def _maybe_input_mask_embed():
-            # Keras passes the masks as concrete tensors for both the
-            # true and false functions to build the output shape. So, we
-            # need to handle the case when 0 size masks is passed and
-            # dispatch the call to `_no_mask_embed`. Note that we can't call
-            # the lambda directly since the inputs are bound to different
-            # values when called with concrete values.
-            if masks.shape[1] == 0:
-                return ops.broadcast_to(
-                    ops.reshape(
-                        self.no_mask_embed(ops.arange(1, dtype="int32")),
-                        (1, 1, 1, self.hidden_size),
-                    ),
-                    shape=(
-                        batch_size,
-                        self.image_embedding_size[0],
-                        self.image_embedding_size[1],
-                        self.hidden_size,
-                    ),
-                )
             shape = ops.shape(masks)
             BM, N, height, width, channels = (
                 shape[0],
@@ -291,11 +272,21 @@ class SAMPromptEncoder(keras.layers.Layer):
                 ops.reshape(masks, (BM * N, height, width, channels))
             )
 
-        dense_embeddings = ops.cond(
-            ops.equal(ops.shape(masks)[1], 0),
-            _no_mask_embed,
-            _maybe_input_mask_embed,
-        )
+        # Static mask counts skip `ops.cond`, which Keras 3.16 cannot trace
+        # under `torch.export` (LiteRT export).
+        num_masks = masks.shape[1]
+        if isinstance(num_masks, int):
+            dense_embeddings = (
+                _no_mask_embed()
+                if num_masks == 0
+                else _maybe_input_mask_embed()
+            )
+        else:
+            dense_embeddings = ops.cond(
+                ops.equal(ops.shape(masks)[1], 0),
+                _no_mask_embed,
+                _maybe_input_mask_embed,
+            )
 
         # Compute the dense positional embeddings
         prompt_dense_positional_embeddings = (

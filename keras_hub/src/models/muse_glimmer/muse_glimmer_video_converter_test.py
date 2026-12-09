@@ -1,5 +1,6 @@
 import keras
 import numpy as np
+import pytest
 
 from keras_hub.src.models.muse_glimmer.muse_glimmer_video_converter import (
     MuseGlimmerVideoConverter,
@@ -170,10 +171,8 @@ class MuseGlimmerVideoConverterTest(TestCase):
         self.assertIsNone(_sample_frame_indices(8, 8, 2, 1.0, 1.0))
         self.assertIsNone(_sample_frame_indices(1, 96, 2, 2.0, 24.0))
 
+    @pytest.mark.requires_tf
     def test_sample_frame_indices_tf_match_hf(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
-
         def make_sample(num_frames, fps, source_fps):
             # `tf.function` fixes the arguments when it traces the graph.
             @tf.function(input_signature=[tf.TensorSpec([], tf.int32)])
@@ -246,9 +245,8 @@ class MuseGlimmerVideoConverterTest(TestCase):
         self.assertAllClose(output["patches"][0], [0.0] * 12 + [2.0] * 12)
         self.assertAllClose(output["patches"][-1], [4.0] * 12 + [7.0] * 12)
 
+    @pytest.mark.requires_tf
     def test_call_with_source_fps_in_tf_function(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         converter = self._frame_index_converter()
         video = self._frame_index_video()
 

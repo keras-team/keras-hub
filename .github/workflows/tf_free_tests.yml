@@ -1,0 +1,58 @@
+name: TF-free CPU Tests
+
+on:
+  workflow_call:
+    inputs:
+      timeout:
+        description: 'Timeout in minutes for each test job'
+        type: number
+        default: 120
+
+permissions:
+  contents: read
+
+jobs:
+  tf_free_tests:
+    name: CPU Tests without TensorFlow (jax, keras-nightly, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+
+    container:
+      image: python:3.11-slim
+
+    runs-on: linux-x86-n4-16
+    timeout-minutes: ${{ inputs.timeout }}
+    env:
+      KERAS_BACKEND: jax
+    steps:
+    - name: Install binary dependencies
+      run: |
+        apt-get update
+        apt-get -y install build-essential curl git gnupg
+        git config --global --add safe.directory '*'
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install dependencies without TensorFlow
+      run: |
+        grep -Ev '^tensorflow' requirements.txt > requirements-tf-free.txt
+        pip install -r requirements-tf-free.txt --progress-bar off
+        rm requirements-tf-free.txt
+        pip uninstall -y keras
+        pip install keras-nightly --no-cache-dir --progress-bar off
+        pip install --no-deps -e "." --progress-bar off
+    - name: Check that TensorFlow is not installed
+      run: |
+        python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(m) for m in ('tensorflow', 'tensorflow_text')))"
+    - name: Test with pytest
+      env:
+        SHARD: ${{ matrix.shard }}
+      run: |
+        pytest keras_hub/ -n 8 --dist loadfile --durations=50 --splits 4 --group "$SHARD"
+    - name: Run integration tests
+      if: ${{ matrix.shard == 1 }}
+      run: |
+        python pip_build.py --install
+        cd integration_tests && pytest .

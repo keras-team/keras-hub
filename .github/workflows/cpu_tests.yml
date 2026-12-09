@@ -15,6 +15,17 @@ on:
         description: 'Timeout in minutes for each test job'
         type: number
         default: 120
+      configs:
+        description: 'JSON array of {backend, version} matrix configs to run'
+        type: string
+        default: >-
+          [
+            {"backend": "tensorflow", "version": "keras-stable"},
+            {"backend": "jax", "version": "keras-stable"},
+            {"backend": "torch", "version": "keras-stable"},
+            {"backend": "jax", "version": "keras-3.15"},
+            {"backend": "jax", "version": "keras-nightly"}
+          ]
 
 permissions:
   contents: read
@@ -25,17 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config:
-          - backend: tensorflow
-            version: keras-stable
-          - backend: jax
-            version: keras-stable
-          - backend: torch
-            version: keras-stable
-          - backend: jax
-            version: keras-3.14
-          - backend: jax
-            version: keras-nightly
+        config: ${{ fromJSON(inputs.configs) }}
         shard: ${{ fromJSON(inputs.shards) }}
 
     container:
@@ -58,12 +59,11 @@ jobs:
       run: |
           pip install -r requirements.txt --progress-bar off
           pip install --no-deps -e "." --progress-bar off
-    - name: Pin Keras 3.14
-      if: ${{ matrix.config.version == 'keras-3.14'}}
+    - name: Pin Keras 3.15
+      if: ${{ matrix.config.version == 'keras-3.15'}}
       run: |
-        pip uninstall -y keras jaxlib jax
-        pip install keras==3.14.0 --progress-bar off
-        pip install jax==0.10.0 --progress-bar off
+        pip uninstall -y keras
+        pip install keras==3.15.1 --progress-bar off
     - name: Pin Keras Nightly
       if: ${{ matrix.config.version == 'keras-nightly'}}
       run: |

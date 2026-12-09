@@ -123,7 +123,7 @@ class Mistral3CausalLMPreprocessorTest(TestCase):
         self.assertIn("placeholder_indices", outputs)
         self.assertAllEqual(outputs["image_sizes"], [[8, 8]])
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_generate_preprocess_with_images_in_tf_function(self):
         preprocessor = Mistral3CausalLMPreprocessor(**self.init_kwargs)
 
@@ -169,7 +169,7 @@ class Mistral3CausalLMPreprocessorTest(TestCase):
         self.assertEqual(len(expected_indices), 4)
         self.assertAllEqual(x_out["placeholder_indices"], [expected_indices])
 
-    @pytest.mark.skipif(tf is None, reason="TensorFlow is not installed.")
+    @pytest.mark.requires_tf
     def test_call_with_images_in_tf_data_matches_python(self):
         preprocessor = Mistral3CausalLMPreprocessor(**self.init_kwargs)
         prompts = ["the [IMG] quick"]

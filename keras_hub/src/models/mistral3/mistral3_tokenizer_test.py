@@ -94,9 +94,8 @@ class Mistral3TokenizerTest(TestCase):
             tokenizer.detokenize(token_ids), ["the tin", "in the"]
         )
 
+    @pytest.mark.requires_tf
     def test_detokenize_in_tf_data(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         tokenizer = Mistral3Tokenizer(**self.init_kwargs)
         dataset = (
             tf.data.Dataset.from_tensor_slices(["the tin", "in the"])

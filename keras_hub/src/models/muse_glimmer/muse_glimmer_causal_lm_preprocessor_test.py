@@ -543,9 +543,8 @@ class MuseGlimmerCausalLMPreprocessorTest(TestCase, parameterized.TestCase):
         x, _, _ = self.preprocessor([" airplane", " airport"])
         self.assertEqual(sorted(x.keys()), ["padding_mask", "token_ids"])
 
+    @pytest.mark.requires_tf
     def test_text_only_tf_data_adds_empty_vision_inputs(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         dataset = tf.data.Dataset.from_tensor_slices(
             [" airplane", " airport"]
         ).batch(2)
@@ -554,9 +553,8 @@ class MuseGlimmerCausalLMPreprocessorTest(TestCase, parameterized.TestCase):
         self.assertEqual(tuple(x["image_grid_thw"].shape), (2, 0, 3))
         self.assertEqual(tuple(x["vision_indices"].shape), (2, 0))
 
+    @pytest.mark.requires_tf
     def test_generate_preprocess_respects_add_start_token_false(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         preprocessor = MuseGlimmerCausalLMPreprocessor(
             tokenizer=self.image_tokenizer,
             sequence_length=8,
@@ -780,9 +778,8 @@ class MuseGlimmerCausalLMPreprocessorTest(TestCase, parameterized.TestCase):
         # The Time text and the prompt stay.
         self.assertEqual(text, "Time: 0.0sTime: 2.0s airplane")
 
+    @pytest.mark.requires_tf
     def test_python_and_tf_data_layouts_match(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         preprocessor = self._layout_preprocessor()
         cases = [
             self._layout_image_inputs(),
@@ -800,9 +797,8 @@ class MuseGlimmerCausalLMPreprocessorTest(TestCase, parameterized.TestCase):
             padding_mask = output["padding_mask"].numpy()[0].astype(bool)
             self.assertEqual(token_ids[padding_mask].tolist(), expected)
 
+    @pytest.mark.requires_tf
     def test_python_and_tf_data_training_layouts_match(self):
-        if tf is None:
-            self.skipTest("TensorFlow is not installed.")
         preprocessor = self._layout_preprocessor()
         video = np.random.randint(0, 255, (1, 1, 4, 16, 16, 3)).astype("uint8")
         inputs = {
