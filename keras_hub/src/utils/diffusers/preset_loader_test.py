@@ -19,6 +19,7 @@ from keras_hub.src.utils.diffusers import convert_flux2
 from keras_hub.src.utils.diffusers.convert_flux2_test import (
     write_tiny_tokenizer,
 )
+from keras_hub.src.utils.diffusers.preset_loader import DiffusersPresetLoader
 from keras_hub.src.utils.diffusers.preset_loader import (
     DiffusersSafetensorLoader,
 )
@@ -299,6 +300,51 @@ class DiffusersPresetLoaderTest(TestCase):
                         load_weights=False,
                         image_shape=(32, 32, 3),
                     )
+                # Loading the missing component directly names it.
+                loader = preset_utils.get_preset_loader(preset_dir)
+                with self.assertRaisesRegex(
+                    ValueError, "has no `text_encoder` component"
+                ):
+                    loader.load_component_config(
+                        "text_encoder", "Qwen3ForCausalLM"
+                    )
+
+    def test_unsupported_text_encoder_is_skipped(self):
+        # `black-forest-labs/FLUX.2-dev` has a Mistral3 text encoder, which
+        # KerasHub cannot load: the backbone loads without it.
+        preset_dir = self.get_temp_dir()
+        write_flux2_repo(
+            preset_dir,
+            {
+                **FLUX2_MODEL_INDEX,
+                "_class_name": "Flux2Pipeline",
+                "text_encoder": [
+                    "transformers",
+                    "Mistral3ForConditionalGeneration",
+                ],
+            },
+        )
+        backbone = Flux2Backbone.from_preset(
+            preset_dir, load_weights=False, image_shape=(32, 32, 3)
+        )
+        self.assertIsNone(backbone.text_encoder)
+        self.assertIsInstance(backbone.vae, Flux2VAE)
+
+    def test_missing_tokenizer_raises_before_loading_the_backbone(self):
+        without_tokenizer = dict(FLUX2_MODEL_INDEX)
+        del without_tokenizer["tokenizer"]
+        preset_dir = self.get_temp_dir()
+        write_flux2_repo(preset_dir, without_tokenizer)
+        with mock.patch.object(
+            DiffusersPresetLoader, "load_backbone"
+        ) as load_backbone:
+            with self.assertRaisesRegex(
+                ValueError, "has no `tokenizer` component"
+            ):
+                Flux2TextToImage.from_preset(
+                    preset_dir, image_shape=(32, 32, 3)
+                )
+        load_backbone.assert_not_called()
 
     def test_wrong_component_class_raises(self):
         preset_dir = self.get_temp_dir()

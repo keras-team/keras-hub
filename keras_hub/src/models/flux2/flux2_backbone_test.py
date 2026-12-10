@@ -1,3 +1,4 @@
+import keras
 import pytest
 from keras import backend
 from keras import ops
@@ -141,6 +142,41 @@ class Flux2BackboneTest(TestCase):
         for model in (restored, restored.text_encoder, restored.vae):
             self.assertEqual(model.dtype_policy.name, "bfloat16")
 
+        # A quantized (`DTypePolicyMap`) dtype is specific to each model:
+        # the backbone's is not passed on to the components ...
+        policy_map = keras.dtype_policies.DTypePolicyMap(
+            default_policy="bfloat16"
+        )
+        restored = Flux2Backbone.from_config({**config, "dtype": policy_map})
+        self.assertIsInstance(
+            restored.dtype_policy, keras.dtype_policies.DTypePolicyMap
+        )
+        for model in (restored.text_encoder, restored.vae):
+            self.assertEqual(model.dtype_policy.name, "float32")
+        # ... and a component's own is not overridden.
+        text_encoder_config = config["text_encoder"]
+        component_map = keras.dtype_policies.DTypePolicyMap(
+            default_policy="float32"
+        )
+        restored = Flux2Backbone.from_config(
+            {
+                **config,
+                "dtype": "bfloat16",
+                "text_encoder": {
+                    **text_encoder_config,
+                    "config": {
+                        **text_encoder_config["config"],
+                        "dtype": keras.dtype_policies.serialize(component_map),
+                    },
+                },
+            }
+        )
+        self.assertIsInstance(
+            restored.text_encoder.dtype_policy,
+            keras.dtype_policies.DTypePolicyMap,
+        )
+        self.assertEqual(restored.vae.dtype_policy.name, "bfloat16")
+
     def test_components_saved_to_preset(self):
         text_encoder, vae = self.make_components()
         backbone = Flux2Backbone(
@@ -158,8 +194,35 @@ class Flux2BackboneTest(TestCase):
         for weight, restored_weight in zip(backbone.weights, restored.weights):
             self.assertAllClose(weight, restored_weight)
 
-    def test_rejects_vae_mismatch(self):
+    def test_bfloat16_components_saved_to_preset(self):
         text_encoder, vae = self.make_components()
+        backbone = Flux2Backbone(
+            **{
+                **self.init_kwargs,
+                "image_shape": (32, 32, 3),
+                "text_encoder": text_encoder,
+                "vae": vae,
+            }
+        )
+        backbone = Flux2Backbone.from_config(
+            {**backbone.get_config(), "dtype": "bfloat16"}
+        )
+        save_dir = self.get_temp_dir()
+        backbone.save_to_preset(save_dir)
+        # Without a `dtype`, all three load in the default policy, as with
+        # `Flux2TextToImage.from_preset()` ...
+        restored = Flux2Backbone.from_preset(save_dir)
+        for model in (restored, restored.text_encoder, restored.vae):
+            self.assertEqual(model.dtype_policy.name, "float32")
+        # ... and with one, all three load in it.
+        restored = Flux2Backbone.from_preset(save_dir, dtype="bfloat16")
+        for model in (restored, restored.text_encoder, restored.vae):
+            self.assertEqual(model.dtype_policy.name, "bfloat16")
+        for weight, restored_weight in zip(backbone.weights, restored.weights):
+            self.assertAllClose(weight, restored_weight)
+
+    def test_rejects_vae_mismatch(self):
+        _, vae = self.make_components()
         with self.assertRaisesRegex(ValueError, "latent channels"):
             Flux2Backbone(
                 **{

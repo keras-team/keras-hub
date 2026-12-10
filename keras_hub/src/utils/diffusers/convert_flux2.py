@@ -28,6 +28,8 @@ from keras_hub.src.utils.preset_utils import get_file
 from keras_hub.src.utils.transformers import convert_qwen3
 
 backbone_cls = Flux2Backbone
+# The only `text_encoder` class `load_components` loads.
+QWEN3_TEXT_ENCODER = "Qwen3ForCausalLM"
 
 
 def convert_backbone_config(hf_config):
@@ -360,7 +362,7 @@ def convert_vae_weights(vae, loader):
 
 def _load_text_encoder(loader, load_weights, dtype):
     """Build the Qwen3 text encoder from the `text_encoder/` folder."""
-    hf_config = loader.load_component_config("text_encoder", "Qwen3ForCausalLM")
+    hf_config = loader.load_component_config("text_encoder", QWEN3_TEXT_ENCODER)
     text_encoder = convert_qwen3.backbone_cls(
         **convert_qwen3.convert_backbone_config(hf_config),
         dtype=dtype,
@@ -392,7 +394,10 @@ def load_components(loader, load_weights, **kwargs):
     Called by `DiffusersPresetLoader.load_backbone`. The text encoder and the
     VAE are built from their folders of the diffusers repo when its
     `model_index.json` lists them, unless they are passed to `from_preset()`.
-    A repo without them gives a transformer-only backbone.
+    A repo without them gives a transformer-only backbone. Only a Qwen3
+    text encoder (as in `Flux2KleinPipeline`) is supported, so a repo with
+    another one, such as the Mistral3 text encoder of `FLUX.2-dev`, loads
+    without it.
 
     Args:
         loader: The `DiffusersPresetLoader` of the repo.
@@ -404,7 +409,10 @@ def load_components(loader, load_weights, **kwargs):
         # `Flux2KleinPipeline` defaults to `is_distilled=False` too.
         "is_distilled": loader.config.get("is_distilled", False),
     }
-    if "text_encoder" not in kwargs and loader.has_component("text_encoder"):
+    if (
+        "text_encoder" not in kwargs
+        and loader.component_class("text_encoder") == QWEN3_TEXT_ENCODER
+    ):
         components["text_encoder"] = _load_text_encoder(
             loader, load_weights, dtype
         )

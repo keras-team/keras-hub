@@ -284,8 +284,8 @@ class DoubleStreamBlockTest(TestCase):
     def test_mlps_use_approximate_gelu(self):
         """The MLPs use `nn.GELU(approximate="tanh")`, not the exact GELU.
 
-        See `ActivationTest`. The block is recomputed with each formulation
-        and must match the tanh approximation only.
+        The block is recomputed with each formulation and must match the
+        tanh approximation only.
         """
         block = self._build_block()
         image, text, modulation, pos = _block_inputs(seed=4)

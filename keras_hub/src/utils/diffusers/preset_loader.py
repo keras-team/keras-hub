@@ -124,6 +124,10 @@ class DiffusersPresetLoader(PresetLoader):
         """Whether `model_index.json` lists the component `name`."""
         return self._component_class(name) is not None
 
+    def component_class(self, name):
+        """The class `model_index.json` lists for `name`, or `None`."""
+        return self._component_class(name)
+
     def _check_component(self, name, expected_class):
         class_name = self._component_class(name)
         if class_name is None:
@@ -194,6 +198,19 @@ class DiffusersPresetLoader(PresetLoader):
         # A task needs at least the tokenizer, so fail before the backbone
         # is loaded (and its weights downloaded) if it cannot be built.
         self._check_converter_has("convert_tokenizer", cls)
+        if (
+            "preprocessor" not in kwargs
+            and cls.preprocessor_cls is not None
+            and not self.has_component("tokenizer")
+        ):
+            raise ValueError(
+                f"Loading a `{cls.__name__}` needs the `tokenizer` of the "
+                f"diffusers pipeline `{self.pipeline_class}`, but its "
+                "`model_index.json` has no `tokenizer` component. Pass a "
+                "`preprocessor` to `from_preset()`, or load the backbone "
+                "only. Received: "
+                f"tokenizer={self.config.get('tokenizer')!r}"
+            )
         return super().load_task(cls, load_weights, load_task_weights, **kwargs)
 
     def load_tokenizer(self, cls, config_file=None, **kwargs):

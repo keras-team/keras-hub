@@ -431,7 +431,10 @@ class Flux2Backbone(Backbone):
             if not isinstance(component, dict):
                 continue
             # `from_preset(..., dtype=...)` only sets the dtype of the
-            # backbone, so pass it on to the components. A quantized
+            # backbone, so pass it on to the components. Without one
+            # (`dtype=None`, as `from_preset()` passes by default), the
+            # backbone uses the default policy, so the components do too,
+            # as with `Flux2TextToImage.from_preset()`. A quantized
             # (`DTypePolicyMap`) dtype is specific to each model, so it is
             # neither passed on nor overridden.
             component = {**component, "config": dict(component["config"])}
@@ -442,9 +445,14 @@ class Flux2Backbone(Backbone):
                 isinstance(component_dtype, dict)
                 and "DTypePolicyMap" in component_dtype.get("class_name", "")
             )
-            if dtype is not None and not is_policy_map:
+            if not is_policy_map:
+                component_policy = (
+                    keras.config.dtype_policy()
+                    if dtype is None
+                    else keras.dtype_policies.get(dtype)
+                )
                 component["config"]["dtype"] = keras.dtype_policies.serialize(
-                    keras.dtype_policies.get(dtype)
+                    component_policy
                 )
             config[key] = layers.deserialize(component)
         return super().from_config(config)

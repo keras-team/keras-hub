@@ -184,10 +184,13 @@ def check_generate(image, reference, dtype):
     return diff.mean() <= IMAGE_TOLERANCE[dtype]
 
 
-def check_saved_preset(image, preset):
+def check_saved_preset(image, preset, dtype):
     """Reload the saved preset and compare its generated image."""
     # Use a path, a bare name would resolve to the registered Kaggle preset.
-    reloaded = Flux2TextToImage.from_preset(os.path.abspath(preset))
+    # Reload in `dtype`, otherwise it would load in the default policy.
+    reloaded = Flux2TextToImage.from_preset(
+        os.path.abspath(preset), dtype=dtype
+    )
     restored = reloaded.generate(PROMPT, num_steps=NUM_STEPS, seed=SEED)
     diff = np.abs(image.astype("int32") - restored.astype("int32")).max()
     print(f"Max abs pixel diff after reload: {diff}")
@@ -242,7 +245,7 @@ def main(_):
     # copy of the weights is in memory at a time.
     keras_model = None
     gc.collect()
-    if not check_saved_preset(image, preset):
+    if not check_saved_preset(image, preset, dtype):
         raise RuntimeError("The saved preset does not reproduce the outputs.")
     print(f"Saved and verified preset: ./{preset}")
 

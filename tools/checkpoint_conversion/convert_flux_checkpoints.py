@@ -176,10 +176,11 @@ def check_outputs(outputs, expected, dtype):
     return passed
 
 
-def check_saved_preset(outputs, inputs, preset):
+def check_saved_preset(outputs, inputs, preset, dtype):
     """Reload the saved preset and compare its outputs."""
     # Use a path, a bare name would resolve to the registered Kaggle preset.
-    reloaded = FluxBackbone.from_preset(os.path.abspath(preset))
+    # Reload in `dtype`, otherwise it would load in the default policy.
+    reloaded = FluxBackbone.from_preset(os.path.abspath(preset), dtype=dtype)
     max_diff = max(
         np.abs(a - b).max()
         for a, b in zip(outputs, keras_outputs(reloaded, inputs))
@@ -231,7 +232,7 @@ def main(_):
     # copy of the weights is in memory at a time.
     backbone = None
     gc.collect()
-    if not check_saved_preset(outputs, inputs, preset):
+    if not check_saved_preset(outputs, inputs, preset, dtype):
         raise RuntimeError("The saved preset does not reproduce the outputs.")
     print(f"Saved and verified preset: ./{preset}")
 

@@ -13,6 +13,7 @@ from keras_hub.src.models.qwen3.qwen3_backbone import Qwen3Backbone
 from keras_hub.src.models.qwen3.qwen3_tokenizer import Qwen3Tokenizer
 from keras_hub.src.models.text_to_image import TextToImage
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.keras_utils import running_on_gpu
 
 SPECIAL_TOKENS = [
     "<|endoftext|>",
@@ -270,7 +271,10 @@ class Flux2TextToImageTest(TestCase):
         expected = np.concatenate(
             [hidden_states[i].numpy() for i in (1, 2)], axis=-1
         )
-        self.assertAllClose(positive, expected, atol=1e-5, rtol=1e-5)
+        # The reference runs on the CPU, while Keras may use reduced precision
+        # matmuls on the GPU (8.6e-6 on an A100 with JAX).
+        tolerance = 1e-4 if running_on_gpu() else 1e-5
+        self.assertAllClose(positive, expected, atol=tolerance, rtol=tolerance)
 
     def test_invalid_arguments(self):
         with self.assertRaisesRegex(ValueError, "guidance embedding"):
