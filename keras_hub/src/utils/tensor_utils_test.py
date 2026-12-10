@@ -775,10 +775,22 @@ class StripToRaggedPythonTest(TestCase):
                 np.array([self.MASK_2D], dtype="bool"),
                 self.IDS_TO_STRIP,
             )
-        with self.assertRaisesRegex(ValueError, "same rank"):
+        with self.assertRaisesRegex(ValueError, "same shape"):
             strip_to_ragged_python(
                 np.array(self.IDS_1D, dtype="int32"),
                 np.array(self.MASK_2D, dtype="bool"),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                np.zeros((2, 5), dtype="int32"),
+                np.ones((2, 4), dtype="bool"),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                np.zeros((2, 5), dtype="int32"),
+                np.ones((2, 1), dtype="bool"),
                 self.IDS_TO_STRIP,
             )
         with self.assertRaises(ValueError):

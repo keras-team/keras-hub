@@ -731,9 +731,9 @@ def strip_to_ragged_python(token_ids, mask, ids_to_strip):
             "`token_ids` must have rank 1 or 2. "
             f"Received shape: {token_ids.shape}"
         )
-    if mask.ndim != token_ids.ndim:
+    if mask.shape != token_ids.shape:
         raise ValueError(
-            "`mask` must have the same rank as `token_ids`. "
+            "`mask` must have the same shape as `token_ids`. "
             f"Received shapes: token_ids={token_ids.shape}, mask={mask.shape}"
         )
 
