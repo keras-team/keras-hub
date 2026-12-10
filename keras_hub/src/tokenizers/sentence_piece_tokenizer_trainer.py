@@ -1,15 +1,12 @@
 import io
 
-from keras_hub.src.utils.tensor_utils import assert_tf_libs_installed
+from keras_hub.src.api_export import keras_hub_export
+from keras_hub.src.utils.tensor_utils import tf
 
 try:
     import sentencepiece as spm
-    import tensorflow as tf
 except ImportError:
     spm = None
-    tf = None
-
-from keras_hub.src.api_export import keras_hub_export
 
 
 @keras_hub_export("keras_hub.tokenizers.compute_sentence_piece_proto")
@@ -79,8 +76,6 @@ def compute_sentence_piece_proto(
     tf.Tensor([ 4  8 12  5  9 14  5  6 13  4  7 10 11  6 13],
     shape=(15,), dtype=int32)
     """
-    assert_tf_libs_installed("compute_sentence_piece_proto")
-
     if spm is None:
         raise ImportError(
             f"{compute_sentence_piece_proto.__name__} requires the "
@@ -88,7 +83,8 @@ def compute_sentence_piece_proto(
             "`pip install sentencepiece`."
         )
 
-    if not isinstance(data, (list, tuple, tf.data.Dataset)):
+    is_dataset = tf is not None and isinstance(data, tf.data.Dataset)
+    if not is_dataset and not isinstance(data, (list, tuple)):
         raise ValueError(
             "The `data` argument must be either `tf.data.Dataset` or "
             "`tuple` or `list`. "
@@ -104,7 +100,7 @@ def compute_sentence_piece_proto(
     model_writer = (
         open(proto_output_file, "wb") if proto_output_file else io.BytesIO()
     )
-    if tf is not None and isinstance(data, tf.data.Dataset):
+    if is_dataset:
         spm.SentencePieceTrainer.train(
             sentence_iterator=data.as_numpy_iterator(),
             model_writer=model_writer,
@@ -118,7 +114,7 @@ def compute_sentence_piece_proto(
         )
     else:
         spm.SentencePieceTrainer.train(
-            input=data,
+            input=list(data),
             model_writer=model_writer,
             vocab_size=vocabulary_size,
             model_type=model_type,
