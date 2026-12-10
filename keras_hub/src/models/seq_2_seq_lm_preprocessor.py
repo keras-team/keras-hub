@@ -5,6 +5,7 @@ from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
 from keras_hub.src.models.preprocessor import Preprocessor
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import strip_to_ragged
+from keras_hub.src.utils.tensor_utils import strip_to_ragged_python
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -206,17 +207,22 @@ class Seq2SeqLMPreprocessor(Preprocessor):
             "decoder_padding_mask": decoder_padding_mask,
         }
 
-    @preprocessing_function
-    def generate_postprocess(
-        self,
-        x,
-    ):
-        """Convert integer token output to strings for generation.
+    def _generate_postprocess_python(self, x):
+        if not self.built:
+            self.build(None)
 
-        This method reverses `generate_preprocess()`, by first removing all
-        padding and start/end tokens, and then converting the integer sequence
-        back to a string.
-        """
+        token_ids, padding_mask = (
+            x["decoder_token_ids"],
+            x["decoder_padding_mask"],
+        )
+        ids_to_strip = getattr(self.tokenizer, "special_token_ids", [])
+        token_ids = strip_to_ragged_python(
+            token_ids, padding_mask, ids_to_strip
+        )
+        return self.tokenizer.detokenize(token_ids)
+
+    @preprocessing_function
+    def _generate_postprocess_tf(self, x):
         if not self.built:
             self.build(None)
 
@@ -227,6 +233,21 @@ class Seq2SeqLMPreprocessor(Preprocessor):
         ids_to_strip = self.tokenizer.special_token_ids
         token_ids = strip_to_ragged(token_ids, padding_mask, ids_to_strip)
         return self.tokenizer.detokenize(token_ids)
+
+    def generate_postprocess(
+        self,
+        x,
+    ):
+        """Convert integer token output to strings for generation.
+
+        This method reverses `generate_preprocess()`, by first removing all
+        padding and start/end tokens, and then converting the integer sequence
+        back to a string.
+        """
+        if self._use_tf_workflow():
+            return self._generate_postprocess_tf(x)
+        else:
+            return self._generate_postprocess_python(x)
 
     @property
     def encoder_sequence_length(self):
