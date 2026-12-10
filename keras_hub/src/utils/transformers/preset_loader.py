@@ -29,6 +29,7 @@ from keras_hub.src.utils.transformers import convert_llama3
 from keras_hub.src.utils.transformers import convert_metaclip_2
 from keras_hub.src.utils.transformers import convert_mistral
 from keras_hub.src.utils.transformers import convert_mistral3
+from keras_hub.src.utils.transformers import convert_mit
 from keras_hub.src.utils.transformers import convert_mixtral
 from keras_hub.src.utils.transformers import convert_mobile_bert
 from keras_hub.src.utils.transformers import convert_modern_bert
@@ -150,6 +151,10 @@ class TransformersPresetLoader(PresetLoader):
             self.converter = convert_qwen3_vl
         elif model_type == "roberta":
             self.converter = convert_roberta
+        elif model_type == "segformer":
+            # Hugging Face stores the MiT encoder of SegFormer as
+            # `model_type="segformer"`.
+            self.converter = convert_mit
         elif model_type == "sam3_video":
             self.converter = convert_sam3
         elif model_type == "xlm-roberta":
