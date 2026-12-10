@@ -16,24 +16,30 @@ from keras_hub.src.models.tipsv2.tipsv2_text_encoder import TIPSv2TextEncoder
 from keras_hub.src.models.tipsv2.tipsv2_vision_encoder import (
     TIPSv2VisionEncoder,
 )
+from keras_hub.src.utils.preset_utils import get_file
 
 backbone_cls = TIPSv2Backbone
 
-# (hidden_size, num_hidden_layers) → (num_heads, mlp_ratio). HF's
-# `TIPSv2Config` maps the same geometry to its `vit_*` factory
-# (`_VISION_FN_BY_GEOMETRY` in configuration_tips.py); heads and MLP ratio
-# are fixed by that factory and are not stored in config.json.
-_VISION_HEADS_AND_MLP_RATIO = {
-    (768, 12): (12, 4.0),  # vit_base
-    (1024, 24): (16, 4.0),  # vit_large
-    (1152, 27): (16, 4304 / 1152),  # vit_so400m
-    (1536, 40): (24, 4.0),  # vit_giant2
+# (hidden_size, num_hidden_layers) → (num_heads, mlp_ratio,
+# num_register_tokens). HF's `TIPSv2Config` maps the same geometry to its
+# `vit_*` factory (`_VISION_FN_BY_GEOMETRY`, configuration_tips.py:6-11), and
+# the factory hard-codes these three (image_encoder.py:948-1002). HF's model
+# never reads `num_attention_heads`, `mlp_ratio` or `num_register_tokens`
+# from config.json (modeling_tips.py:67-75 passes none of them), so neither
+# do we. `qkv_bias`, `layer_norm_eps` and `hidden_act` are likewise fixed
+# by `VisionTransformer` (image_encoder.py:617, 624, 662).
+_VISION_FACTORY = {
+    (768, 12): (12, 4.0, 1),  # vit_base
+    (1024, 24): (16, 4.0, 1),  # vit_large
+    (1152, 27): (16, 4304 / 1152, 1),  # vit_so400m
+    (1536, 40): (24, 4.0, 1),  # vit_giant2
 }
 
 # Defaults HF's `TIPSv2Config.__init__` applies when a key is absent from
-# `vision_config` / `text_config` (configuration_tips.py, revision
+# `vision_config` / `text_config` (configuration_tips.py:29-43, revision
 # ed1e4dc6). Mirrored so a converted model is built exactly like the HF
-# reference; there is no other source for an omitted value.
+# reference; there is no other source for an omitted value. Only keys whose
+# value reaches HF's model are listed.
 _HF_VISION_DEFAULTS = {
     "hidden_size": 768,
     "num_hidden_layers": 12,
@@ -41,7 +47,6 @@ _HF_VISION_DEFAULTS = {
     "image_size": 448,
     "use_swiglu_ffn": False,
     "layerscale_value": 1.0,
-    "num_register_tokens": 1,
 }
 _HF_TEXT_DEFAULTS = {
     "hidden_size": 768,
@@ -67,13 +72,13 @@ def _encoder_kwargs(transformers_config):
 
     hidden_size = _hf_value(vision, _HF_VISION_DEFAULTS, "hidden_size")
     depth = _hf_value(vision, _HF_VISION_DEFAULTS, "num_hidden_layers")
-    if (hidden_size, depth) not in _VISION_HEADS_AND_MLP_RATIO:
+    if (hidden_size, depth) not in _VISION_FACTORY:
         raise ValueError(
             "Unsupported TIPSv2 vision geometry: "
             f"hidden_size={hidden_size}, num_hidden_layers={depth}. "
-            f"Supported: {sorted(_VISION_HEADS_AND_MLP_RATIO)}"
+            f"Supported: {sorted(_VISION_FACTORY)}"
         )
-    num_heads, mlp_ratio = _VISION_HEADS_AND_MLP_RATIO[(hidden_size, depth)]
+    num_heads, mlp_ratio, num_registers = _VISION_FACTORY[(hidden_size, depth)]
     img_size = _hf_value(vision, _HF_VISION_DEFAULTS, "image_size")
     use_swiglu = _hf_value(vision, _HF_VISION_DEFAULTS, "use_swiglu_ffn")
     vision_kwargs = {
@@ -85,20 +90,22 @@ def _encoder_kwargs(transformers_config):
         "init_values": _hf_value(
             vision, _HF_VISION_DEFAULTS, "layerscale_value"
         ),
-        "num_register_tokens": _hf_value(
-            vision, _HF_VISION_DEFAULTS, "num_register_tokens"
-        ),
+        "num_register_tokens": num_registers,
         "ffn_layer": "swiglu" if use_swiglu else "mlp",
         "image_shape": (img_size, img_size, 3),
         "position_embedding_shape": (img_size, img_size, 3),
         # HF builds the vision encoder with `interpolate_antialias=True` and
-        # `interpolate_offset=0.0` (modeling_tips.py), and its
-        # `interpolate_pos_encoding` resizes with `mode="bilinear"`
-        # (image_encoder.py). Neither is in config.json.
+        # `interpolate_offset=0.0` (modeling_tips.py:73-74) and ignores the
+        # config.json keys of the same name; its `interpolate_pos_encoding`
+        # resizes with `mode="bilinear"` (image_encoder.py:776-783).
         "antialias_in_interpolation": True,
         "interpolation_mode": "bilinear",
     }
 
+    # HF's `TextEncoder` takes only these keys (modeling_tips.py:77-85).
+    # `scale_sqrt_depth`, `pad_token_id`, `pooling_epsilon`, `layer_norm_eps`
+    # and `hidden_act` in config.json are not read; HF hard-codes them
+    # (text_encoder.py:296, 47, 245, 168, 174), and so does TIPSv2TextEncoder.
     text_hidden = _hf_value(text, _HF_TEXT_DEFAULTS, "hidden_size")
     text_kwargs = {
         "vocabulary_size": _hf_value(text, _HF_TEXT_DEFAULTS, "vocab_size"),
@@ -109,6 +116,9 @@ def _encoder_kwargs(transformers_config):
         "intermediate_dim": _hf_value(
             text, _HF_TEXT_DEFAULTS, "intermediate_size"
         ),
+        # HF truncates token ids to `max_position_embeddings`
+        # (modeling_tips.py:116) and computes positions per length; the
+        # sinusoidal table here covers the same range.
         "max_sequence_length": _hf_value(
             text, _HF_TEXT_DEFAULTS, "max_position_embeddings"
         ),
@@ -280,3 +290,32 @@ def convert_weights(backbone, loader, transformers_config):
 
     # Text final norm.
     port_ln(text.ln_final, "text_encoder.ln_final")
+
+
+def convert_tokenizer(cls, preset, **kwargs):
+    """Load the SentencePiece `tokenizer.model` shipped with the checkpoint.
+
+    `TIPSv2Tokenizer` lowercases and adds no BOS/EOS, as HF's `Tokenizer`
+    does (text_encoder.py:33-40).
+    """
+    return cls(get_file(preset, "tokenizer.model"), **kwargs)
+
+
+def load_image_converter_config(preset, transformers_config):
+    """Image converter kwargs matching HF's reference preprocessing.
+
+    The HF reference resizes straight to the checkpoint resolution with
+    bilinear filtering and scales to `[0, 1]` with no normalization
+    (README `transforms.Resize((448, 448))` + `ToTensor()`, and
+    processor_config.json `resample=2`, `rescale_factor=1/255`,
+    `do_normalize=false`).
+    """
+    vision = transformers_config["vision_config"]
+    size = _hf_value(vision, _HF_VISION_DEFAULTS, "image_size")
+    return {
+        "image_size": (size, size),
+        "scale": 1.0 / 255.0,
+        "crop_to_aspect_ratio": False,
+        "interpolation": "bilinear",
+        "antialias": True,
+    }

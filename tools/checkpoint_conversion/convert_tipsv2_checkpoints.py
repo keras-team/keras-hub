@@ -11,6 +11,7 @@ python tools/checkpoint_conversion/convert_tipsv2_checkpoints.py \
 """
 
 import gc
+import json
 import os
 from io import BytesIO
 
@@ -32,6 +33,7 @@ from keras_hub.src.models.tipsv2.tipsv2_image_converter import (
     TIPSv2ImageConverter,
 )
 from keras_hub.src.models.tipsv2.tipsv2_tokenizer import TIPSv2Tokenizer
+from keras_hub.src.utils.transformers import convert_tipsv2
 
 FLAGS = flags.FLAGS
 
@@ -204,11 +206,13 @@ def main(_):
     hf_params = sum(p.numel() for p in hf_model.parameters())
     print(f"   HF model loaded: {hf_params:,} params")
 
-    # Build image converter using config from the loaded HF model.
+    # Build the image converter exactly as `hf://` loading does, so the
+    # saved preset preprocesses like the HF reference.
     img_size = hf_model.config.img_size
+    with open(hf_hub_download(hf_preset, "config.json")) as f:
+        hf_config = json.load(f)
     image_converter = TIPSv2ImageConverter(
-        image_size=(img_size, img_size),
-        scale=(1.0 / 255.0,),
+        **convert_tipsv2.load_image_converter_config(hf_preset, hf_config)
     )
     print(f"   Image size: {img_size}x{img_size}")
 

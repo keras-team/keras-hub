@@ -236,6 +236,7 @@ class TIPSv2TextAttentionTest(TestCase):
         self.assertTrue(np.all(np.isfinite(out)))
         # The fully masked row does not change the other row.
         first_row = ops.convert_to_numpy(layer(x[:1], mask[:1]))
+        # A100 worst case over 25 seeds: 0 on jax and tf, 1.2e-7 on torch.
         atol = 1e-3 if running_on_gpu() else 1e-5
         self.assertAllClose(out[:1], first_row, atol=atol, rtol=0)
 
@@ -260,8 +261,9 @@ class TIPSv2TextAttentionTest(TestCase):
         probs = probs / probs.sum(axis=-1, keepdims=True)
         heads = (probs @ v).transpose(0, 2, 1, 3).reshape(2, seq_len, d_model)
         expected = heads @ w_out + b_out
-        # GPU: TF32 matmuls vs the fp64 NumPy reference. A100 worst case over
-        # 25 seeds was 9.2e-4 (TF), so 3e-3 keeps >= 3x headroom.
+        # GPU: TF32 matmuls vs the float32 NumPy reference. A100 worst case
+        # over 25 seeds: jax 7.3e-4, tf 9.2e-4, torch 4.8e-7, so 3e-3 keeps
+        # >= 3x headroom.
         atol = 3e-3 if running_on_gpu() else 1e-5
         self.assertAllClose(out, expected, atol=atol, rtol=0)
 

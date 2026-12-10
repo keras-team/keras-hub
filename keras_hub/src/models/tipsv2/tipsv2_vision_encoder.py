@@ -108,11 +108,19 @@ class TIPSv2VisionEncoder(Backbone):
                 position_embedding_shape[1],
                 position_embedding_shape[2],
             )
-        if height != width:
-            raise ValueError(
-                "`TIPSv2VisionEncoder` expects the height and width to be the "
-                f"same in `image_shape`. Received: image_shape={image_shape}"
-            )
+        for name, shape, (rows, cols) in (
+            ("image_shape", image_shape, (height, width)),
+            (
+                "position_embedding_shape",
+                position_embedding_shape,
+                (pos_height, pos_width),
+            ),
+        ):
+            if rows != cols:
+                raise ValueError(
+                    "`TIPSv2VisionEncoder` expects the height and width to be "
+                    f"the same in `{name}`. Received: {name}={shape}"
+                )
 
         # === Layers ===
         self.embeddings = DINOV2Embedding(

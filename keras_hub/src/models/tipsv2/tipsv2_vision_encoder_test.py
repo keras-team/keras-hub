@@ -117,6 +117,7 @@ class TIPSv2VisionEncoderTest(TestCase):
         outputs = restored(self.input_data)
         self.assertEqual(outputs["cls_token"].shape, (2, 1, self.hidden_dim))
 
+    @pytest.mark.large
     def test_position_embedding_interpolation(self):
         encoder = TIPSv2VisionEncoder(**self.init_kwargs)
         outputs = encoder(self.input_data)
@@ -160,7 +161,7 @@ class TIPSv2VisionEncoderTest(TestCase):
             expected_table,
         )
 
-    def test_interpolation_matches_reference(self):
+    def test_interpolation_uses_reference_settings(self):
         # The reference encoder resizes with antialiased bilinear. Downsample
         # (4x4 -> 2x2 grid), where both the mode and antialiasing matter.
         encoder = TIPSv2VisionEncoder(
@@ -219,27 +220,22 @@ class TIPSv2VisionEncoderTest(TestCase):
                 **{**self.init_kwargs, "image_shape": (28, 42, 3)}
             )
 
+    def test_non_square_position_embedding_shape_raises(self):
+        with self.assertRaisesRegex(
+            ValueError, "same in `position_embedding_shape`"
+        ):
+            TIPSv2VisionEncoder(
+                **{**self.init_kwargs, "position_embedding_shape": (28, 42, 3)}
+            )
+
+    def test_unknown_ffn_layer_raises(self):
+        with self.assertRaisesRegex(ValueError, "Received: ffn_layer='SwiGLU'"):
+            TIPSv2VisionEncoder(**{**self.init_kwargs, "ffn_layer": "SwiGLU"})
+
     @pytest.mark.large
     def test_saved_model(self):
         self.run_model_saving_test(
             cls=TIPSv2VisionEncoder,
             init_kwargs=self.init_kwargs,
             input_data=self.input_data,
-        )
-
-    @pytest.mark.kaggle_key_required
-    @pytest.mark.extra_large
-    def test_smallest_preset(self):
-        self.skipTest("Presets are not uploaded yet.")
-        self.run_preset_test(
-            cls=TIPSv2VisionEncoder,
-            preset="tipsv2_b14",
-            input_data={
-                "images": ops.ones((1, 448, 448, 3)),
-            },
-            expected_output_shape={
-                "cls_token": (1, 1, 768),
-                "register_tokens": (1, 1, 768),
-                "patch_tokens": (1, 1024, 768),
-            },
         )

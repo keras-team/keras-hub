@@ -313,6 +313,11 @@ class TIPSv2VisionBlock(keras.layers.Layer):
         ffn_layer="mlp",
         **kwargs,
     ):
+        if ffn_layer not in ("mlp", "swiglu"):
+            raise ValueError(
+                '`ffn_layer` must be "mlp" or "swiglu". '
+                f"Received: ffn_layer={ffn_layer!r}"
+            )
         super().__init__(**kwargs)
         self.dim = dim
         self.num_heads = num_heads

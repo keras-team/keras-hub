@@ -32,7 +32,8 @@ class TIPSv2Preprocessor(Preprocessor):
             `64`.
 
     Call arguments:
-        x: dict. Input data with an `"images"` key, a `"text"` key, or both.
+        x: dict. Input data with a `"prompts"` key, an `"images"` key, or
+            both. Any other input raises a `ValueError`.
         y: optional label data.
         sample_weight: optional sample weights.
         sequence_length: optional override for max sequence length.
@@ -44,7 +45,7 @@ class TIPSv2Preprocessor(Preprocessor):
     )
     preprocessor({
         "images": np.random.rand(1, 448, 448, 3).astype("float32"),
-        "text": ["a photo of a cat"],
+        "prompts": ["a photo of a cat"],
     })
     ```
     """
@@ -84,17 +85,26 @@ class TIPSv2Preprocessor(Preprocessor):
         sample_weight=None,
         sequence_length=None,
     ):
+        if not isinstance(x, dict) or not (
+            set(x) and set(x) <= {"prompts", "images"}
+        ):
+            received = sorted(x) if isinstance(x, dict) else type(x).__name__
+            raise ValueError(
+                "`TIPSv2Preprocessor` expects a dict with a `prompts` key, "
+                f"an `images` key, or both. Received: {received}"
+            )
         sequence_length = sequence_length or self.sequence_length
+        prompts = x.get("prompts")
+        images = x.get("images")
         outputs = {}
-        if "text" in x:
+        if prompts is not None:
             token_ids, padding_mask = self.packer(
-                self.tokenizer(x["text"]),
+                self.tokenizer(prompts),
                 sequence_length=sequence_length,
             )
             outputs["token_ids"] = token_ids
             outputs["padding_mask"] = padding_mask
-        if "images" in x:
-            images = x["images"]
+        if images is not None:
             if self.image_converter:
                 images = self.image_converter(images)
             outputs["images"] = images

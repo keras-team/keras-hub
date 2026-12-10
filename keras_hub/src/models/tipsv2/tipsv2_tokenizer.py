@@ -6,6 +6,7 @@ from keras_hub.src.tokenizers.sentence_piece_tokenizer import (
     SentencePieceTokenizer,
 )
 from keras_hub.src.utils.tensor_utils import canonicalize_python_string_inputs
+from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -51,6 +52,7 @@ class TIPSv2Tokenizer(SentencePieceTokenizer):
         super().__init__(proto=proto, **kwargs)
         self.lowercase = lowercase
 
+    @preprocessing_function
     def _tokenize_tf(self, inputs):
         if self.lowercase:
             inputs = tf.strings.lower(

@@ -1,6 +1,7 @@
 """Tests for TIPSv2 backbone."""
 
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.tipsv2.tipsv2_backbone import TIPSv2Backbone
@@ -141,4 +142,31 @@ class TIPSv2BackboneTest(TestCase):
         outputs = backbone(self.input_data)
         self.assertEqual(
             outputs["vision_cls_embedding"].shape, (2, self.hidden_dim)
+        )
+
+    @pytest.mark.large
+    def test_saved_model(self):
+        self.run_model_saving_test(
+            cls=TIPSv2Backbone,
+            init_kwargs=self.init_kwargs,
+            input_data=self.input_data,
+        )
+
+    @pytest.mark.kaggle_key_required
+    @pytest.mark.extra_large
+    def test_smallest_preset(self):
+        self.skipTest("Presets are not uploaded yet.")
+        self.run_preset_test(
+            cls=TIPSv2Backbone,
+            preset="tipsv2_b14",
+            input_data={
+                "images": np.ones((1, 448, 448, 3), dtype="float32"),
+                "token_ids": np.ones((1, 64), dtype="int32"),
+                "padding_mask": np.ones((1, 64), dtype="int32"),
+            },
+            expected_output_shape={
+                "vision_cls_embedding": (1, 768),
+                "vision_patch_embeddings": (1, 1024, 768),
+                "text_embedding": (1, 768),
+            },
         )

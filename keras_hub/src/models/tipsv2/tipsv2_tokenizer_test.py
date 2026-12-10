@@ -1,9 +1,13 @@
 import os
+from unittest import mock
 
 import pytest
 
 from keras_hub.src.models.tipsv2.tipsv2_tokenizer import TIPSv2Tokenizer
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.tokenizers.sentence_piece_tokenizer import (
+    SentencePieceTokenizer,
+)
 
 
 class TIPSv2TokenizerTest(TestCase):
@@ -37,6 +41,22 @@ class TIPSv2TokenizerTest(TestCase):
                 "the earth is round",
             ],
         )
+
+    def test_lowercase_scalar(self):
+        tokenizer = TIPSv2Tokenizer(**self.init_kwargs)
+        self.assertAllEqual(tokenizer("The QUICK"), [4, 9])
+
+    def test_lowercase_non_ascii(self):
+        # The Python path must lowercase exactly like the reference
+        # tokenizer's `str.lower()`, which differs from `str.casefold()`
+        # and from per-character mappings on this input.
+        tokenizer = TIPSv2Tokenizer(**self.init_kwargs)
+        text = "ΟΔΟΣ İstanbul ẞ"
+        with mock.patch.object(
+            SentencePieceTokenizer, "_tokenize_spm", autospec=True
+        ) as parent:
+            tokenizer._tokenize_spm(text)
+        self.assertEqual(parent.call_args.args[1], text.lower())
 
     def test_skip_lowercase(self):
         tokenizer = TIPSv2Tokenizer(**self.init_kwargs, lowercase=False)

@@ -93,6 +93,8 @@ class TIPSv2TextEncoderTest(TestCase):
         if dtype == "float16":
             atol = 1e-2
         else:
+            # float32 A100 worst case over 25 seeds: 0 on jax and tf, 4.8e-7
+            # on torch.
             atol = 1e-3 if running_on_gpu() else 1e-5
         self.assertAllClose(batched[:1], alone, atol=atol, rtol=0)
 
@@ -128,18 +130,4 @@ class TIPSv2TextEncoderTest(TestCase):
             cls=TIPSv2TextEncoder,
             init_kwargs=self.init_kwargs,
             input_data=self.input_data,
-        )
-
-    @pytest.mark.kaggle_key_required
-    @pytest.mark.extra_large
-    def test_smallest_preset(self):
-        self.skipTest("Presets are not uploaded yet.")
-        self.run_preset_test(
-            cls=TIPSv2TextEncoder,
-            preset="tipsv2_b14",
-            input_data={
-                "token_ids": ops.ones((1, 64), dtype="int32"),
-                "padding_mask": ops.ones((1, 64), dtype="int32"),
-            },
-            expected_output_shape=(1, 768),
         )
