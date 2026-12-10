@@ -398,7 +398,7 @@ def _build_preprocessor_free_inputs(
             np.zeros((batch_size, 0, 1, feat_size), dtype=np.float32)
         )
         keras_hub_inputs["audio_mel_mask"] = ops.convert_to_tensor(
-            np.zeros((batch_size, 0, 0), dtype=bool)
+            np.zeros((batch_size, 0, 1), dtype=bool)
         )
         keras_hub_inputs["audio_indices"] = ops.convert_to_tensor(
             np.zeros((batch_size, 0), dtype=np.int32)
