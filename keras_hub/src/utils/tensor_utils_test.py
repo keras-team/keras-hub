@@ -2,6 +2,7 @@ import grain
 import numpy as np
 import pytest
 from absl.testing import parameterized
+from keras import config
 from keras import ops
 from keras import tree
 
@@ -762,6 +763,33 @@ class StripToRaggedPythonTest(TestCase):
             [],
         )
 
+    def test_non_int32_ndarray_token_ids(self):
+        mask_1d = np.array([True, True, True, True, False], dtype="bool")
+        for ids, expected in (
+            (
+                np.array([0, 2**40, 27, 18, 2], dtype="int64"),
+                [2**40, 27, 18],
+            ),
+            (
+                np.array([0, 2**31 + 5, 27, 18, 2], dtype="uint32"),
+                [2**31 + 5, 27, 18],
+            ),
+            (
+                np.array([0, 3.7, 27, 18, 2], dtype="float32"),
+                [np.float32(3.7).item(), 27.0, 18.0],
+            ),
+        ):
+            self.assertEqual(
+                strip_to_ragged_python(ids, mask_1d, self.IDS_TO_STRIP),
+                expected,
+            )
+            self.assertEqual(
+                strip_to_ragged_python(
+                    ids[None, :], mask_1d[None, :], self.IDS_TO_STRIP
+                ),
+                [expected],
+            )
+
     def test_invalid_rank_and_ragged_masks(self):
         with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
             strip_to_ragged_python(
@@ -844,3 +872,198 @@ class StripToRaggedPythonTest(TestCase):
                     self.IDS_TO_STRIP,
                 ).to_list(),
             )
+
+    @pytest.mark.requires_tf
+    def test_ragged_tensor_inputs(self):
+        uneven_ids = tf.ragged.constant(
+            [[0, 3, 27, 18, 2], [0, 3, 27]], dtype="int32"
+        )
+        uneven_mask_raw = tf.ragged.constant(
+            [[1, 1, 1, 1, 0], [1, 1, 1]], dtype="int32"
+        )
+        for dtype in ("bool", "int32", "int64", "float32"):
+            uneven_mask = tf.cast(uneven_mask_raw, dtype)
+            self.assertEqual(
+                strip_to_ragged_python(
+                    uneven_ids, uneven_mask, self.IDS_TO_STRIP
+                ),
+                strip_to_ragged(
+                    uneven_ids, uneven_mask, self.IDS_TO_STRIP
+                ).to_list(),
+            )
+
+        # Non-binary int/float ragged masks.
+        non_bin_ids = tf.ragged.constant(
+            [[0, 3, 27], [4, 5, 6, 7, 8]], dtype="int32"
+        )
+        for non_bin_mask in (
+            tf.ragged.constant([[2, -1, 0], [2, -1, 0, 3, 0]], dtype="int32"),
+            tf.ragged.constant(
+                [
+                    [np.nan, np.inf, 0.0],
+                    [np.nan, np.inf, -np.inf, 0.5, 0.0],
+                ],
+                dtype="float32",
+            ),
+        ):
+            self.assertEqual(
+                strip_to_ragged_python(
+                    non_bin_ids, non_bin_mask, self.IDS_TO_STRIP
+                ),
+                strip_to_ragged(
+                    non_bin_ids, non_bin_mask, self.IDS_TO_STRIP
+                ).to_list(),
+            )
+
+        # int64 token_ids, empty rows, all-masked rows, 0-row ragged tensor,
+        # and 0 not in ids_to_strip.
+        ids_int64 = tf.ragged.constant([[0, 3, 27], [0, 5]], dtype="int64")
+        mask_int64 = tf.ragged.constant(
+            [[True, True, False], [True, True]], dtype="bool"
+        )
+        self.assertEqual(
+            strip_to_ragged_python(ids_int64, mask_int64, [1, 2]),
+            strip_to_ragged(ids_int64, mask_int64, [1, 2]).to_list(),
+        )
+        edge_ids = tf.ragged.constant([[], [3, 4], [5, 6]], dtype="int32")
+        edge_mask = tf.ragged.constant(
+            [[], [False, False], [True, True]], dtype="bool"
+        )
+        self.assertEqual(
+            strip_to_ragged_python(edge_ids, edge_mask, self.IDS_TO_STRIP),
+            strip_to_ragged(edge_ids, edge_mask, self.IDS_TO_STRIP).to_list(),
+        )
+        empty_batch_ids = tf.ragged.constant([], ragged_rank=1, dtype="int32")
+        empty_batch_mask = tf.ragged.constant([], ragged_rank=1, dtype="bool")
+        self.assertEqual(
+            strip_to_ragged_python(
+                empty_batch_ids, empty_batch_mask, self.IDS_TO_STRIP
+            ),
+            strip_to_ragged(
+                empty_batch_ids, empty_batch_mask, self.IDS_TO_STRIP
+            ).to_list(),
+        )
+
+        # 1D tensor/array ids_to_strip.
+        bool_uneven_mask = tf.cast(uneven_mask_raw, "bool")
+        expected_uneven = strip_to_ragged(
+            uneven_ids, bool_uneven_mask, self.IDS_TO_STRIP
+        ).to_list()
+        for strip_arg in (
+            np.array(self.IDS_TO_STRIP, dtype="int32"),
+            ops.array(self.IDS_TO_STRIP, dtype="int32"),
+            tf.constant(self.IDS_TO_STRIP, dtype="int32"),
+        ):
+            self.assertEqual(
+                strip_to_ragged_python(uneven_ids, bool_uneven_mask, strip_arg),
+                expected_uneven,
+            )
+
+        # Mixed ragged + dense inputs.
+        uniform_ragged_ids = tf.ragged.constant(self.IDS_2D, dtype="int32")
+        bool_mask_2d = np.array(self.MASK_2D, dtype="bool")
+        expected_uniform = strip_to_ragged(
+            uniform_ragged_ids,
+            tf.constant(bool_mask_2d, dtype="bool"),
+            self.IDS_TO_STRIP,
+        ).to_list()
+        for dense_mask in (
+            bool_mask_2d,
+            ops.array(bool_mask_2d, dtype="bool"),
+            tf.constant(bool_mask_2d, dtype="bool"),
+        ):
+            self.assertEqual(
+                strip_to_ragged_python(
+                    uniform_ragged_ids, dense_mask, self.IDS_TO_STRIP
+                ),
+                expected_uniform,
+            )
+        uniform_ragged_mask = tf.ragged.constant(
+            bool_mask_2d.tolist(), dtype="bool"
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                np.array(self.IDS_2D, dtype="int32"),
+                uniform_ragged_mask,
+                self.IDS_TO_STRIP,
+            ),
+            strip_to_ragged(
+                tf.constant(self.IDS_2D, dtype="int32"),
+                uniform_ragged_mask,
+                self.IDS_TO_STRIP,
+            ).to_list(),
+        )
+        over_int32_ids = np.array(
+            [[0, 2**40, 27, 18, 2, 1], [0, 3, 27, 2, 1, 1]], dtype="int64"
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                over_int32_ids, uniform_ragged_mask, self.IDS_TO_STRIP
+            ),
+            [[2**40, 27, 18], [3, 27]],
+        )
+
+        # Invalid ragged inputs.
+        ragged_3d_ids = tf.ragged.constant([[[1, 2], [3]]], dtype="int32")
+        ragged_3d_mask = tf.ragged.constant(
+            [[[True, True], [True]]], dtype="bool"
+        )
+        with self.assertRaisesRegex(ValueError, "Ragged.*rank 2"):
+            strip_to_ragged_python(
+                ragged_3d_ids, ragged_3d_mask, self.IDS_TO_STRIP
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                uneven_ids,
+                tf.ragged.constant(
+                    [[True, True, True], [True, True, True]], dtype="bool"
+                ),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                uneven_ids,
+                tf.ragged.constant(
+                    [[True, True, True, True, False]], dtype="bool"
+                ),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                uneven_ids,
+                np.ones((2, 5), dtype="bool"),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                np.array(self.IDS_1D, dtype="int32"),
+                uniform_ragged_mask,
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                uneven_ids, ragged_3d_mask, self.IDS_TO_STRIP
+            )
+
+    @pytest.mark.requires_tf
+    def test_strip_to_ragged_backend_tensors(self):
+        ids_tensor = ops.array(self.IDS_2D, dtype="int32")
+        mask_bf16 = ops.cast(
+            ops.convert_to_tensor(np.array(self.MASK_2D, dtype="float32")),
+            "bfloat16",
+        )
+        eager_out = strip_to_ragged(ids_tensor, mask_bf16, self.IDS_TO_STRIP)
+        self.assertEqual(eager_out.to_list(), self.EXPECTED_2D)
+
+        @tf.function
+        def run_strip():
+            return strip_to_ragged(ids_tensor, mask_bf16, self.IDS_TO_STRIP)
+
+        self.assertEqual(run_strip().to_list(), self.EXPECTED_2D)
+
+        if config.backend() == "torch":
+            grad_mask = ops.convert_to_tensor(
+                np.array(self.MASK_2D, dtype="float32")
+            ).requires_grad_(True)
+            grad_out = strip_to_ragged(ids_tensor, grad_mask, self.IDS_TO_STRIP)
+            self.assertEqual(grad_out.to_list(), self.EXPECTED_2D)

@@ -163,3 +163,105 @@ class TestCausalLMPreprocessor(TestCase):
 
         tf_fn_output = [s.decode("utf-8") for s in postprocess_fn().numpy()]
         self.assertEqual(tf_fn_output, self.EXPECTED)
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_ragged_tensor(self):
+        uneven_inputs = {
+            "token_ids": tf.ragged.constant(
+                [[1, 4, 9, 5, 7, 2], [1, 4, 9, 0]], dtype="int32"
+            ),
+            "padding_mask": tf.ragged.constant(
+                [
+                    [True, True, True, True, True, True],
+                    [True, True, True, False],
+                ],
+                dtype="bool",
+            ),
+        }
+        mixed_inputs = {
+            "token_ids": tf.ragged.constant(self.IDS, dtype="int32"),
+            "padding_mask": np.array(self.MASK, dtype="bool"),
+        }
+
+        py_preprocessor = self._make_gemma_preprocessor()
+        with mock.patch.object(
+            py_preprocessor,
+            "_generate_postprocess_tf",
+            side_effect=AssertionError("TF path must not run"),
+        ):
+            self.assertEqual(
+                py_preprocessor.generate_postprocess(uneven_inputs),
+                self.EXPECTED,
+            )
+            self.assertEqual(
+                py_preprocessor.generate_postprocess(mixed_inputs),
+                self.EXPECTED,
+            )
+
+        tf_preprocessor = self._make_gemma_preprocessor(
+            _allow_python_workflow=False
+        )
+        with mock.patch.object(
+            tf_preprocessor,
+            "_generate_postprocess_python",
+            side_effect=AssertionError("Python path must not run"),
+        ):
+            self.assertEqual(
+                tf_preprocessor.generate_postprocess(uneven_inputs),
+                self.EXPECTED,
+            )
+            self.assertEqual(
+                tf_preprocessor.generate_postprocess(mixed_inputs),
+                self.EXPECTED,
+            )
+
+        with mock.patch.object(
+            py_preprocessor,
+            "_generate_postprocess_python",
+            side_effect=AssertionError("Python path must not run"),
+        ):
+
+            @tf.function
+            def postprocess_ragged(x):
+                return py_preprocessor.generate_postprocess(x)
+
+            fn_output = [
+                s.decode("utf-8")
+                for s in postprocess_ragged(uneven_inputs).numpy()
+            ]
+            self.assertEqual(fn_output, self.EXPECTED)
+
+            ds = (
+                tf.data.Dataset.from_tensor_slices(uneven_inputs)
+                .ragged_batch(2)
+                .map(py_preprocessor.generate_postprocess)
+            )
+            ds_output = [s.decode("utf-8") for s in next(iter(ds)).numpy()]
+            self.assertEqual(ds_output, self.EXPECTED)
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_tf_list_and_tuple_closure(self):
+        preprocessor = self._make_gemma_preprocessor()
+        bool_mask = [[bool(v) for v in row] for row in self.MASK]
+        expected_ids = [[4, 9, 5, 7], [4, 9]]
+        cases = (
+            (self.IDS, bool_mask),
+            (
+                tuple(tuple(r) for r in self.IDS),
+                tuple(tuple(r) for r in bool_mask),
+            ),
+        )
+        # Patch `detokenize` to inspect stripped IDs directly because
+        # SentencePiece drops control tokens on decode.
+        with mock.patch.object(
+            preprocessor.tokenizer, "detokenize", side_effect=lambda t: t
+        ):
+            for ids, mask in cases:
+
+                @tf.function
+                def run_closure():
+                    return preprocessor.generate_postprocess(
+                        {"token_ids": ids, "padding_mask": mask}
+                    )
+
+                self.assertEqual(run_closure().to_list(), expected_ids)
