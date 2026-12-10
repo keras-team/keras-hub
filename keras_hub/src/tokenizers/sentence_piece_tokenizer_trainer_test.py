@@ -13,8 +13,8 @@ from keras_hub.src.tokenizers.sentence_piece_tokenizer_trainer import (
 from keras_hub.src.utils.tensor_utils import tf
 
 
-@pytest.mark.requires_tf
 class SentencePieceTokenizerTrainerTest(TestCase):
+    @pytest.mark.requires_tf
     def test_dataset_input(self):
         test_text = ["Ninjas and Samurais"]
         expected_output = [
@@ -55,6 +55,24 @@ class SentencePieceTokenizerTrainerTest(TestCase):
         expected_output = [4, 16, 5, 17, 9, 4, 15, 12, 5, 11, 18]
         self.assertAllEqual(expected_output, test_output)
 
+    def test_file_tuple_input(self):
+        with open(os.path.join(self.get_temp_dir(), "test1.txt"), "w+") as f:
+            f.write("Drifting Along\n")
+        with open(os.path.join(self.get_temp_dir(), "test2.txt"), "w+") as f:
+            f.write("Woah look there\n")
+        inputs = (
+            os.path.join(self.get_temp_dir(), "test1.txt"),
+            os.path.join(self.get_temp_dir(), "test2.txt"),
+        )
+        proto = compute_sentence_piece_proto(inputs, 20)
+        self.assertIsInstance(proto, bytes)
+        self.assertEqual(proto, compute_sentence_piece_proto(list(inputs), 20))
+        tokenizer = SentencePieceTokenizer(proto=proto)
+        test_text = "Woah Along"
+        test_output = tokenizer(test_text)
+        expected_output = [4, 16, 5, 17, 9, 4, 15, 12, 5, 11, 18]
+        self.assertAllEqual(expected_output, test_output)
+
     def test_invalid_input(self):
         test_text_invalid = {"file1": "test.txt"}
         with self.assertRaisesRegex(
@@ -63,6 +81,7 @@ class SentencePieceTokenizerTrainerTest(TestCase):
         ):
             compute_sentence_piece_proto(test_text_invalid, 10)
 
+    @pytest.mark.requires_tf
     def test_lowercase(self):
         inputs = tf.data.Dataset.from_tensor_slices(["Drifting Along"])
         proto = compute_sentence_piece_proto(
@@ -73,6 +92,7 @@ class SentencePieceTokenizerTrainerTest(TestCase):
         expected_output = [4, 8, 12, 5, 9, 14, 5, 6, 13, 4, 7, 10, 11, 6, 13]
         self.assertAllEqual(expected_output, output)
 
+    @pytest.mark.requires_tf
     def test_proto_output_file(self):
         inputs = tf.data.Dataset.from_tensor_slices(["Drifting Along"])
         compute_sentence_piece_proto(

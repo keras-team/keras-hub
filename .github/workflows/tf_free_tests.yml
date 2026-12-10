@@ -1,0 +1,120 @@
+name: TF-free Tests
+
+on:
+  workflow_call:
+    inputs:
+      device:
+        description: 'Which TF-free job to run: cpu (jax) or gpu (torch)'
+        type: string
+        default: 'cpu'
+      timeout:
+        description: 'Timeout in minutes for each test job'
+        type: number
+        default: 120
+    secrets:
+      KAGGLE_KEY:
+        required: false
+      KAGGLE_USERNAME:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  tf_free_tests:
+    if: ${{ inputs.device == 'cpu' }}
+    name: CPU Tests without TensorFlow (jax, keras-nightly, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+
+    container:
+      image: python:3.11-slim
+
+    runs-on: linux-x86-n4-16
+    timeout-minutes: ${{ inputs.timeout }}
+    env:
+      KERAS_BACKEND: jax
+    steps:
+    - name: Install binary dependencies
+      run: |
+        apt-get update
+        apt-get -y install build-essential curl git gnupg
+        git config --global --add safe.directory '*'
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install dependencies without TensorFlow
+      run: |
+        grep -Ev '^tensorflow' requirements.txt > requirements-tf-free.txt
+        pip install -r requirements-tf-free.txt --progress-bar off
+        rm requirements-tf-free.txt
+        pip uninstall -y keras
+        pip install keras-nightly --no-cache-dir --progress-bar off
+        pip install --no-deps -e "." --progress-bar off
+    - name: Check that TensorFlow is not installed
+      run: |
+        python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(m) for m in ('tensorflow', 'tensorflow_text')))"
+    - name: Test with pytest
+      env:
+        SHARD: ${{ matrix.shard }}
+      run: |
+        pytest keras_hub/ -n 8 --dist loadfile --durations=50 --splits 4 --group "$SHARD"
+    - name: Run integration tests
+      if: ${{ matrix.shard == 1 }}
+      run: |
+        python pip_build.py --install
+        cd integration_tests && pytest .
+
+  tf_free_gpu_tests:
+    if: ${{ inputs.device == 'gpu' }}
+    name: GPU tests without TensorFlow (torch, keras-nightly, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+
+    container:
+      image: python:3.11-slim
+
+    runs-on: linux-x86-g2-32-l4-1gpu
+    timeout-minutes: ${{ inputs.timeout }}
+    env:
+      KERAS_BACKEND: torch
+    steps:
+    - name: Install binary dependencies
+      run: |
+        apt-get update
+        apt-get -y install build-essential curl git gnupg
+        git config --global --add safe.directory '*'
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Check CUDA Version
+      run: nvidia-smi
+    - name: Install dependencies without TensorFlow
+      run: |
+        grep -Ev '^tensorflow' requirements-torch-cuda.txt > requirements-tf-free.txt
+        pip install -r requirements-tf-free.txt --progress-bar off --timeout 1000
+        rm requirements-tf-free.txt
+        pip uninstall -y keras
+        pip install huggingface_hub keras-nightly --no-cache-dir --progress-bar off
+        pip install --no-deps -e "." --progress-bar off
+    - name: Check that TensorFlow is not installed
+      run: |
+        python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(m) for m in ('tensorflow', 'tensorflow_text')))"
+    - name: Test with pytest
+      env:
+        SHARD: ${{ matrix.shard }}
+        # Only the test step downloads presets; keep the secrets out of the
+        # install and setup steps above.
+        KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      run: |
+        # Reads the committed torch durations to balance the shards, but never
+        # stores or uploads its own, so it cannot overwrite the torch timings.
+        pytest keras_hub --check_gpu --run_large --cov=keras_hub \
+          --durations=50 --splits 4 --group "$SHARD" \
+          --durations-path .github/test_durations/torch.json \
+          --splitting-algorithm duration_based_chunks

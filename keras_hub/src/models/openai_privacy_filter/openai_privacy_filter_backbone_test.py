@@ -1,3 +1,5 @@
+from unittest import mock
+
 import keras
 import numpy as np
 import pytest
@@ -417,3 +419,36 @@ class OpenAIPrivacyFilterBackboneTest(TestCase):
             del kwargs[missing_arg]
             with self.assertRaises(TypeError):
                 OpenAIPrivacyFilterBackbone(**kwargs)
+
+    def test_top_k_router_is_stable_guard(self):
+        hidden_states = ops.ones((2, 8), dtype="float32")
+        real_top_k = ops.top_k
+
+        calls_with_arg = []
+
+        def top_k_with_is_stable(x, k, sorted=True, is_stable=True):
+            calls_with_arg.append({"sorted": sorted, "is_stable": is_stable})
+            return real_top_k(x, k, sorted=sorted)
+
+        with mock.patch.object(ops, "top_k", top_k_with_is_stable):
+            router_with_arg = OpenAIPrivacyFilterTopKRouter(
+                num_experts=4, top_k=2
+            )
+            out_with_arg = router_with_arg(hidden_states)
+        self.assertEqual(calls_with_arg, [{"sorted": True, "is_stable": False}])
+
+        calls_without_arg = []
+
+        def top_k_without_is_stable(x, k, sorted=True):
+            calls_without_arg.append({"sorted": sorted})
+            return real_top_k(x, k, sorted=sorted)
+
+        with mock.patch.object(ops, "top_k", top_k_without_is_stable):
+            router_without_arg = OpenAIPrivacyFilterTopKRouter(
+                num_experts=4, top_k=2
+            )
+            router_without_arg.build(hidden_states.shape)
+            router_without_arg.set_weights(router_with_arg.get_weights())
+            out_without_arg = router_without_arg(hidden_states)
+        self.assertEqual(calls_without_arg, [{"sorted": True}])
+        self.assertAllClose(out_with_arg, out_without_arg)

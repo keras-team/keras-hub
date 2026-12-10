@@ -261,11 +261,11 @@ def smart_resize_volume(
     w_bar = round(width / factor) * factor
     t_bar = math.ceil(num_frames / temporal_factor) * temporal_factor
     if t_bar * h_bar * w_bar > max_pixels:
-        beta = math.sqrt((num_frames * height * width) / max_pixels)
+        beta = math.sqrt((t_bar * height * width) / max_pixels)
         h_bar = max(factor, math.floor(height / beta / factor) * factor)
         w_bar = max(factor, math.floor(width / beta / factor) * factor)
     elif t_bar * h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (num_frames * height * width))
+        beta = math.sqrt(min_pixels / (t_bar * height * width))
         h_bar = math.ceil(height * beta / factor) * factor
         w_bar = math.ceil(width * beta / factor) * factor
     return h_bar, w_bar
@@ -308,14 +308,14 @@ def smart_resize_volume_tf(
     max_pixels = tf.cast(max_pixels, f64)
 
     def shrink():
-        beta = tf.sqrt(n * h * w / max_pixels)
+        beta = tf.sqrt(t_bar * h * w / max_pixels)
         return (
             tf.maximum(fac, tf.floor(h / beta / fac) * fac),
             tf.maximum(fac, tf.floor(w / beta / fac) * fac),
         )
 
     def grow():
-        beta = tf.sqrt(float(min_pixels) / (n * h * w))
+        beta = tf.sqrt(float(min_pixels) / (t_bar * h * w))
         return (
             tf.math.ceil(h * beta / fac) * fac,
             tf.math.ceil(w * beta / fac) * fac,
