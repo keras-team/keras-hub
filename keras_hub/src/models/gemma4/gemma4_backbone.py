@@ -183,6 +183,8 @@ class Gemma4Backbone(Backbone):
     ```
     """
 
+    decoder_block_cls = Gemma4TextDecoderBlock
+
     def __init__(
         self,
         vocabulary_size,
@@ -379,7 +381,7 @@ class Gemma4Backbone(Backbone):
                 global_rope_partial_rotary_factor if is_global else 1.0
             )
             layer_rope_wavelength = rope_wavelength
-            layer = Gemma4TextDecoderBlock(
+            layer = self.decoder_block_cls(
                 hidden_dim=hidden_dim,
                 intermediate_dim=intermediate_dim,
                 head_dim=head_dim,
@@ -492,11 +494,17 @@ class Gemma4Backbone(Backbone):
             img_embeddings = img_embeddings * ops.cast(
                 float(hidden_dim) ** -0.5, img_embeddings.dtype
             )
-            x = self.interleave_embeddings(
-                image_embeddings=img_embeddings,
-                text_embeddings=text_embeddings,
-                vision_indices=vision_indices_input,
+            vision_valid_mask = self._get_vision_valid_mask(
+                pixel_position_ids_input
             )
+            interleave_kwargs = {
+                "image_embeddings": img_embeddings,
+                "text_embeddings": text_embeddings,
+                "vision_indices": vision_indices_input,
+            }
+            if vision_valid_mask is not None:
+                interleave_kwargs["valid_mask"] = vision_valid_mask
+            x = self.interleave_embeddings(**interleave_kwargs)
         else:
             x = text_embeddings
 
@@ -714,6 +722,10 @@ class Gemma4Backbone(Backbone):
                 self.vision_encoder.num_vision_tokens_per_image
             )
         self.text_only_model = text_only_model
+
+    def _get_vision_valid_mask(self, pixel_position_ids):
+        """Return optional bool mask of valid vision slots for interleaving."""
+        return None
 
     def get_config(self):
         config = super().get_config()

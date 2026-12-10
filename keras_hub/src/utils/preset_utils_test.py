@@ -302,3 +302,36 @@ class PresetUtilsTest(TestCase):
         self.assertEqual(
             copy_url, "gs://bucket/model/assets/tokenizer/vocabulary.txt"
         )
+
+    def test_preset_loader_load_task_uses_check_backbone_class(self):
+        from keras_hub.src.models.backbone import Backbone
+        from keras_hub.src.utils.preset_utils import PresetLoader
+
+        class _BaseBB(Backbone):
+            pass
+
+        class _SubBB(_BaseBB):
+            pass
+
+        class _DummyTask:
+            backbone_cls = _BaseBB
+            preprocessor_cls = None
+
+            def __init__(self, backbone=None):
+                self.backbone = backbone
+
+        seen = []
+
+        class _Loader(PresetLoader):
+            def check_backbone_class(self):
+                return _SubBB
+
+            def load_backbone(self, cls, load_weights, **kwargs):
+                seen.append(cls)
+                return "bb"
+
+        loader = _Loader("dummy", {})
+        loader.load_task(
+            _DummyTask, load_weights=False, load_task_weights=False
+        )
+        self.assertEqual(seen, [_SubBB])
