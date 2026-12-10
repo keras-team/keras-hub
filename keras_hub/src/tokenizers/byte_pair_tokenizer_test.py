@@ -90,8 +90,9 @@ class BytePairTokenizerTest(TestCase):
         expected = [["ab", "", "", ""], ["ab", "Ġab", "", ""]]
         self.assertAllEqual(tokenizer(data), expected)
         self.assertAllEqual(tokenizer("ab"), expected[0])
-        dataset = tf.data.Dataset.from_tensor_slices(data).batch(2)
-        self.assertAllEqual(next(iter(dataset.map(tokenizer))), expected)
+        if tf is not None:
+            dataset = tf.data.Dataset.from_tensor_slices(data).batch(2)
+            self.assertAllEqual(next(iter(dataset.map(tokenizer))), expected)
 
     def test_int_output_empty_batch_with_sequence_length(self):
         tokenizer = BytePairTokenizer(
@@ -102,8 +103,9 @@ class BytePairTokenizerTest(TestCase):
         )
         python_output = tokenizer([])
         self.assertEqual(tuple(python_output.shape), (0, 4))
-        tf_output = tf.function(tokenizer)(tf.constant([], dtype=tf.string))
-        self.assertEqual(tuple(tf_output.shape), tuple(python_output.shape))
+        if tf is not None:
+            tf_output = tf.function(tokenizer)(tf.constant([], dtype=tf.string))
+            self.assertEqual(tuple(tf_output.shape), tuple(python_output.shape))
 
     def _check_padding_with_pad_token(self, dtype, expected):
         class PadTokenizer(BytePairTokenizer):
@@ -121,8 +123,9 @@ class BytePairTokenizerTest(TestCase):
         data = ["ab", "ab ab"]
         self.assertAllEqual(tokenizer(data), expected)
         self.assertAllEqual(tokenizer("ab"), expected[0])
-        dataset = tf.data.Dataset.from_tensor_slices(data).batch(2)
-        self.assertAllEqual(next(iter(dataset.map(tokenizer))), expected)
+        if tf is not None:
+            dataset = tf.data.Dataset.from_tensor_slices(data).batch(2)
+            self.assertAllEqual(next(iter(dataset.map(tokenizer))), expected)
 
     def test_int_output_padding_uses_pad_token_id(self):
         self._check_padding_with_pad_token(
