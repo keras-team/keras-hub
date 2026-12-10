@@ -144,10 +144,17 @@ class MuseGlimmerVisionPatchEmbedder(keras.layers.Layer):
         The interpolation matches HuggingFace `grid_sample` behavior.
         """
         gh, gw = self.pos_emb_height, self.pos_emb_width
-        row = ops.cast(coordinates["row"], "float32")
-        col = ops.cast(coordinates["col"], "float32")
-        h_per_patch = ops.cast(coordinates["height"], "float32")
-        w_per_patch = ops.cast(coordinates["width"], "float32")
+        # huggingface/transformers#50847: read the position table in
+        # transposed raster order.
+        offset_in_frame = (
+            coordinates["row"] * coordinates["width"] + coordinates["col"]
+        )
+        row = ops.floor_divide(offset_in_frame, coordinates["height"])
+        col = ops.mod(offset_in_frame, coordinates["height"])
+        h_per_patch = ops.cast(coordinates["width"], "float32")
+        w_per_patch = ops.cast(coordinates["height"], "float32")
+        row = ops.cast(row, "float32")
+        col = ops.cast(col, "float32")
 
         h_source = (row + 0.5) * gh / h_per_patch - 0.5
         w_source = (col + 0.5) * gw / w_per_patch - 0.5
