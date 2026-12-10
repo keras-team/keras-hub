@@ -125,6 +125,11 @@ class WhisperAudioToTextTest(TestCase):
         self.assertIsInstance(output, str)
         self.assertTrue(output.startswith(" air"))
 
+    def _assert_non_empty_strings(self, output):
+        for generated in output:
+            self.assertIsInstance(generated, str)
+            self.assertGreater(len(generated), 0)
+
     def test_generate_input_formats(self):
         seq_2_seq_lm = self._model_that_always_extends()
 
@@ -135,6 +140,7 @@ class WhisperAudioToTextTest(TestCase):
         output = seq_2_seq_lm.generate(mock_audio((2, 16000)))
         self.assertIsInstance(output, list)
         self.assertLen(output, 2)
+        self._assert_non_empty_strings(output)
 
         # A backend tensor waveform.
         output = seq_2_seq_lm.generate(
@@ -150,6 +156,7 @@ class WhisperAudioToTextTest(TestCase):
         )
         self.assertIsInstance(output, list)
         self.assertLen(output, 2)
+        self._assert_non_empty_strings(output)
         output = seq_2_seq_lm.generate(
             {
                 "audio": [
@@ -160,6 +167,7 @@ class WhisperAudioToTextTest(TestCase):
         )
         self.assertIsInstance(output, list)
         self.assertLen(output, 2)
+        self._assert_non_empty_strings(output)
 
         # `"text": None` on unbatched audio means no prompt.
         self.assertEqual(

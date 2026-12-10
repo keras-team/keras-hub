@@ -313,6 +313,18 @@ class TestWhisperConverter(TestCase):
             preset, _hf_config(multilingual=False)
         )
         self.assertFalse(config["return_timestamps"])
+        # A multilingual `None` placeholder (`[1, None]`) with no
+        # `no_timestamps_token_id` keeps timestamps on.
+        del generation_config["no_timestamps_token_id"]
+        generation_config["forced_decoder_ids"] = [
+            [1, None],
+            [2, added["<|transcribe|>"]],
+        ]
+        _write_json(preset, "generation_config.json", generation_config)
+        config = convert_whisper.load_preprocessor_config(
+            preset, _hf_config(multilingual=False)
+        )
+        self.assertTrue(config["return_timestamps"])
 
     def test_multilingual_fallback_without_generation_config(self):
         # Without `generation_config.json`, a vocabulary of 51865 or more

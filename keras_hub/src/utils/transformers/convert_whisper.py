@@ -342,7 +342,10 @@ def load_preprocessor_config(preset, transformers_config):
     }
     generation_config = _load_generation_config(preset)
     forced_decoder_ids = generation_config.get("forced_decoder_ids") or []
-    forced_token_ids = {token_id for _, token_id in forced_decoder_ids}
+    # Multilingual configs use `None` placeholders (e.g. `[1, None]`).
+    forced_token_ids = {
+        token_id for _, token_id in forced_decoder_ids if token_id is not None
+    }
     if generation_config.get("return_timestamps") is not None:
         no_timestamps_token_id = generation_config.get("no_timestamps_token_id")
         config["return_timestamps"] = bool(
