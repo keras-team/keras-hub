@@ -128,7 +128,7 @@ class ConvertGemma4Test(TestCase):
         self.assertEqual(load_preprocessor_config(preset, config), {})
 
     def test_convert_backbone_config_per_layer_config(self):
-        # 1. `per_layer_config` overrides `head_dim` only; built backbone uses
+        # `per_layer_config` overrides `head_dim` only; built backbone uses
         # global `head_dim` on full-attention layers and keeps `value_dense`.
         cfg = _tiny_text_config()
         cfg["per_layer_config"] = {
@@ -147,7 +147,7 @@ class ConvertGemma4Test(TestCase):
             backbone.transformer_layers[1].attention.value_dense
         )
 
-        # 2. `per_layer_config` overrides both `head_dim` and
+        # `per_layer_config` overrides both `head_dim` and
         # `num_key_value_heads` with `attention_k_eq_v=True`.
         cfg = _tiny_text_config()
         cfg["attention_k_eq_v"] = True
@@ -159,7 +159,7 @@ class ConvertGemma4Test(TestCase):
         self.assertEqual(kwargs["global_head_dim"], 32)
         self.assertEqual(kwargs["num_global_key_value_heads"], 1)
 
-        # 3. `attention_k_eq_v=True` with global `num_key_value_heads` equal to
+        # `attention_k_eq_v=True` with global `num_key_value_heads` equal to
         # top-level or omitted still ties K=V on global layers only.
         for per_layer in (
             {
@@ -187,7 +187,7 @@ class ConvertGemma4Test(TestCase):
                 backbone.transformer_layers[3].attention.value_dense
             )
 
-        # 4. Partial `per_layer_config` matching top-level values agrees with
+        # Partial `per_layer_config` matching top-level values agrees with
         # missing full-attention layers and returns None.
         cfg = _tiny_text_config()
         cfg["attention_k_eq_v"] = False
@@ -198,7 +198,7 @@ class ConvertGemma4Test(TestCase):
         self.assertIsNone(kwargs["global_head_dim"])
         self.assertIsNone(kwargs["num_global_key_value_heads"])
 
-        # 5. Both `per_layer_config` and legacy keys present: `per_layer_config`
+        # Both `per_layer_config` and legacy keys present: `per_layer_config`
         # takes precedence.
         cfg = _tiny_text_config()
         cfg["global_head_dim"] = 16
@@ -211,7 +211,7 @@ class ConvertGemma4Test(TestCase):
         self.assertEqual(kwargs["global_head_dim"], 32)
         self.assertIsNone(kwargs["num_global_key_value_heads"])
 
-        # 6. Empty `per_layer_config={}` still counts as present and ignores
+        # Empty `per_layer_config={}` still counts as present and ignores
         # legacy keys.
         cfg = _tiny_text_config()
         cfg["global_head_dim"] = 16
@@ -225,7 +225,7 @@ class ConvertGemma4Test(TestCase):
         kwargs = convert_backbone_config(cfg)
         self.assertEqual(kwargs["num_global_key_value_heads"], 2)
 
-        # 7. Legacy schema only (`per_layer_config` absent or None) returns
+        # Legacy schema only (`per_layer_config` absent or None) returns
         # legacy keys untouched regardless of `attention_k_eq_v`.
         for include_null in (False, True):
             legacy_cfg = _tiny_text_config()
@@ -238,7 +238,7 @@ class ConvertGemma4Test(TestCase):
             self.assertEqual(kwargs["global_head_dim"], 16)
             self.assertEqual(kwargs["num_global_key_value_heads"], 1)
 
-        # 8. Nested `text_config` path (`model_type="gemma4"`).
+        # Nested `text_config` path (`model_type="gemma4"`).
         cfg = _tiny_text_config()
         cfg["per_layer_config"] = {
             "01": {"head_dim": 32},
@@ -250,7 +250,7 @@ class ConvertGemma4Test(TestCase):
         self.assertEqual(kwargs["global_head_dim"], 32)
         self.assertIsNone(kwargs["num_global_key_value_heads"])
 
-        # 9. Top-level `num_key_value_heads` omitted: per-layer overrides are
+        # Top-level `num_key_value_heads` omitted: per-layer overrides are
         # compared against the converter's default (1), so an explicit
         # per-layer value of 1 agrees with layers that omit it.
         for attention_k_eq_v, expected in ((False, None), (True, 1)):
@@ -323,7 +323,7 @@ class ConvertGemma4Test(TestCase):
         self.assertEqual(kwargs["final_logit_soft_cap"], 30.0)
 
     def test_convert_backbone_config_per_layer_config_errors(self):
-        # 1. Disagreeing values across full-attention layers.
+        # Disagreeing values across full-attention layers.
         disagree_cfg = _tiny_text_config()
         disagree_cfg["per_layer_config"] = {
             "01": {"head_dim": 32},
@@ -332,13 +332,13 @@ class ConvertGemma4Test(TestCase):
         with self.assertRaisesRegex(ValueError, "disagree"):
             convert_backbone_config(disagree_cfg)
 
-        # 2. Partial override differing from top-level value.
+        # Partial override differing from top-level value.
         partial_cfg = _tiny_text_config()
         partial_cfg["per_layer_config"] = {"01": {"head_dim": 32}}
         with self.assertRaisesRegex(ValueError, "disagree"):
             convert_backbone_config(partial_cfg)
 
-        # 3. `num_key_value_heads` override with `attention_k_eq_v` False or
+        # `num_key_value_heads` override with `attention_k_eq_v` False or
         # absent.
         for set_false in (True, False):
             kv_cfg = _tiny_text_config()
