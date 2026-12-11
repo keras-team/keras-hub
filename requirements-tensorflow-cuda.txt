@@ -1,19 +1,18 @@
 # Tensorflow with cuda support.
-# Pinned because newer `tensorflow[and-cuda]` releases fail to load their CUDA
-# libraries on the L4 GPU CI runner, and the job fails with "No GPUs
-# discovered". Only this file needs the pin: the other requirements files
-# install `tensorflow-cpu`. Remove it once a newer TF release detects the GPU
-# on the runner.
+# Held at 2.20.0: `tensorflow[and-cuda]==2.21.0` fails on the L4 GPU CI runner
+# with "No GPUs discovered" because its CUDA libraries do not load. Only this
+# file is affected: the other requirements files install `tensorflow-cpu`.
+# Bump it once a newer TF release detects the GPU on the runner.
 tensorflow[and-cuda]==2.20.0
 # `tensorflow-text` must match the TF minor version.
-tensorflow-text~=2.20.1
+tensorflow-text==2.20.1
 
 # Torch cpu-only version.
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch>=2.1.0
-torchvision>=0.16.0
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu
 
-# Jax cpu-only version.
-jax[cpu]
+# Jax cpu-only version. Keep the same version as requirements.txt.
+jax[cpu]==0.12.0.1
 
 -r requirements-common.txt
