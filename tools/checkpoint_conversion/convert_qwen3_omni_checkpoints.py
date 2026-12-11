@@ -345,8 +345,11 @@ def compare_logits(keras_lm, inputs, hf_results, failures, warnings):
     for name, case in inputs.items():
         hf = hf_results[name]
         batch_size = hf["input_ids"].shape[0]
+        # The audio and vision index builders pad feature rows into free
+        # padding positions, so exact-fit lengths fail: leave slack. The
+        # comparison extracts valid positions only, so slack is inert.
         preprocessed = keras_lm.preprocessor.generate_preprocess(
-            case["keras"], sequence_length=hf["input_ids"].shape[1]
+            case["keras"], sequence_length=hf["input_ids"].shape[1] + 64
         )
         mask = ops.convert_to_numpy(preprocessed["padding_mask"]).astype(bool)
         ids = ops.convert_to_numpy(preprocessed["token_ids"])
