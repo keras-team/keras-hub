@@ -282,7 +282,7 @@ def run_hf(hf_preset, processor, inputs):
     results = {"params": params}
     for name, case in inputs.items():
         print(f"   running HF: {name}")
-        hf_inputs = processor(return_tensors="pt", **case["hf"])
+        hf_inputs = processor(return_tensors="pt", padding=True, **case["hf"])
         length = hf_inputs["input_ids"].shape[1]
         with torch.no_grad():
             logits = hf_thinker(**hf_inputs).logits
@@ -291,6 +291,7 @@ def run_hf(hf_preset, processor, inputs):
             )
         results[name] = {
             "input_ids": hf_inputs["input_ids"].numpy(),
+            "attention_mask": hf_inputs["attention_mask"].numpy(),
             "logits": logits.float().numpy(),
             "generated_ids": generated[:, length:].numpy(),
             "generated": processor.batch_decode(
@@ -349,10 +350,13 @@ def compare_logits(keras_lm, inputs, hf_results, failures, warnings):
         )
         mask = ops.convert_to_numpy(preprocessed["padding_mask"]).astype(bool)
         ids = ops.convert_to_numpy(preprocessed["token_ids"])
+        # HF pads left, KerasHub pads right: compare the valid positions
+        # of each side in token order, extracted by its own mask.
+        hf_mask = hf["attention_mask"].astype(bool)
         parity = True
         for row in range(batch_size):
             keras_ids = ids[row][mask[row]]
-            hf_ids = hf["input_ids"][row]
+            hf_ids = hf["input_ids"][row][hf_mask[row]]
             if not np.array_equal(keras_ids, hf_ids):
                 print(f"   {name} row {row}: token ids DIFFER")
                 parity = False
@@ -364,13 +368,13 @@ def compare_logits(keras_lm, inputs, hf_results, failures, warnings):
         max_text = max_vision = max_last = 0.0
         for row in range(batch_size):
             valid = int(mask[row].sum())
-            diff = np.abs(logits[row, :valid] - hf["logits"][row, :valid])
-            is_vision = np.isin(hf["input_ids"][row][:valid], vision_ids)
+            diff = np.abs(logits[row, :valid] - hf["logits"][row][hf_mask[row]])
+            is_vision = np.isin(hf["input_ids"][row][hf_mask[row]], vision_ids)
             if (~is_vision).any():
                 max_text = max(max_text, diff[~is_vision].max())
             if is_vision.any():
                 max_vision = max(max_vision, diff[is_vision].max())
-            max_last = max(max_last, diff[valid - 1].max())
+            max_last = max(max_last, diff[-1].max())
         gated = max(max_last, max_text)
         within = gated <= LOGITS_ATOL
         print(
