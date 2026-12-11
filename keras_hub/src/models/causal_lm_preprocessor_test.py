@@ -250,6 +250,15 @@ class TestCausalLMPreprocessor(TestCase):
                 tuple(tuple(r) for r in self.IDS),
                 tuple(tuple(r) for r in bool_mask),
             ),
+            (
+                [keras.ops.array(r, dtype="int32") for r in self.IDS],
+                [
+                    keras.ops.cast(
+                        keras.ops.array(r, dtype="float32"), "bfloat16"
+                    )
+                    for r in self.MASK
+                ],
+            ),
         )
         # Patch `detokenize` to inspect stripped IDs directly because
         # SentencePiece drops control tokens on decode.

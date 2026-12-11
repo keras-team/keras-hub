@@ -708,13 +708,24 @@ def compute_padding_mask(token_ids, pad_token_id):
         return token_ids != pad_token_id
 
 
+def _to_tf_compatible(x):
+    if ops.is_tensor(x) and not tf.is_tensor(x):
+        return ops.convert_to_numpy(x)
+    if isinstance(x, (list, tuple)):
+        converted = [_to_tf_compatible(el) for el in x]
+        if any(
+            isinstance(el, (np.ndarray, np.generic)) for el in converted
+        ) and not any(tf.is_tensor(el) for el in converted):
+            return np.asarray(converted)
+        return converted
+    return x
+
+
 def strip_to_ragged(token_ids, mask, ids_to_strip):
     """Remove masked and special tokens from a sequence before detokenizing."""
     assert_tf_installed("strip_to_ragged")
-    if ops.is_tensor(token_ids) and not tf.is_tensor(token_ids):
-        token_ids = ops.convert_to_numpy(token_ids)
-    if ops.is_tensor(mask) and not tf.is_tensor(mask):
-        mask = ops.convert_to_numpy(mask)
+    token_ids = _to_tf_compatible(token_ids)
+    mask = _to_tf_compatible(mask)
     if not tf.is_tensor(token_ids) and not isinstance(token_ids, np.ndarray):
         token_ids = tf.convert_to_tensor(token_ids)
     mask = tf.cast(mask, "bool")

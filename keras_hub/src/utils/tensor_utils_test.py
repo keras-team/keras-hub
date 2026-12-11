@@ -1002,6 +1002,15 @@ class StripToRaggedPythonTest(TestCase):
             ),
             [[2**40, 27, 18], [3, 27]],
         )
+        frac_ids = np.array(
+            [[0, 3.7, 27, 18, 2, 1], [0, 3, 27, 2, 1, 1]], dtype="float32"
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                frac_ids, uniform_ragged_mask, self.IDS_TO_STRIP
+            ),
+            [[np.float32(3.7).item(), 27.0, 18.0], [3.0, 27.0]],
+        )
 
         # Invalid ragged inputs.
         ragged_3d_ids = tf.ragged.constant([[[1, 2], [3]]], dtype="int32")
