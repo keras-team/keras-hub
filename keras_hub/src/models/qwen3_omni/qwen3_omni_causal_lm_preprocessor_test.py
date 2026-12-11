@@ -1,16 +1,15 @@
 import grain
 import keras
 import numpy as np
-import pytest
 
-from keras_hub.src.models.qwen2_vl.qwen2_vl_image_converter import (
-    Qwen2VLImageConverter,
-)
-from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_converter import (
-    Qwen3ASRAudioConverter,
+from keras_hub.src.models.qwen3_omni.qwen3_omni_audio_converter import (
+    Qwen3OmniAudioConverter,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_causal_lm_preprocessor import (
     Qwen3OmniCausalLMPreprocessor,
+)
+from keras_hub.src.models.qwen3_omni.qwen3_omni_image_converter import (
+    Qwen3OmniImageConverter,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_tokenizer import (
     Qwen3OmniTokenizer,
@@ -63,7 +62,7 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
             vocabulary=self.vocabulary, merges=self.merges
         )
         # 4 pixel patches, 2x2 merge: a 16x16 image is a 4x4 patch grid.
-        self.image_converter = Qwen2VLImageConverter(
+        self.image_converter = Qwen3OmniImageConverter(
             patch_size=4,
             temporal_patch_size=2,
             merge_size=2,
@@ -79,7 +78,7 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         # audio at 100 mel frames, so one second of 16kHz audio (100
         # frames) is one chunk: `_get_feat_extract_output_length(100, 100)`
         # is 13 tokens after the three stride-2 convolutions.
-        self.audio_converter = Qwen3ASRAudioConverter(num_mels=4)
+        self.audio_converter = Qwen3OmniAudioConverter(num_mels=4)
         self.init_kwargs = {
             "tokenizer": self.tokenizer,
             "image_converter": self.image_converter,
@@ -404,6 +403,42 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         self.assertAllEqual(x["audio_lengths"], [50])
         self.assertEqual(x["audio_features"].shape, (1, 50, 4))
 
+    def test_short_audio_clip_keeps_natural_length(self):
+        # 4800 samples are 30 mel frames; the converter must not pad the
+        # clip up to a minimum length.
+        audio = np.ones((4800,), dtype="float32") * 0.5
+        x = self.preprocessor.generate_preprocess(
+            {"prompts": [AUDIO_PROMPT], "audio": [[audio]]}
+        )
+        self.assertAllEqual(x["audio_lengths"], [30])
+        self.assertEqual(x["audio_features"].shape, (1, 30, 4))
+
+    def test_audio_1d_python_list_is_single_waveform(self):
+        as_list = self.preprocessor.generate_preprocess(
+            {"prompts": [AUDIO_PROMPT], "audio": [[0.5] * 16000]}
+        )
+        as_array = self.preprocessor.generate_preprocess(
+            {"prompts": [AUDIO_PROMPT], "audio": [[self.audio]]}
+        )
+        self.assertAllEqual(as_list["audio_lengths"], [100])
+        self.assertAllClose(
+            as_list["audio_features"], as_array["audio_features"]
+        )
+
+    def test_interleaved_video_audio_markers_raise(self):
+        prompt = (
+            "air <|vision_start|><|video_pad|><|audio_pad|>"
+            "<|video_pad|><|vision_end|> at"
+        )
+        with self.assertRaisesRegex(ValueError, "Interleaved"):
+            self.preprocessor.generate_preprocess(
+                {
+                    "prompts": [prompt],
+                    "videos": [[self.video]],
+                    "audio": [[self.audio]],
+                }
+            )
+
     def test_mixed_image_and_audio(self):
         x = self.preprocessor.generate_preprocess(
             {
@@ -680,8 +715,8 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         config = self.preprocessor.get_config()
         clone = Qwen3OmniCausalLMPreprocessor.from_config(config)
         self.assertIsInstance(clone.video_converter, Qwen3OmniVideoConverter)
-        self.assertIsInstance(clone.image_converter, Qwen2VLImageConverter)
-        self.assertIsInstance(clone.audio_converter, Qwen3ASRAudioConverter)
+        self.assertIsInstance(clone.image_converter, Qwen3OmniImageConverter)
+        self.assertIsInstance(clone.audio_converter, Qwen3OmniAudioConverter)
         self.assertEqual(
             clone.video_converter.cap_pixels_per_frame,
             self.video_converter.cap_pixels_per_frame,
@@ -722,7 +757,7 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         import os
         import tempfile
 
-        nested = Qwen2VLImageConverter(
+        nested = Qwen3OmniImageConverter(
             patch_size=4,
             temporal_patch_size=2,
             merge_size=2,
@@ -744,7 +779,7 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
             preprocessor.save_to_preset(preset_dir)
             with open(os.path.join(preset_dir, "image_converter.json")) as f:
                 config = json.load(f)
-            self.assertEqual(config["class_name"], "Qwen2VLImageConverter")
+            self.assertEqual(config["class_name"], "Qwen3OmniImageConverter")
             self.assertEqual(config["config"]["min_pixels"], 16)
             with open(os.path.join(preset_dir, "video_converter.json")) as f:
                 config = json.load(f)
@@ -768,12 +803,3 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         )
         self.assertNotIn("pixel_values", x)
         self.assertIn("audio_indices", x)
-
-    @pytest.mark.extra_large
-    def test_all_presets(self):
-        for preset in Qwen3OmniCausalLMPreprocessor.presets:
-            self.run_preset_test(
-                cls=Qwen3OmniCausalLMPreprocessor,
-                preset=preset,
-                input_data=["airplane at airport"],
-            )

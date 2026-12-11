@@ -22,14 +22,110 @@ from keras_hub.src.models.qwen3_vl.qwen3_vl_layers import Qwen3VLLayerNorm
 
 @keras_hub_export("keras_hub.models.Qwen3OmniBackbone")
 class Qwen3OmniBackbone(Backbone):
-    """Qwen3-Omni thinker backbone: vision, audio and text in one graph.
+    """The Qwen3-Omni thinker core architecture with hyperparameters.
 
-    The vision tower is shared with Qwen3-VL and the audio tower with
-    Qwen3-ASR. Media features are scattered into the token embeddings at
-    the positions given by `vision_indices` and `audio_indices`, which are
-    per-sample positions of shape `(batch, num_tokens)`; padded rows point
-    at padding positions. DeepStack vision features are added after the
-    first decoder layers.
+    The text model is a mixture-of-experts Qwen3-style decoder with
+    interleaved multimodal RoPE. The vision tower is shared with Qwen3-VL
+    and the audio tower with Qwen3-ASR. Media features are scattered into
+    the token embeddings at the positions given by `vision_indices` and
+    `audio_indices`, and the intermediate vision features ("DeepStack") are
+    added to the hidden states after the first decoder layers. Audio tokens
+    have no DeepStack contributions.
+
+    Args:
+        vocabulary_size: int. The size of the token vocabulary.
+        num_layers: int. The number of transformer layers.
+        num_query_heads: int. The number of query attention heads.
+        num_key_value_heads: int. The number of key and value attention
+            heads.
+        head_dim: int. The size of each attention head.
+        hidden_dim: int. The size of the transformer hidden dimension.
+        intermediate_dim: int. The dense feed-forward intermediate dimension.
+        moe_intermediate_dim: int. The per-expert intermediate dimension.
+        num_experts: int. The number of routed experts in the sparse layers.
+        top_k: int. The number of experts each token is routed to.
+        norm_top_k_prob: bool. Whether the routing weights of the selected
+            experts are normalized to sum to one. Defaults to `True`.
+        decoder_sparse_step: int. Layers whose index is divisible by this
+            value are sparse mixture-of-experts layers. Defaults to `1`.
+        mlp_only_layers: list of int. Sparse layers that stay dense.
+            Defaults to `()`.
+        rope_max_wavelength: float. The base of the rotary frequencies.
+            Defaults to `1000000.0`.
+        layer_norm_epsilon: float. Epsilon of the RMSNorm layers. Defaults
+            to `1e-6`.
+        dropout: float. Dropout rate. Defaults to `0.0`.
+        tie_word_embeddings: bool. Whether the output projection shares the
+            token embedding. Defaults to `False`.
+        mrope_section: list of 3 ints. The number of rotary frequencies used
+            by the temporal, height and width position channels. Defaults to
+            `(24, 20, 20)`.
+        router_aux_loss_coefficient: float. The coefficient of the
+            auxiliary load-balancing loss of the router. Defaults to
+            `0.001`.
+        vision_encoder: `Qwen3VLVisionEncoder` or `None`. When set, the
+            backbone also takes `pixel_values`, `image_grid_thw` and
+            `vision_indices`. Defaults to `None`.
+        audio_encoder: `Qwen3ASRAudioEncoder` or `None`. When set together
+            with `audio_projector`, the backbone also takes `audio_features`,
+            `audio_lengths` and `audio_indices`. Defaults to `None`.
+        audio_projector: `Qwen3ASRMultiModalProjector` or `None`. Projects
+            the audio encoder output to the hidden dimension. Defaults to
+            `None`.
+        dtype: string or `keras.mixed_precision.DTypePolicy`. The dtype to
+            use for model computations and weights. Defaults to `None`, the
+            global policy.
+
+    Call arguments:
+        token_ids: int tensor `(batch, seq_len)`.
+        padding_mask: int tensor `(batch, seq_len)`.
+        position_ids: int tensor `(batch, seq_len, 3)` with the temporal,
+            height and width positions. Defaults to plain 1D positions.
+        pixel_values: float tensor `(batch, num_patches, temporal_patch_size,
+            patch_size, patch_size, in_channels)`. Images and videos share
+            this input.
+        image_grid_thw: int tensor `(batch, num_items, 3)`.
+        vision_indices: int tensor `(batch, num_vision_tokens)`. Positions
+            of the vision tokens within each sample.
+        audio_features: float tensor `(num_clips, num_frames, num_mels)`.
+            The mel features of every clip in the batch, flattened across
+            the batch in sample order, with clips zero-padded to a common
+            number of mel frames.
+        audio_lengths: int tensor `(num_clips,)`. The number of valid mel
+            frames of each clip.
+        audio_indices: int tensor `(batch, num_audio_tokens)`. Positions of
+            the audio tokens within each sample, in the same order the clips
+            are flattened in `audio_features`.
+
+    Examples:
+
+    ```python
+    input_data = {
+        "token_ids": np.ones(shape=(1, 12), dtype="int32"),
+        "padding_mask": np.array([[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]]),
+    }
+
+    # Pretrained Qwen3-Omni backbone.
+    model = keras_hub.models.Qwen3OmniBackbone.from_preset(
+        "qwen3_omni_30b_a3b_en"
+    )
+    model(input_data)
+
+    # Randomly initialized text-only Qwen3-Omni backbone.
+    model = keras_hub.models.Qwen3OmniBackbone(
+        vocabulary_size=10,
+        num_layers=2,
+        num_query_heads=8,
+        num_key_value_heads=4,
+        head_dim=64,
+        hidden_dim=512,
+        intermediate_dim=1024,
+        moe_intermediate_dim=768,
+        num_experts=128,
+        top_k=8,
+    )
+    model(input_data)
+    ```
     """
 
     def __init__(
@@ -43,8 +139,8 @@ class Qwen3OmniBackbone(Backbone):
         intermediate_dim,
         moe_intermediate_dim,
         num_experts,
-        num_experts_per_tok,
-        norm_topk_prob=True,
+        top_k,
+        norm_top_k_prob=True,
         decoder_sparse_step=1,
         mlp_only_layers=(),
         rope_max_wavelength=1000000.0,
@@ -105,8 +201,8 @@ class Qwen3OmniBackbone(Backbone):
                 moe_intermediate_dim=moe_intermediate_dim,
                 head_dim=head_dim,
                 num_experts=num_experts,
-                top_k=num_experts_per_tok,
-                norm_top_k_prob=norm_topk_prob,
+                top_k=top_k,
+                norm_top_k_prob=norm_top_k_prob,
                 mrope_section=tuple(mrope_section),
                 rope_max_wavelength=rope_max_wavelength,
                 layer_norm_epsilon=layer_norm_epsilon,
@@ -280,8 +376,8 @@ class Qwen3OmniBackbone(Backbone):
         self.intermediate_dim = intermediate_dim
         self.moe_intermediate_dim = moe_intermediate_dim
         self.num_experts = num_experts
-        self.num_experts_per_tok = num_experts_per_tok
-        self.norm_topk_prob = norm_topk_prob
+        self.top_k = top_k
+        self.norm_top_k_prob = norm_top_k_prob
         self.decoder_sparse_step = decoder_sparse_step
         self.mlp_only_layers = tuple(mlp_only_layers or ())
         self.rope_max_wavelength = rope_max_wavelength
@@ -389,8 +485,8 @@ class Qwen3OmniBackbone(Backbone):
                 "intermediate_dim": self.intermediate_dim,
                 "moe_intermediate_dim": self.moe_intermediate_dim,
                 "num_experts": self.num_experts,
-                "num_experts_per_tok": self.num_experts_per_tok,
-                "norm_topk_prob": self.norm_topk_prob,
+                "top_k": self.top_k,
+                "norm_top_k_prob": self.norm_top_k_prob,
                 "decoder_sparse_step": self.decoder_sparse_step,
                 "mlp_only_layers": list(self.mlp_only_layers),
                 "rope_max_wavelength": self.rope_max_wavelength,

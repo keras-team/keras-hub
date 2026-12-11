@@ -9,8 +9,8 @@ from keras_hub.src.layers.modeling.transformer_layer_utils import (
 )
 from keras_hub.src.models.qwen3_moe.qwen3_moe_decoder import Qwen3MoeMLP
 from keras_hub.src.models.qwen3_moe.qwen3_moe_decoder import Qwen3SparseMoeBlock
-from keras_hub.src.models.qwen3_moe.qwen3_moe_layernorm import Qwen3MoeLayerNorm
 from keras_hub.src.models.qwen3_vl.qwen3_vl_attention import Qwen3VLAttention
+from keras_hub.src.models.qwen3_vl.qwen3_vl_layers import Qwen3VLLayerNorm
 from keras_hub.src.utils.keras_utils import clone_initializer
 
 
@@ -79,7 +79,7 @@ class Qwen3OmniTransformerDecoder(keras.layers.Layer):
         hidden_dim = input_shape[-1]
 
         # Pre-attention layer norm
-        self.pre_attention_norm = Qwen3MoeLayerNorm(
+        self.pre_attention_norm = Qwen3VLLayerNorm(
             epsilon=self.layer_norm_epsilon,
             dtype=self.dtype_policy,
             name="pre_attention_norm",
@@ -104,7 +104,7 @@ class Qwen3OmniTransformerDecoder(keras.layers.Layer):
         self.attention.build(input_shape)
 
         # Post-attention layer norm
-        self.post_attention_layernorm = Qwen3MoeLayerNorm(
+        self.post_attention_layernorm = Qwen3VLLayerNorm(
             epsilon=self.layer_norm_epsilon,
             dtype=self.dtype_policy,
             name="post_attention_layernorm",
@@ -130,7 +130,7 @@ class Qwen3OmniTransformerDecoder(keras.layers.Layer):
             self.dense_mlp = Qwen3MoeMLP(
                 intermediate_dim=self.intermediate_dim,
                 hidden_dim=hidden_dim,
-                activation_fn="silu",
+                activation_fn=keras.activations.serialize(self.activation),
                 layer_norm_epsilon=self.layer_norm_epsilon,
                 kernel_initializer=clone_initializer(self.kernel_initializer),
                 dtype=self.dtype_policy,

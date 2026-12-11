@@ -192,6 +192,12 @@ from keras_hub.src.models.qwen3_5.qwen3_5_video_converter import (
 from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_converter import (
     Qwen3ASRAudioConverter as Qwen3ASRAudioConverter,
 )
+from keras_hub.src.models.qwen3_omni.qwen3_omni_audio_converter import (
+    Qwen3OmniAudioConverter as Qwen3OmniAudioConverter,
+)
+from keras_hub.src.models.qwen3_omni.qwen3_omni_image_converter import (
+    Qwen3OmniImageConverter as Qwen3OmniImageConverter,
+)
 from keras_hub.src.models.qwen3_omni.qwen3_omni_video_converter import (
     Qwen3OmniVideoConverter as Qwen3OmniVideoConverter,
 )

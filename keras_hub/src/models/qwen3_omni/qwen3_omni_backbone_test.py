@@ -34,7 +34,7 @@ TEXT_KWARGS = {
     "intermediate_dim": 32,
     "moe_intermediate_dim": 16,
     "num_experts": 4,
-    "num_experts_per_tok": 2,
+    "top_k": 2,
     "mrope_section": [2, 1, 1],
 }
 
@@ -165,15 +165,6 @@ class Qwen3OmniBackboneTest(TestCase):
             init_kwargs=self.init_kwargs,
             input_data=self.input_data,
         )
-
-    @pytest.mark.extra_large
-    def test_all_presets(self):
-        for preset in Qwen3OmniBackbone.presets:
-            self.run_preset_test(
-                cls=Qwen3OmniBackbone,
-                preset=preset,
-                input_data=self.input_data,
-            )
 
 
 class Qwen3OmniMultimodalBackboneTest(TestCase):

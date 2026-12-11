@@ -8,14 +8,17 @@ from keras import ops
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.causal_lm_preprocessor import CausalLMPreprocessor
-from keras_hub.src.models.qwen2_vl.qwen2_vl_image_converter import (
-    Qwen2VLImageConverter,
+from keras_hub.src.models.qwen3_asr.qwen3_asr_causal_lm_preprocessor import (
+    _is_1d_audio_list,
 )
-from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_converter import (
-    Qwen3ASRAudioConverter,
+from keras_hub.src.models.qwen3_omni.qwen3_omni_audio_converter import (
+    Qwen3OmniAudioConverter,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_backbone import (
     Qwen3OmniBackbone,
+)
+from keras_hub.src.models.qwen3_omni.qwen3_omni_image_converter import (
+    Qwen3OmniImageConverter,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_tokenizer import (
     Qwen3OmniTokenizer,
@@ -179,32 +182,131 @@ def _audio_list(item):
     """Normalize the audio of one sample to a list of 1-D waveforms."""
     if item is None:
         return []
+    if isinstance(item, tuple):
+        item = list(item)
     if _is_ragged(item):
-        return [_dense(row) for row in item]
-    if isinstance(item, (list, tuple)):
-        return [convert_to_numpy(a).reshape(-1) for a in item]
-    array = convert_to_numpy(item)
-    if array.ndim == 1:
-        return [array]
-    return [row for row in array]
+        clips = [_dense(row) for row in item]
+    elif _is_1d_audio_list(item):
+        clips = [convert_to_numpy(item)]
+    elif isinstance(item, list):
+        clips = [convert_to_numpy(a) for a in item]
+    else:
+        array = convert_to_numpy(item)
+        clips = [array] if array.ndim == 1 else list(array)
+    for clip in clips:
+        if clip.ndim != 1:
+            raise ValueError(
+                "Audio clips must be rank 1 waveforms. Received a clip "
+                f"with shape {clip.shape}."
+            )
+    return clips
 
 
 @keras_hub_export("keras_hub.models.Qwen3OmniCausalLMPreprocessor")
 class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
     """Qwen3-Omni causal LM preprocessor.
 
-    Converts prompts with images, videos and audio into the batched model
-    inputs of `Qwen3OmniBackbone`. Media markers in the prompt are
-    expanded into one placeholder token per model token: `<|image_pad|>`
-    and `<|video_pad|>` span the merged grid, `<|audio_pad|>` spans the
-    downsampled audio length.
+    This preprocessor turns text, images, videos and audio into the inputs
+    of `Qwen3OmniBackbone`. With plain strings it behaves like the base
+    `CausalLMPreprocessor` and also returns text `position_ids`, which
+    works inside `tf.data`. With a dictionary that holds `"images"`,
+    `"videos"` and/or `"audio"`, the media is processed on the host in
+    Python. Inside a `tf.data` map, that path runs in `tf.py_function`.
+
+    A prompt marks where each image goes with `<|image_pad|>`, each video
+    with `<|video_pad|>` and each clip with `<|audio_pad|>`. Media are
+    consumed in the order of the markers. Each image or video marker is
+    expanded to one pad token per merged patch, and each audio marker to
+    one pad token per downsampled encoder frame. Video and audio markers
+    must not be interleaved: there is no equivalent of Hugging Face's
+    `use_audio_in_video`, so video and audio go in separate blocks with
+    text between them.
+
+    Args:
+        tokenizer: A `keras_hub.models.Qwen3OmniTokenizer` instance.
+        image_converter: A `keras_hub.layers.Qwen3OmniImageConverter`
+            instance or `None`. Required to pass images.
+        video_converter: A `keras_hub.layers.Qwen3OmniVideoConverter`
+            instance or `None`. Required to pass videos.
+        audio_converter: A `keras_hub.layers.Qwen3OmniAudioConverter`
+            instance or `None`. Required to pass audio.
+        sequence_length: int. The length of the packed inputs. Defaults to
+            `1024`, matching the other vision-language preprocessors.
+            Large images and videos can need more tokens than that; pass a
+            larger value per call when they do not fit.
+        add_start_token: bool. Whether to prepend the tokenizer start
+            token. Defaults to `False`.
+        add_end_token: bool. Whether to append the tokenizer end token
+            when calling the layer for training. Defaults to `True`.
+        default_video_fps: float. Frame rate assumed for a video that
+            comes without `"video_fps"`. Defaults to `24.0`, the HF
+            fallback.
+
+    Call arguments:
+        x: A string, a list of strings, or a dict with these keys:
+            `"prompts"`: a string or a list of strings.
+            `"images"`: optional. For a string prompt, an image or a list
+            of images, as `(height, width, 3)` arrays. For a list of
+            prompts, one such entry per prompt.
+            `"videos"`: optional. Same layout as `"images"`, with
+            `(frames, height, width, 3)` arrays holding every decoded
+            frame. Frames are chosen with
+            `video_converter.sample_frame_indices`.
+            `"video_fps"`: optional. Frame rate of each source video, laid
+            out like `"videos"`.
+            `"audio"`: optional. Same layout as `"images"`, with rank-1
+            arrays of mono waveform samples at 16 kHz. A bare list or
+            tuple of numbers is a single clip.
+        y: Label data. Should always be `None`, as the layer generates
+            labels.
+        sample_weight: Label weights. Should always be `None`.
+        sequence_length: Pass to override the configured sequence length.
+
+    Returns:
+        A dict with `"token_ids"` and `"padding_mask"` of shape `(batch,
+        sequence_length)` and `"position_ids"` of shape `(batch,
+        sequence_length, 3)`. When the preprocessor has an image or video
+        converter, the dict also holds `"pixel_values"`, `"image_grid_thw"`
+        and `"vision_indices"` as in `Qwen3VLCausalLMPreprocessor`. When it
+        has an audio converter, the dict also holds:
+        `"audio_features"`: float array `(num_clips, num_frames, num_mels)`.
+            The mel features of every clip, flattened across the batch in
+            sample order and zero-padded to the longest clip. Unlike the
+            per-sample keys, this and `"audio_lengths"` carry no batch
+            axis.
+        `"audio_lengths"`: int array `(num_clips,)`. The number of valid
+            mel frames of each flattened clip.
+        `"audio_indices"`: int tensor `(batch, num_audio_tokens)`. The
+            positions of the audio tokens within each sample, in the same
+            order the clips are flattened in `"audio_features"`. Samples
+            with fewer clips than the longest one are padded with
+            zero-length clips, and their extra indices point at padding
+            positions. The batch axis is dropped for a single string
+            prompt. Calling the layer returns `(x, y, sample_weight)` as
+            in the base class. Text-only inputs get the media keys with
+            zero-size media, so they fit a multimodal backbone.
+
+    Examples:
+    ```python
+    preprocessor = keras_hub.models.Qwen3OmniCausalLMPreprocessor.from_preset(
+        "qwen3_omni_30b_a3b_en"
+    )
+    prompt = (
+        "<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|>"
+        "Transcribe the audio.<|im_end|>\n<|im_start|>assistant\n"
+    )
+    audio = np.zeros((16000,), dtype="float32")
+    inputs = preprocessor.generate_preprocess(
+        {"prompts": prompt, "audio": [audio]}
+    )
+    ```
     """
 
     backbone_cls = Qwen3OmniBackbone
     tokenizer_cls = Qwen3OmniTokenizer
-    image_converter_cls = Qwen2VLImageConverter
+    image_converter_cls = Qwen3OmniImageConverter
     video_converter_cls = Qwen3OmniVideoConverter
-    audio_converter_cls = Qwen3ASRAudioConverter
+    audio_converter_cls = Qwen3OmniAudioConverter
 
     def __init__(
         self,
@@ -504,6 +606,15 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
             f"|(?P<image>{re.escape(tok.image_token)})"
             f"|(?P<audio>{re.escape(tok.audio_token)})"
         )
+        va = tok.video_token + tok.audio_token
+        av = tok.audio_token + tok.video_token
+        if va in prompt or av in prompt:
+            raise ValueError(
+                "Interleaved video and audio markers are not supported; "
+                "Hugging Face's `use_audio_in_video` has no equivalent "
+                "here. Pass video and audio as separate blocks with "
+                "text between them."
+            )
         merge = self._merge_size
         sample = {
             "patches": [],
@@ -668,7 +779,8 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
             )
             if len(positions) < length:
                 raise ValueError(
-                    "The media tokens do not fit in `sequence_length`."
+                    "The media tokens do not fit in `sequence_length`. "
+                    "Pass a larger `sequence_length`."
                 )
             positions = positions[:length]
             position_ids.append(positions + [[0, 0, 0]] * (total - length))
@@ -791,7 +903,7 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
                     "The vision tokens do not fit in `sequence_length`. "
                     f"Sample {b} needs {expected // self._merge_size**2} "
                     f"vision tokens but only {len(found)} are left after "
-                    "truncation."
+                    "truncation. Pass a larger `sequence_length`."
                 )
             indices.append(found)
         for b in range(len(samples)):
@@ -835,7 +947,8 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
                 raise ValueError(
                     "The audio tokens do not fit in `sequence_length`. "
                     f"Sample {b} has {expected_clips} audio clips but only "
-                    f"{len(runs)} audio runs are left after truncation."
+                    f"{len(runs)} audio runs are left after truncation. "
+                    "Pass a larger `sequence_length`."
                 )
             free = [i for i, keep in enumerate(padding_mask[b]) if not keep]
             sample_indices = []

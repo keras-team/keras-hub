@@ -482,6 +482,13 @@ class Qwen3VLCausalLMTest(TestCase):
             causal_lm.score(x, padding_mask=mask), expected, atol=1e-5
         )
 
+    def test_score_kwargs_match_dict(self):
+        causal_lm = Qwen3VLCausalLM(**self.init_kwargs)
+        x = self.preprocessor.generate_preprocess(
+            [" airplane at airport", " airplane"]
+        )
+        self.assertAllClose(causal_lm.score(**x), causal_lm.score(x), atol=1e-5)
+
     def test_score_multimodal_matches_forward(self):
         causal_lm = self._multimodal_model()
         prompt = self._multimodal_prompt()

@@ -1,20 +1,18 @@
 from unittest.mock import patch
 
+import keras
 import numpy as np
 import pytest
 from keras import ops
 
-from keras_hub.src.models.qwen2_vl.qwen2_vl_image_converter import (
-    Qwen2VLImageConverter,
-)
-from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_converter import (
-    Qwen3ASRAudioConverter,
-)
 from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
     Qwen3ASRAudioEncoder,
 )
 from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
     Qwen3ASRMultiModalProjector,
+)
+from keras_hub.src.models.qwen3_omni.qwen3_omni_audio_converter import (
+    Qwen3OmniAudioConverter,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_backbone import (
     Qwen3OmniBackbone,
@@ -25,8 +23,14 @@ from keras_hub.src.models.qwen3_omni.qwen3_omni_causal_lm import (
 from keras_hub.src.models.qwen3_omni.qwen3_omni_causal_lm_preprocessor import (
     Qwen3OmniCausalLMPreprocessor,
 )
+from keras_hub.src.models.qwen3_omni.qwen3_omni_image_converter import (
+    Qwen3OmniImageConverter,
+)
 from keras_hub.src.models.qwen3_omni.qwen3_omni_tokenizer import (
     Qwen3OmniTokenizer,
+)
+from keras_hub.src.models.qwen3_omni.qwen3_omni_video_converter import (
+    Qwen3OmniVideoConverter,
 )
 from keras_hub.src.models.qwen3_vl.qwen3_vl_vision_encoder import (
     Qwen3VLVisionEncoder,
@@ -73,7 +77,7 @@ class Qwen3OmniCausalLMTest(TestCase):
             "intermediate_dim": 32,
             "moe_intermediate_dim": 16,
             "num_experts": 4,
-            "num_experts_per_tok": 2,
+            "top_k": 2,
             "mrope_section": [2, 1, 1],
         }
         self.backbone = Qwen3OmniBackbone(**self.text_kwargs)
@@ -125,16 +129,22 @@ class Qwen3OmniCausalLMTest(TestCase):
         return model
 
     def _media_preprocessor(self, sequence_length=24):
+        image_converter = Qwen3OmniImageConverter(
+            patch_size=4,
+            temporal_patch_size=2,
+            merge_size=2,
+            min_pixels=64,
+            max_pixels=1024,
+        )
         return Qwen3OmniCausalLMPreprocessor(
             self.preprocessor.tokenizer,
-            image_converter=Qwen2VLImageConverter(
-                patch_size=4,
-                temporal_patch_size=2,
-                merge_size=2,
+            image_converter=image_converter,
+            video_converter=Qwen3OmniVideoConverter(
+                image_converter=image_converter,
                 min_pixels=64,
                 max_pixels=1024,
             ),
-            audio_converter=Qwen3ASRAudioConverter(
+            audio_converter=Qwen3OmniAudioConverter(
                 num_mels=8,
                 n_window=8,
                 min_length=1600,
@@ -269,6 +279,35 @@ class Qwen3OmniCausalLMTest(TestCase):
         batched = causal_lm.generate({"prompts": [prompt], "audio": [[audio]]})
         self.assertEqual([single], batched)
 
+    def test_embed_prompt_scatters_audio_embeddings(self):
+        # Greedy output with random weights collapses onto the same tokens
+        # whatever the input, so the audio interleave is checked on the
+        # embeddings themselves: the generation path must place the audio
+        # rows at the audio token positions and leave the rest as text.
+        causal_lm = self._multimodal_model(self._media_preprocessor())
+        backbone = causal_lm.backbone
+        token_ids = ops.convert_to_tensor([[3, 4, 5, 6, 7, 8]])
+        audio_indices = ops.convert_to_tensor([[2, 3]])
+        rng = np.random.RandomState(0)
+        audio_embeddings = ops.convert_to_tensor(
+            rng.randn(2, backbone.hidden_dim).astype("float32")
+        )
+        x, _ = causal_lm._embed_prompt(
+            token_ids,
+            None,
+            [],
+            None,
+            audio_embeddings=audio_embeddings,
+            audio_indices=audio_indices,
+        )
+        x = ops.convert_to_numpy(x)[0]
+        text = ops.convert_to_numpy(backbone.token_embedding(token_ids))[0]
+        audio_embeddings = ops.convert_to_numpy(audio_embeddings)
+        for pos in (0, 1, 4, 5):
+            self.assertAllClose(x[pos], text[pos], atol=_atol(1e-5))
+        self.assertAllClose(x[2], audio_embeddings[0], atol=_atol(1e-5))
+        self.assertAllClose(x[3], audio_embeddings[1], atol=_atol(1e-5))
+
     def test_generate_with_image_and_audio(self):
         preprocessor = self._media_preprocessor(sequence_length=32)
         causal_lm = self._multimodal_model(preprocessor)
@@ -397,13 +436,23 @@ class Qwen3OmniCausalLMTest(TestCase):
         )
 
     def test_score_multimodal_matches_forward(self):
-        causal_lm = self._multimodal_model(self._media_preprocessor())
-        prompt = "<|vision_start|><|image_pad|><|vision_end|> airplane"
+        causal_lm = self._multimodal_model(
+            self._media_preprocessor(sequence_length=32)
+        )
+        prompt = (
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        )
         image = np.random.RandomState(0).randint(
             0, 255, (16, 16, 3), dtype="uint8"
         )
+        audio = (
+            np.random.RandomState(0)
+            .uniform(-1, 1, size=(3200,))
+            .astype("float32")
+        )
         x = causal_lm.preprocessor.generate_preprocess(
-            {"prompts": [prompt], "images": [[image]]}
+            {"prompts": [prompt], "images": [[image]], "audio": [[audio]]}
         )
         # The preprocessor output is a valid `score` call: the media keys
         # are fed to the backbone together with the token ids.
@@ -417,18 +466,33 @@ class Qwen3OmniCausalLMTest(TestCase):
         )
 
     def test_score_loss(self):
-        causal_lm = Qwen3OmniCausalLM(**self.init_kwargs)
-        x = self.preprocessor.generate_preprocess([" airplane at airport"])
+        causal_lm = self._multimodal_model(self._media_preprocessor())
+        prompt = "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        audio = (
+            np.random.RandomState(0)
+            .uniform(-1, 1, size=(3200,))
+            .astype("float32")
+        )
+        x = causal_lm.preprocessor.generate_preprocess(
+            {"prompts": [prompt], "audio": [[audio]]}
+        )
         target_ids = np.roll(ops.convert_to_numpy(x["token_ids"]), -1, axis=1)
         loss = causal_lm.score(
-            x["token_ids"],
-            x["padding_mask"],
+            **x,
             scoring_mode="loss",
             target_ids=target_ids,
         )
-        # The loss is per token, matching the library-wide contract.
         self.assertEqual(ops.shape(loss), ops.shape(x["token_ids"]))
-        self.assertTrue(np.isfinite(ops.convert_to_numpy(loss)).all())
+        logits = causal_lm.score(**x)
+        per_token_loss_fn = keras.losses.SparseCategoricalCrossentropy(
+            from_logits=True, reduction="none"
+        )
+        expected = per_token_loss_fn(target_ids, logits)
+        self.assertAllClose(
+            ops.convert_to_numpy(loss),
+            ops.convert_to_numpy(expected),
+            atol=_atol(1e-5),
+        )
         with self.assertRaisesRegex(ValueError, "target_ids"):
             causal_lm.score(x["token_ids"], scoring_mode="loss")
 
@@ -459,11 +523,56 @@ class Qwen3OmniCausalLMTest(TestCase):
             input_data=self.input_data,
         )
 
-    @pytest.mark.extra_large
-    def test_all_presets(self):
-        for preset in Qwen3OmniCausalLM.presets:
-            self.run_preset_test(
-                cls=Qwen3OmniCausalLM,
-                preset=preset,
-                input_data=self.input_data,
-            )
+    @pytest.mark.large
+    def test_preset_roundtrip(self):
+        causal_lm = self._multimodal_model(
+            self._media_preprocessor(sequence_length=32)
+        )
+        prompt = (
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        )
+        image = np.random.RandomState(0).randint(
+            0, 255, (16, 16, 3), dtype="uint8"
+        )
+        audio = (
+            np.random.RandomState(0)
+            .uniform(-1, 1, size=(3200,))
+            .astype("float32")
+        )
+        x = causal_lm.preprocessor.generate_preprocess(
+            {"prompts": [prompt], "images": [[image]], "audio": [[audio]]}
+        )
+        expected = causal_lm(x)
+
+        import os
+
+        preset_dir = os.path.join(self.get_temp_dir(), "preset")
+        causal_lm.save_to_preset(preset_dir)
+        restored = Qwen3OmniCausalLM.from_preset(preset_dir)
+        self.assertAllClose(
+            ops.convert_to_numpy(restored(x)),
+            ops.convert_to_numpy(expected),
+            atol=1e-5,
+        )
+
+        # The standalone converter classes resolve on the saved preset.
+        from keras_hub.src.layers.preprocessing.audio_converter import (
+            AudioConverter,
+        )
+        from keras_hub.src.layers.preprocessing.image_converter import (
+            ImageConverter,
+        )
+        from keras_hub.src.layers.preprocessing.video_converter import (
+            VideoConverter,
+        )
+
+        self.assertIsInstance(
+            ImageConverter.from_preset(preset_dir), Qwen3OmniImageConverter
+        )
+        self.assertIsInstance(
+            AudioConverter.from_preset(preset_dir), Qwen3OmniAudioConverter
+        )
+        self.assertIsInstance(
+            VideoConverter.from_preset(preset_dir), Qwen3OmniVideoConverter
+        )

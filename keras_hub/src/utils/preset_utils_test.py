@@ -7,6 +7,8 @@ import keras
 import pytest
 from absl.testing import parameterized
 
+from keras_hub.src.layers.preprocessing.image_converter import ImageConverter
+from keras_hub.src.layers.preprocessing.video_converter import VideoConverter
 from keras_hub.src.models.albert.albert_text_classifier import (
     AlbertTextClassifier,
 )
@@ -302,3 +304,43 @@ class PresetUtilsTest(TestCase):
         self.assertEqual(
             copy_url, "gs://bucket/model/assets/tokenizer/vocabulary.txt"
         )
+
+
+class SavePreprocessorTest(TestCase):
+    def _save(self, preprocessor):
+        preset_dir = os.path.join(self.get_temp_dir(), "preset")
+        preprocessor.save_to_preset(preset_dir)
+        return preset_dir
+
+    def test_flat_preprocessor_writes_no_converters(self):
+        preprocessor = Preprocessor()
+        files = os.listdir(self._save(preprocessor))
+        self.assertNotIn("image_converter.json", files)
+        self.assertNotIn("video_converter.json", files)
+        self.assertNotIn("audio_converter.json", files)
+
+    def test_top_level_image_converter_wins_over_nested(self):
+        # The video converter builds a nested image converter with frame
+        # size 32, the preprocessor's own has 16: the top level must win.
+        preprocessor = Preprocessor()
+        preprocessor.image_converter = ImageConverter(image_size=(16, 16))
+        preprocessor.video_converter = VideoConverter(image_size=(32, 32))
+        preset_dir = self._save(preprocessor)
+        with open(os.path.join(preset_dir, "image_converter.json")) as f:
+            config = json.load(f)
+        self.assertEqual(config["config"]["image_size"], [16, 16])
+        self.assertIn("video_converter.json", os.listdir(preset_dir))
+
+    def test_video_only_preprocessor_writes_no_image_converter(self):
+        preprocessor = Preprocessor()
+        preprocessor.video_converter = VideoConverter(image_size=(32, 32))
+        files = os.listdir(self._save(preprocessor))
+        self.assertIn("video_converter.json", files)
+        self.assertNotIn("image_converter.json", files)
+
+    def test_image_only_preprocessor_writes_image_converter(self):
+        preprocessor = Preprocessor()
+        preprocessor.image_converter = ImageConverter(image_size=(16, 16))
+        files = os.listdir(self._save(preprocessor))
+        self.assertIn("image_converter.json", files)
+        self.assertNotIn("video_converter.json", files)

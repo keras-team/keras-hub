@@ -62,7 +62,6 @@ class Qwen3OmniTokenizer(BytePairTokenizer):
     ):
         self._add_special_token("<|im_end|>", "end_token")
         self._add_special_token("<|endoftext|>", "pad_token")
-        # The second end token in the HF `generation_config.json`.
         self._add_special_token("<|endoftext|>", "end_token2")
         self._add_special_token("<|im_start|>", "im_start_token")
         self._add_special_token("<|vision_start|>", "vision_start_token")

@@ -46,18 +46,14 @@ def _compute_scale_offset(image_mean, image_std, rescale_factor=1.0 / 255):
 def convert_backbone_config(transformers_config, cls=None, **kwargs):
     """Convert HuggingFace Qwen3-Omni config to KerasHub config."""
     dtype = kwargs.pop("dtype", None)
-    thinker_config = transformers_config.get("thinker_config", {})
-    text_config = thinker_config.get("text_config", transformers_config)
+    thinker_config = transformers_config["thinker_config"]
+    text_config = thinker_config["text_config"]
     # transformers 4.x stores `rope_scaling`, 5.x stores `rope_parameters`.
     rope_params = (
-        text_config.get("rope_parameters")
-        or text_config.get("rope_scaling")
-        or {}
+        text_config.get("rope_parameters") or text_config["rope_scaling"]
     )
-    rope_theta = rope_params.get("rope_theta")
-    if rope_theta is None:
-        rope_theta = text_config.get("rope_theta", 1000000.0)
-    mrope_section = rope_params.get("mrope_section", [24, 20, 20])
+    rope_theta = rope_params.get("rope_theta") or text_config["rope_theta"]
+    mrope_section = rope_params["mrope_section"]
     backbone_config = {
         "dtype": dtype,
         "vocabulary_size": text_config["vocab_size"],
@@ -69,15 +65,16 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
         "intermediate_dim": text_config["intermediate_size"],
         "moe_intermediate_dim": text_config["moe_intermediate_size"],
         "num_experts": text_config["num_experts"],
-        "num_experts_per_tok": text_config["num_experts_per_tok"],
-        "norm_topk_prob": text_config["norm_topk_prob"],
+        "top_k": text_config["num_experts_per_tok"],
+        "norm_top_k_prob": text_config["norm_topk_prob"],
         "decoder_sparse_step": text_config["decoder_sparse_step"],
         "layer_norm_epsilon": text_config["rms_norm_eps"],
         "rope_max_wavelength": rope_theta,
         "mrope_section": tuple(mrope_section),
         "router_aux_loss_coefficient": text_config["router_aux_loss_coef"],
-        "mlp_only_layers": text_config.get("mlp_only_layers", []),
-        "tie_word_embeddings": text_config.get("tie_word_embeddings", False),
+        "mlp_only_layers": text_config["mlp_only_layers"],
+        "tie_word_embeddings": text_config["tie_word_embeddings"],
+        "dropout": text_config["attention_dropout"],
     }
 
     audio_config = thinker_config.get("audio_config")
@@ -89,6 +86,9 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
             Qwen3ASRMultiModalProjector,
         )
 
+        post_cnn_len = audio_config["n_window"] * 2
+        for _ in range(3):
+            post_cnn_len = (post_cnn_len + 2 - 3) // 2 + 1
         backbone_config["audio_encoder"] = Qwen3ASRAudioEncoder(
             num_mel_bins=audio_config["num_mel_bins"],
             num_layers=audio_config["encoder_layers"],
@@ -98,12 +98,14 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
             downsample_hidden_size=audio_config["downsample_hidden_size"],
             n_window=audio_config["n_window"],
             n_window_infer=audio_config["n_window_infer"],
+            dropout=audio_config["dropout"],
+            max_position_embeddings=post_cnn_len,
             dtype=dtype,
         )
         backbone_config["audio_projector"] = Qwen3ASRMultiModalProjector(
             d_model=audio_config["d_model"],
             output_dim=audio_config["output_dim"],
-            activation="gelu",
+            activation=audio_config["activation_function"],
             dtype=dtype,
         )
 
@@ -124,10 +126,12 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
             temporal_patch_size=vision_config["temporal_patch_size"],
             in_channels=vision_config["in_channels"],
             spatial_merge_size=vision_config["spatial_merge_size"],
-            # The released config omits `num_position_embeddings`; the HF
-            # class default of 2304 applies.
+            # The released configs omit `num_position_embeddings`; it is
+            # the square of the image size in patches.
             num_position_embeddings=vision_config.get(
-                "num_position_embeddings", 2304
+                "num_position_embeddings",
+                (vision_config["image_size"] // vision_config["patch_size"])
+                ** 2,
             ),
             dtype=dtype,
         )
@@ -574,6 +578,13 @@ def convert_weights(backbone, loader, transformers_config):
     _audit_weights(backbone, loader, ported_hf_keys)
 
 
+def _checkpoint_keys(loader):
+    if loader.safetensor_config is not None:
+        return set(loader.safetensor_config["weight_map"])
+    # Porting opened the single safetensors file, which cached its keys.
+    return set().union(*loader.safetensor_keys.values())
+
+
 def _audit_weights(backbone, loader, ported_hf_keys):
     """Verify every expected HF Thinker weight was ported.
 
@@ -584,14 +595,7 @@ def _audit_weights(backbone, loader, ported_hf_keys):
     - ``talker.*``   Talker speech decoder (not implemented in KerasHub)
     - ``code2wav.*`` Talker-side vocoder
     """
-    if (
-        not hasattr(loader, "safetensor_config")
-        or loader.safetensor_config is None
-    ):
-        print("[AUDIT] No safetensor config found — skipping weight audit.")
-        return
-
-    all_hf_keys = set(loader.safetensor_config["weight_map"].keys())
+    all_hf_keys = _checkpoint_keys(loader)
 
     skip_prefixes = ("mtp.", "talker.", "code2wav.")
     skipped_keys = {
@@ -608,17 +612,10 @@ def _audit_weights(backbone, loader, ported_hf_keys):
 
     unported = expected_keys - normalized_ported
     if unported:
-        print(f"[AUDIT] WARNING: {len(unported)} HF weight(s) NOT ported:")
-        for key in sorted(unported):
-            print(f"    - {key}")
-    else:
-        print(
-            f"[AUDIT] All {len(expected_keys)} expected Thinker weights "
-            f"ported successfully "
-            f"({len(skipped_keys)} talker/mtp/code2wav keys skipped)."
+        raise ValueError(
+            f"{len(unported)} HF checkpoint key(s) were not ported into "
+            f"the backbone: {sorted(unported)[:20]}"
         )
-
-    print(f"[AUDIT] KerasHub parameter count: {backbone.count_params():,}")
 
 
 def load_image_converter_config(preset, transformers_config):
@@ -627,7 +624,7 @@ def load_image_converter_config(preset, transformers_config):
     Hugging Face processes Qwen3-Omni images with `Qwen2VLImageProcessor`,
     whose keys sit at the top level of `preprocessor_config.json`.
     """
-    thinker_config = transformers_config.get("thinker_config", {})
+    thinker_config = transformers_config["thinker_config"]
     vision_config = thinker_config.get("vision_config")
     if vision_config is None:
         return None
@@ -636,23 +633,23 @@ def load_image_converter_config(preset, transformers_config):
         "patch_size": vision_config["patch_size"],
         "temporal_patch_size": vision_config["temporal_patch_size"],
         "merge_size": vision_config["spatial_merge_size"],
-        "min_pixels": preprocessor_config.get("min_pixels", 3136),
-        "max_pixels": preprocessor_config.get("max_pixels", 12845056),
-        "image_mean": preprocessor_config.get("image_mean", [0.5, 0.5, 0.5]),
-        "image_std": preprocessor_config.get("image_std", [0.5, 0.5, 0.5]),
+        "min_pixels": preprocessor_config["min_pixels"],
+        "max_pixels": preprocessor_config["max_pixels"],
+        "image_mean": preprocessor_config["image_mean"],
+        "image_std": preprocessor_config["image_std"],
     }
 
 
 def _build_image_converter(preset, transformers_config):
     """The image converter instance shared with the video converter."""
-    from keras_hub.src.models.qwen2_vl.qwen2_vl_image_converter import (
-        Qwen2VLImageConverter,
+    from keras_hub.src.models.qwen3_omni.qwen3_omni_image_converter import (
+        Qwen3OmniImageConverter,
     )
 
     config = load_image_converter_config(preset, transformers_config)
     if config is None:
         return None
-    return Qwen2VLImageConverter(**config)
+    return Qwen3OmniImageConverter(**config)
 
 
 def load_video_converter_config(preset, transformers_config):
@@ -662,7 +659,7 @@ def load_video_converter_config(preset, transformers_config):
     per-frame pixel budget, read from `video_preprocessor_config.json`
     when the preset ships one.
     """
-    thinker_config = transformers_config.get("thinker_config", {})
+    thinker_config = transformers_config["thinker_config"]
     vision_config = thinker_config.get("vision_config")
     if vision_config is None:
         return None
@@ -670,40 +667,38 @@ def load_video_converter_config(preset, transformers_config):
     try:
         video_cfg = load_json(preset, "video_preprocessor_config.json")
     except FileNotFoundError:
+        # The released checkpoints ship no `video_preprocessor_config.json`;
+        # the bounds then are the HF processor class defaults.
         video_cfg = {}
     return {
         "image_converter": image_converter,
-        "min_pixels": video_cfg.get("min_pixels", 128 * 1024),
-        "max_pixels": video_cfg.get("max_pixels", 768 * 1024),
+        "min_pixels": video_cfg.get("min_pixels", 128 * 32 * 32),
+        "max_pixels": video_cfg.get("max_pixels", 768 * 32 * 32),
     }
 
 
 def load_audio_converter_config(preset, transformers_config):
     """Return kwargs for `Qwen3ASRAudioConverter`, or None for text-only."""
-    thinker_config = transformers_config.get("thinker_config", {})
+    thinker_config = transformers_config["thinker_config"]
     audio_config = thinker_config.get("audio_config")
     if audio_config is None:
         return None
     preprocessor_config = load_json(preset, "preprocessor_config.json")
     return {
-        "num_mels": preprocessor_config.get(
-            "feature_size", audio_config.get("num_mel_bins", 128)
-        ),
-        "num_fft_bins": preprocessor_config.get("n_fft", 400),
-        "stride": preprocessor_config.get("hop_length", 160),
-        "sampling_rate": preprocessor_config.get("sampling_rate", 16000),
-        "n_window": audio_config.get("n_window", 50),
+        "num_mels": preprocessor_config["feature_size"],
+        "num_fft_bins": preprocessor_config["n_fft"],
+        "stride": preprocessor_config["hop_length"],
+        "sampling_rate": preprocessor_config["sampling_rate"],
+        "n_window": audio_config["n_window"],
     }
 
 
 def load_preprocessor_config(preset, transformers_config):
     """Return kwargs for `Qwen3OmniCausalLMPreprocessor`."""
-    thinker_config = transformers_config.get("thinker_config", {})
+    thinker_config = transformers_config["thinker_config"]
     return {
-        # Position ids scale media time by this factor; the released
-        # checkpoints use 13, but it is a per-checkpoint setting.
         "position_id_per_seconds": float(
-            thinker_config.get("position_id_per_seconds", 25.0)
+            thinker_config["position_id_per_seconds"]
         ),
     }
 

@@ -303,15 +303,24 @@ class TestQwen3OmniConverter(TestCase):
         preset = os.path.join(self.get_temp_dir(), "tiny_qwen3_omni")
         model.save_pretrained(preset)
 
-        # Mirror the legacy rope layout shipped by the released checkpoints.
+        # Mirror the legacy layout shipped by the released checkpoints.
         config_path = os.path.join(preset, "config.json")
         with open(config_path) as file:
             serialized = json.load(file)
-        text_config = serialized["thinker_config"]["text_config"]
+        thinker_config = serialized["thinker_config"]
+        text_config = thinker_config["text_config"]
         rope_parameters = text_config.pop("rope_parameters", None)
         if rope_parameters:
             text_config["rope_theta"] = rope_parameters.pop("rope_theta")
             text_config["rope_scaling"] = rope_parameters
+        if "tie_word_embeddings" in thinker_config:
+            text_config["tie_word_embeddings"] = thinker_config.pop(
+                "tie_word_embeddings"
+            )
+        vision_config = thinker_config.get("vision_config")
+        if vision_config is not None:
+            vision_config.pop("num_position_embeddings", None)
+            vision_config["image_size"] = 768
         with open(config_path, "w") as file:
             json.dump(serialized, file, indent=2)
 
@@ -485,7 +494,7 @@ class TestQwen3OmniConverter(TestCase):
         self.assertEqual(keras_config["num_query_heads"], 4)
         self.assertEqual(keras_config["num_key_value_heads"], 2)
         self.assertEqual(keras_config["num_experts"], 4)
-        self.assertEqual(keras_config["num_experts_per_tok"], 2)
+        self.assertEqual(keras_config["top_k"], 2)
         self.assertEqual(keras_config["rope_max_wavelength"], 1000000.0)
         self.assertEqual(keras_config["mrope_section"], (4, 2, 2))
         vision_encoder = keras_config["vision_encoder"]
