@@ -343,3 +343,75 @@ class RotaryEmbeddingTest(TestCase):
             layer(ops.ones((1, 1, 2, 4)), start_index=12),
             ops.convert_to_tensor(expected),
         )
+
+    def _dynamic_ntk_reference(self, inputs, base, factor, original_max):
+        # NumPy port of `_compute_dynamic_ntk_parameters` and
+        # `apply_rotary_pos_emb` from Huggingface transformers, for inputs of
+        # shape `(batch, seq_len, num_heads, dim)` at positions `arange(seq)`.
+        seq_len, dim = inputs.shape[1], inputs.shape[-1]
+        length = max(seq_len, original_max)
+        base = base * ((factor * length / original_max) - (factor - 1)) ** (
+            dim / (dim - 2)
+        )
+        inv_freq = 1.0 / (base ** (np.arange(0, dim, 2) / dim))
+        freqs = np.outer(np.arange(seq_len), inv_freq)
+        emb = np.concatenate([freqs, freqs], axis=-1)[None, :, None, :]
+        x1, x2 = np.split(inputs, 2, axis=-1)
+        rotated = np.concatenate([-x2, x1], axis=-1)
+        return inputs * np.cos(emb) + rotated * np.sin(emb)
+
+    def test_dynamic_rope_scaling_within_original_context(self):
+        # Dynamic NTK scaling leaves sequences that fit in the original
+        # context untouched.
+        inputs = np.random.uniform(size=(1, 8, 2, 8)).astype("float32")
+        layer = RotaryEmbedding(
+            max_wavelength=100.0,
+            rope_type="dynamic",
+            scaling_factor=4.0,
+            original_max_position_embeddings=16,
+        )
+        self.assertAllClose(
+            layer(inputs), RotaryEmbedding(max_wavelength=100.0)(inputs)
+        )
+
+    def test_dynamic_rope_scaling_beyond_original_context(self):
+        inputs = np.random.uniform(size=(1, 24, 2, 8)).astype("float32")
+        layer = RotaryEmbedding(
+            max_wavelength=100.0,
+            rope_type="dynamic",
+            scaling_factor=4.0,
+            original_max_position_embeddings=16,
+        )
+        expected = self._dynamic_ntk_reference(
+            inputs, base=100.0, factor=4.0, original_max=16
+        )
+        self.assertAllClose(layer(inputs), expected, atol=1e-5)
+
+    def test_dynamic_rope_scaling_with_kv_cache(self):
+        # A cached decoding step at `start_index` sees a sequence of length
+        # `start_index + 1`, so it matches the last row of a full pass.
+        inputs = np.random.uniform(size=(1, 24, 2, 8)).astype("float32")
+        layer = RotaryEmbedding(
+            max_wavelength=100.0,
+            rope_type="dynamic",
+            scaling_factor=4.0,
+            original_max_position_embeddings=16,
+        )
+        full = layer(inputs)
+        step = layer(inputs[:, -1:], start_index=23)
+        self.assertAllClose(step, full[:, -1:], atol=1e-5)
+
+    def test_dynamic_rope_scaling_with_denominator_dim_of_two(self):
+        # `denominator_dim - 2` is zero, so the layer clamps it to 1. The
+        # scaled base must stay finite: 100 * (4 * 24 / 16 - 3) ** 2 = 900.
+        layer = RotaryEmbedding(
+            max_wavelength=100.0,
+            rope_type="dynamic",
+            scaling_factor=4.0,
+            original_max_position_embeddings=16,
+            denominator_dim=2,
+        )
+        self.assertAllClose(
+            layer._get_dynamic_inverse_freq(8, seq_len=24),
+            1.0 / 900.0 ** np.arange(4),
+        )
