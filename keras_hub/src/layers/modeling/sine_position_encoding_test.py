@@ -30,13 +30,16 @@ class SinePositionEncodingTest(TestCase):
             expected_output_shape=(1, 2, 4, 6),
         )
 
-    def test_half_precision_matches_float32_reference(self):
-        seq_length, hidden_size = 1024, 32
-        positions = np.arange(seq_length, dtype="float64")[:, None]
+    def _reference_encodings(self, positions, hidden_size):
+        positions = np.asarray(positions, dtype="float64")[..., None]
         index = np.arange(hidden_size)
         timescales = (1 / 10000) ** (2 * (index // 2) / hidden_size)
-        angles = positions * timescales[None]
-        expected = np.where(index % 2 == 0, np.sin(angles), np.cos(angles))
+        angles = positions * timescales
+        return np.where(index % 2 == 0, np.sin(angles), np.cos(angles))
+
+    def test_half_precision_matches_float64_reference(self):
+        seq_length, hidden_size = 1024, 32
+        expected = self._reference_encodings(np.arange(seq_length), hidden_size)
         for dtype in ("float16", "bfloat16"):
             layer = SinePositionEncoding(dtype=dtype)
             inputs = ops.zeros((1, seq_length, hidden_size), dtype=dtype)
@@ -44,6 +47,42 @@ class SinePositionEncodingTest(TestCase):
                 0
             ]
             self.assertAllClose(outputs, expected, atol=1e-2)
+
+    def test_half_precision_start_index(self):
+        seq_length, hidden_size, start_index = 4, 32, 1001
+        expected = self._reference_encodings(
+            np.arange(seq_length) + start_index, hidden_size
+        )
+        for dtype in ("float16", "bfloat16"):
+            layer = SinePositionEncoding(dtype=dtype)
+            inputs = ops.zeros((1, seq_length, hidden_size), dtype=dtype)
+            outputs = layer(inputs, start_index=start_index)
+            outputs = ops.convert_to_numpy(ops.cast(outputs, "float32"))[0]
+            self.assertAllClose(outputs, expected, atol=1e-2)
+
+    def test_half_precision_positions(self):
+        seq_length, hidden_size = 4, 32
+        positions = np.array([[1001, 1002, 1003, 1004]])
+        expected = self._reference_encodings(positions, hidden_size)
+        for dtype in ("float16", "bfloat16"):
+            for positions_dtype in ("int32", "float32"):
+                layer = SinePositionEncoding(dtype=dtype)
+                inputs = ops.zeros((1, seq_length, hidden_size), dtype=dtype)
+                outputs = layer(
+                    inputs, positions=positions.astype(positions_dtype)
+                )
+                outputs = ops.convert_to_numpy(ops.cast(outputs, "float32"))
+                self.assertAllClose(outputs, expected, atol=1e-2)
+
+    def test_large_start_index_float32(self):
+        seq_length, hidden_size = 4, 32
+        expected = self._reference_encodings(
+            np.arange(seq_length) + 100000, hidden_size
+        )
+        layer = SinePositionEncoding(dtype="float32")
+        inputs = ops.zeros((1, seq_length, hidden_size))
+        outputs = ops.convert_to_numpy(layer(inputs, start_index=100000))[0]
+        self.assertAllClose(outputs, expected, atol=1e-2)
 
     def test_static_layer_output_shape(self):
         pos_encoding = SinePositionEncoding()

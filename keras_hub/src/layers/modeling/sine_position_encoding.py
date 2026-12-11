@@ -59,6 +59,9 @@ class SinePositionEncoding(keras.layers.Layer):
         max_wavelength=10000,
         **kwargs,
     ):
+        # The inputs are only used for their shape, and `positions` must not be
+        # rounded to the compute dtype before `call()`, so skip autocasting.
+        kwargs.setdefault("autocast", False)
         super().__init__(**kwargs)
         self.max_wavelength = max_wavelength
         self.built = True
@@ -68,14 +71,20 @@ class SinePositionEncoding(keras.layers.Layer):
         seq_length = shape[-2]
         hidden_size = shape[-1]
 
-        # Compute the encodings in float32 and cast at the end. Positions and
-        # timescales lose too much precision in float16/bfloat16 (bfloat16
-        # cannot represent integers above 256 exactly).
+        # Compute the encodings in float32 for half-precision dtypes and cast
+        # at the end. Positions and timescales lose too much precision in
+        # float16/bfloat16 (bfloat16 cannot represent integers above 256).
+        compute_dtype = self.compute_dtype
+        dtype = (
+            "float32"
+            if compute_dtype in ("float16", "bfloat16")
+            else (compute_dtype)
+        )
         if positions is None:
             positions = ops.arange(seq_length)
-            positions = ops.cast(positions + start_index, "float32")
+            positions = ops.cast(positions + start_index, dtype)
         else:
-            positions = ops.cast(positions, "float32")
+            positions = ops.cast(positions, dtype)
 
         # Take care of unbatched `positions`.
         if len(ops.shape(positions)) == 1:
@@ -83,23 +92,21 @@ class SinePositionEncoding(keras.layers.Layer):
 
         min_freq = 1 / self.max_wavelength
         timescales = ops.power(
-            ops.cast(min_freq, "float32"),
-            ops.cast(2 * (ops.arange(hidden_size) // 2), "float32")
-            / ops.cast(hidden_size, "float32"),
+            ops.cast(min_freq, dtype),
+            ops.cast(2 * (ops.arange(hidden_size) // 2), dtype)
+            / ops.cast(hidden_size, dtype),
         )
         angles = ops.einsum("bi,j->bij", positions, timescales)
 
         # even indices are sine, odd are cosine
-        cos_mask = ops.cast(ops.arange(hidden_size) % 2, "float32")
+        cos_mask = ops.cast(ops.arange(hidden_size) % 2, dtype)
         sin_mask = 1 - cos_mask
 
         # embedding shape is `[bsz (or 1), seq_length, hidden_size]`.
         positional_encodings = ops.einsum(
             "bij,j->bij", ops.sin(angles), sin_mask
         ) + ops.einsum("bij,j->bij", ops.cos(angles), cos_mask)
-        positional_encodings = ops.cast(
-            positional_encodings, self.compute_dtype
-        )
+        positional_encodings = ops.cast(positional_encodings, compute_dtype)
         return ops.broadcast_to(positional_encodings, shape)
 
     def get_config(self):
