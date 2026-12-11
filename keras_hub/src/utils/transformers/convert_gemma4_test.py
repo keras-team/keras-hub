@@ -250,6 +250,78 @@ class ConvertGemma4Test(TestCase):
         self.assertEqual(kwargs["global_head_dim"], 32)
         self.assertIsNone(kwargs["num_global_key_value_heads"])
 
+        # 9. Top-level `num_key_value_heads` omitted: per-layer overrides are
+        # compared against the converter's default (1), so an explicit
+        # per-layer value of 1 agrees with layers that omit it.
+        for attention_k_eq_v, expected in ((False, None), (True, 1)):
+            cfg = _tiny_text_config()
+            del cfg["num_key_value_heads"]
+            cfg["attention_k_eq_v"] = attention_k_eq_v
+            cfg["per_layer_config"] = {
+                "01": {"head_dim": 32, "num_key_value_heads": 1},
+                "03": {"head_dim": 32},
+            }
+            kwargs = convert_backbone_config(cfg)
+            self.assertEqual(kwargs["num_key_value_heads"], 1)
+            self.assertEqual(kwargs["global_head_dim"], 32)
+            self.assertEqual(kwargs["num_global_key_value_heads"], expected)
+
+    def test_convert_backbone_config_cellgemma_e4b(self):
+        # Attention fields of `google/cellgemma-e4b/config.json`, saved with
+        # transformers 5.18 in the `per_layer_config` schema.
+        layer_types = (["sliding_attention"] * 5 + ["full_attention"]) * 7
+        cfg = {
+            "model_type": "gemma4_text",
+            "vocab_size": 282240,
+            "vocab_size_per_layer_input": 282240,
+            "hidden_size": 2560,
+            "hidden_size_per_layer_input": 256,
+            "intermediate_size": 10240,
+            "num_hidden_layers": 42,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "attention_k_eq_v": False,
+            "num_kv_shared_layers": 18,
+            "use_double_wide_mlp": False,
+            "final_logit_softcapping": 30.0,
+            "sliding_window": 512,
+            "layer_types": layer_types,
+            "per_layer_config": {
+                f"{i:02d}": {"head_dim": 512}
+                for i, t in enumerate(layer_types)
+                if t == "full_attention"
+            },
+            "rope_parameters": {
+                "full_attention": {
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 1000000.0,
+                    "rope_type": "proportional",
+                },
+                "sliding_attention": {
+                    "rope_theta": 10000.0,
+                    "rope_type": "default",
+                },
+            },
+        }
+        kwargs = convert_backbone_config(cfg)
+        self.assertEqual(kwargs["vocabulary_size"], 282240)
+        self.assertEqual(kwargs["vocab_size_per_layer_input"], 282240)
+        self.assertEqual(kwargs["num_layers"], 42)
+        self.assertEqual(kwargs["num_query_heads"], 8)
+        self.assertEqual(kwargs["num_key_value_heads"], 2)
+        self.assertEqual(kwargs["head_dim"], 256)
+        self.assertEqual(kwargs["global_head_dim"], 512)
+        # `attention_k_eq_v=False`: global layers keep a separate `v_proj`,
+        # so K=V tying must stay disabled.
+        self.assertIsNone(kwargs["num_global_key_value_heads"])
+        self.assertEqual(kwargs["num_kv_shared_layers"], 18)
+        self.assertEqual(kwargs["sliding_window_pattern"], 6)
+        self.assertEqual(kwargs["global_rope_partial_rotary_factor"], 0.25)
+        self.assertEqual(kwargs["global_rope_wavelength"], 1000000.0)
+        self.assertEqual(kwargs["local_rope_wavelength"], 10000.0)
+        self.assertEqual(kwargs["final_logit_soft_cap"], 30.0)
+
     def test_convert_backbone_config_per_layer_config_errors(self):
         # 1. Disagreeing values across full-attention layers.
         disagree_cfg = _tiny_text_config()

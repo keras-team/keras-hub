@@ -150,16 +150,19 @@ def load_preprocessor_config(preset, transformers_config):
     }
 
 
-def _read_global_attention_override(text_cfg, key, per_layer_key):
+def _read_global_attention_override(text_cfg, key, per_layer_key, default=None):
     """Read a global attention value from per_layer_config or top-level config.
 
     When `per_layer_config` is present (not `None`), reads `per_layer_key`
     across all `full_attention` layers, treating missing layers as the
-    top-level `text_cfg.get(per_layer_key)` value. Raises `ValueError` if
-    `full_attention` layers disagree, returns `None` if all match the
-    top-level value (or there are no `full_attention` layers), and otherwise
-    returns the single shared override value. When `per_layer_config` is
-    absent or `None`, falls back to `text_cfg.get(key, None)`.
+    top-level `text_cfg.get(per_layer_key, default)` value. `default` must
+    match the default the caller uses for the top-level value, so that an
+    omitted top-level key compares equal to an explicit per-layer override
+    of the same value. Raises `ValueError` if `full_attention` layers
+    disagree, returns `None` if all match the top-level value (or there are
+    no `full_attention` layers), and otherwise returns the single shared
+    override value. When `per_layer_config` is absent or `None`, falls back
+    to `text_cfg.get(key, None)`.
     """
     per_layer_config = text_cfg.get("per_layer_config")
     if per_layer_config is None:
@@ -174,7 +177,7 @@ def _read_global_attention_override(text_cfg, key, per_layer_key):
     if not full_indices:
         return None
 
-    base = text_cfg.get(per_layer_key)
+    base = text_cfg.get(per_layer_key, default)
     values = []
     for i in full_indices:
         override = (by_idx.get(i) or {}).get(per_layer_key)
@@ -284,8 +287,13 @@ def convert_backbone_config(transformers_config):
         text_cfg, "global_head_dim", "head_dim"
     )
     num_key_value_heads = text_cfg.get("num_key_value_heads", 1)
+    # Compare per-layer overrides against the same resolved top-level value
+    # that the backbone receives, even when the top-level key is omitted.
     num_global_key_value_heads = _read_global_attention_override(
-        text_cfg, "num_global_key_value_heads", "num_key_value_heads"
+        text_cfg,
+        "num_global_key_value_heads",
+        "num_key_value_heads",
+        default=num_key_value_heads,
     )
     if text_cfg.get("per_layer_config") is not None:
         if text_cfg.get("attention_k_eq_v", False):

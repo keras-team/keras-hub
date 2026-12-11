@@ -1,5 +1,11 @@
 """Convert CellGemma HuggingFace checkpoints to the KerasHub preset format.
 
+The script validates the converted model against Hugging Face (parameter
+count, token ids, full-sequence logits, greedy generation) before saving,
+then reloads the saved preset and checks generation again. The Hugging Face
+reference runs in float64 on CPU, so the full `cellgemma_e4b` check needs
+about 64 GB of RAM.
+
 Usage:
     python tools/checkpoint_conversion/convert_cellgemma_checkpoints.py \
         --preset cellgemma_e4b \
@@ -15,17 +21,17 @@ import time
 os.environ.setdefault("KERAS_BACKEND", "jax")
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
-from absl import app  # noqa: E402
-from absl import flags  # noqa: E402
-from huggingface_hub import hf_hub_download  # noqa: E402
-from transformers import AutoModelForCausalLM  # noqa: E402
-from transformers import AutoTokenizer  # noqa: E402
+import keras  
+import numpy as np  
+import torch  
+from absl import app  
+from absl import flags  
+from huggingface_hub import hf_hub_download  
+from keras import ops  
+from transformers import AutoModelForCausalLM  
+from transformers import AutoTokenizer  
 
-import keras  # noqa: E402
-import keras_hub  # noqa: E402
-from keras import ops  # noqa: E402
+import keras_hub  
 
 keras.config.set_floatx("float32")
 np.random.seed(123)
@@ -280,7 +286,7 @@ def main(_):
         flush=True,
     )
 
-    # ── 1. Load HF and precompute all reference outputs ───────────────────────
+    # Load HF and precompute all reference outputs 
     hf_model = None
     hf_tokenizer = None
     hf_logits = None
@@ -355,7 +361,7 @@ def main(_):
         _print_summary(results)
         sys.exit(1)
 
-    # ── 2. Load / convert KerasHub model ──────────────────────────────────────
+    # Load / convert KerasHub model 
     kh_model = None
     try:
         t0 = time.time()
@@ -388,7 +394,7 @@ def main(_):
         _print_summary(results)
         sys.exit(1)
 
-    # ── 3. Parameter count ────────────────────────────────────────────────────
+    # Parameter count 
     try:
         kh_params = int(kh_model.count_params())
         hf_total = hf_param_count + hf_buffer_count
@@ -402,7 +408,7 @@ def main(_):
     except Exception as exc:
         record("parameter_count", "FAIL", repr(exc)[:300])
 
-    # ── 4. Token IDs (via public preprocessor.__call__) ───────────────────────
+    # Token IDs (via public preprocessor.__call__) 
     kh_inputs = None
     try:
         kh_inputs, _, _ = kh_model.preprocessor(
@@ -425,7 +431,7 @@ def main(_):
     except Exception as exc:
         record("token_ids", "FAIL", repr(exc)[:300])
 
-    # ── 5. Logits (flat 1e-3, no rtol, chunked) ───────────────────────────────
+    # Logits (flat 1e-3, no rtol, chunked) 
     kh_logits = None
     try:
         if kh_inputs is None:
@@ -465,7 +471,7 @@ def main(_):
             del kh_logits
         gc.collect()
 
-    # ── 6. Greedy generation ──────────────────────────────────────────────────
+    # Greedy generation 
     if FLAGS.skip_generate:
         record("generation", "SKIP", "--skip_generate")
     else:
@@ -499,7 +505,7 @@ def main(_):
         except Exception as exc:
             record("generation", "FAIL", repr(exc)[:300])
 
-    # ── 7. Save preset ────────────────────────────────────────────────────────
+    # Save preset
     pre_save_failed = any(status == "FAIL" for _, status, _ in results)
     saved_ok = False
     if pre_save_failed:
@@ -539,7 +545,7 @@ def main(_):
         except Exception as exc:
             record("save_preset", "FAIL", repr(exc)[:300])
 
-    # ── 8. Reload from disk and verify greedy generation ──────────────────────
+    # Reload from disk and verify greedy generation 
     if FLAGS.skip_generate:
         record("reload_generation", "SKIP", "--skip_generate")
     elif not saved_ok:
