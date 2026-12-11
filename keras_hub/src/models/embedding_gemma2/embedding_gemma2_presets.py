@@ -11,6 +11,6 @@ backbone_presets = {
             "params": 744371992,
             "path": "embedding_gemma2",
         },
-        "kaggle_handle": "kaggle://keras/embedding-gemma2/keras/embedding_gemma2/1",
+        "kaggle_handle": "kaggle://keras/embedding-gemma2/keras/embedding_gemma2/3",
     }
 }
