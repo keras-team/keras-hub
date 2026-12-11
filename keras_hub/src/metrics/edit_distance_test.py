@@ -14,6 +14,36 @@ class EditDistanceTest(TestCase):
 
         self.assertEqual(result, 0.0)
 
+    def test_all_empty_hypotheses(self):
+        y_true = [["the", "cat"], ["sat"]]
+        y_pred = [[], []]
+
+        edit_distance = EditDistance()
+        self.assertAlmostEqual(edit_distance(y_true, y_pred), 1.0, delta=1e-6)
+
+        edit_distance = EditDistance(normalize=False)
+        self.assertAlmostEqual(edit_distance(y_true, y_pred), 1.5, delta=1e-6)
+
+    def test_all_empty_references(self):
+        y_true = [[], []]
+        y_pred = [["the", "cat"], ["sat"]]
+
+        edit_distance = EditDistance()
+        self.assertAlmostEqual(edit_distance(y_true, y_pred), 0.0, delta=1e-6)
+
+        edit_distance = EditDistance(normalize=False)
+        self.assertAlmostEqual(edit_distance(y_true, y_pred), 1.5, delta=1e-6)
+
+    def test_all_empty_hypotheses_with_token_ids(self):
+        y_true = [[1, 2], [3]]
+        y_pred = [[], []]
+
+        edit_distance = EditDistance()
+        self.assertAlmostEqual(edit_distance(y_true, y_pred), 1.0, delta=1e-6)
+
+        edit_distance = EditDistance(normalize=False)
+        self.assertAlmostEqual(edit_distance(y_true, y_pred), 1.5, delta=1e-6)
+
     def test_1d_list_input_normalize(self):
         edit_distance = EditDistance()
         y_true = "the tiny little cat was found under the big funny bed".split()
