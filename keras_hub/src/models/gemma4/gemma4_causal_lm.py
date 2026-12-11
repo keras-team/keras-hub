@@ -99,6 +99,32 @@ class Gemma4CausalLM(CausalLM):
         "videos": frames,  # np.ndarray of shape (N_frames, H, W, 3)
     })
     ```
+
+    Load a fine-tuned Gemma 4 checkpoint from Hugging Face. For example,
+    [CellGemma](https://huggingface.co/google/cellgemma-e4b) is a text-only
+    Gemma 4 E4B fine-tune that predicts how a single cell responds to a
+    perturbation, as a ranked list of residual differentially expressed genes
+    (`+GENE` / `-GENE`). It was trained on a fixed prompt template; build
+    `body` (preamble, perturbation, `Source:` and `Mean Global prediction:`
+    gene lists, ending with `"Target: "`) exactly as shown on the model card.
+    ```python
+    cellgemma_lm = keras_hub.models.Gemma4CausalLM.from_preset(
+        "hf://google/cellgemma-e4b",
+        dtype="bfloat16",
+    )
+    # The preprocessor prepends `<bos>`, so do not add it to the prompt.
+    prompt = f"<|turn>user\\n{body}<turn|>\\n<|turn>model\\n"
+    # Model card sampling: temperature 0.7, plus top_k=64 and top_p=0.95
+    # from the checkpoint's `generation_config.json`.
+    cellgemma_lm.compile(
+        sampler=keras_hub.samplers.TopPSampler(p=0.95, k=64, temperature=0.7)
+    )
+    # Prompts are about 4K tokens and responses can be long. By default,
+    # generation stops at `<eos>` or `<turn|>`.
+    output = cellgemma_lm.generate(prompt, max_length=12288, strip_prompt=True)
+    up_genes = [t[1:] for t in output.split() if t.startswith("+")]
+    down_genes = [t[1:] for t in output.split() if t.startswith("-")]
+    ```
     """
 
     backbone_cls = Gemma4Backbone
