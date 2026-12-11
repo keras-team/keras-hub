@@ -5,6 +5,7 @@ import numpy as np
 from keras_hub.src.models.gemma4.gemma4_audio_encoder import Gemma4AudioEncoder
 from keras_hub.src.models.gemma4.gemma4_backbone import Gemma4Backbone
 from keras_hub.src.models.gemma4.gemma4_tokenizer import IMAGE_PLACEHOLDER_TOKEN
+from keras_hub.src.models.gemma4.gemma4_tokenizer import VIDEO_PLACEHOLDER_TOKEN
 from keras_hub.src.models.gemma4.gemma4_vision_encoder import (
     Gemma4VisionEncoder,
 )
@@ -149,6 +150,48 @@ def load_preprocessor_config(preset, transformers_config):
     }
 
 
+def _read_global_attention_override(text_cfg, key, per_layer_key):
+    """Read a global attention value from per_layer_config or top-level config.
+
+    When `per_layer_config` is present (not `None`), reads `per_layer_key`
+    across all `full_attention` layers, treating missing layers as the
+    top-level `text_cfg.get(per_layer_key)` value. Raises `ValueError` if
+    `full_attention` layers disagree, returns `None` if all match the
+    top-level value (or there are no `full_attention` layers), and otherwise
+    returns the single shared override value. When `per_layer_config` is
+    absent or `None`, falls back to `text_cfg.get(key, None)`.
+    """
+    per_layer_config = text_cfg.get("per_layer_config")
+    if per_layer_config is None:
+        return text_cfg.get(key, None)
+
+    by_idx = {int(k): v for k, v in per_layer_config.items()}
+    full_indices = [
+        i
+        for i, kind in enumerate(text_cfg.get("layer_types") or [])
+        if kind == "full_attention"
+    ]
+    if not full_indices:
+        return None
+
+    base = text_cfg.get(per_layer_key)
+    values = []
+    for i in full_indices:
+        override = (by_idx.get(i) or {}).get(per_layer_key)
+        values.append(override if override is not None else base)
+
+    unique = set(values)
+    if len(unique) > 1:
+        raise ValueError(
+            f"per_layer_config full_attention layers disagree on "
+            f"{per_layer_key!r}: {dict(zip(full_indices, values))}"
+        )
+    val = next(iter(unique))
+    if val == base:
+        return None
+    return val
+
+
 def convert_backbone_config(transformers_config):
     """Map a Transformers config dict → Gemma4Backbone keyword arguments."""
     model_type = transformers_config.get("model_type", "gemma4")
@@ -237,7 +280,23 @@ def convert_backbone_config(transformers_config):
             or 6
         )
 
-    global_head_dim = text_cfg.get("global_head_dim", None)
+    global_head_dim = _read_global_attention_override(
+        text_cfg, "global_head_dim", "head_dim"
+    )
+    num_key_value_heads = text_cfg.get("num_key_value_heads", 1)
+    num_global_key_value_heads = _read_global_attention_override(
+        text_cfg, "num_global_key_value_heads", "num_key_value_heads"
+    )
+    if text_cfg.get("per_layer_config") is not None:
+        if text_cfg.get("attention_k_eq_v", False):
+            if num_global_key_value_heads is None:
+                num_global_key_value_heads = num_key_value_heads
+        elif num_global_key_value_heads is not None:
+            raise ValueError(
+                "per_layer_config overrides 'num_key_value_heads' on "
+                "full_attention layers with attention_k_eq_v=False, which "
+                "Gemma4Backbone does not support."
+            )
 
     # Partial RoPE factor for global (full) attention layers.
     # Stored under rope_parameters["full_attention"]["partial_rotary_factor"].
@@ -274,7 +333,7 @@ def convert_backbone_config(transformers_config):
         "image_size": image_size,
         "num_layers": text_cfg["num_hidden_layers"],
         "num_query_heads": text_cfg.get("num_attention_heads", 8),
-        "num_key_value_heads": text_cfg.get("num_key_value_heads", 1),
+        "num_key_value_heads": num_key_value_heads,
         "hidden_dim": text_cfg["hidden_size"],
         "intermediate_dim": text_cfg["intermediate_size"],
         "head_dim": text_cfg["head_dim"],
@@ -291,9 +350,7 @@ def convert_backbone_config(transformers_config):
         "vision_encoder": vision_encoder,
         "audio_encoder": audio_encoder,
         "num_kv_shared_layers": text_cfg.get("num_kv_shared_layers", 0),
-        "num_global_key_value_heads": text_cfg.get(
-            "num_global_key_value_heads", None
-        ),
+        "num_global_key_value_heads": num_global_key_value_heads,
         "hidden_size_per_layer_input": text_cfg.get(
             "hidden_size_per_layer_input"
         )
@@ -915,11 +972,15 @@ def convert_tokenizer(cls, preset, **kwargs):
         or IMAGE_PLACEHOLDER_TOKEN in added_contents
     )
     has_audio_tokens = "<|audio|>" in vocab or "<|audio|>" in added_contents
+    has_video_tokens = (
+        VIDEO_PLACEHOLDER_TOKEN in vocab
+        or VIDEO_PLACEHOLDER_TOKEN in added_contents
+    )
     return cls(
         proto=proto,
         has_vision_tokens=has_vision_tokens,
         has_audio_tokens=has_audio_tokens,
-        has_video_tokens=True,
+        has_video_tokens=has_video_tokens,
         **kwargs,
     )
 
@@ -954,11 +1015,6 @@ def _build_sentencepiece_proto(tokenizer_config):
         added_token_strings.add(content)
         if token_info.get("special", False):
             special_token_strings.add(content)
-
-    # Manually add video token if missing (needed for Gemma4 video models)
-    if "<|video|>" not in vocab and "<|video|>" not in added_token_strings:
-        vocab["<|video|>"] = 258884
-        added_token_strings.add("<|video|>")
 
     # Map each merge result → rank so we can assign piece scores.
     merge_result_rank = {}
