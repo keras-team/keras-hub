@@ -170,3 +170,46 @@ class Gemma4UnifiedAudioEmbedderTest(TestCase):
         self.assertAllClose(
             restored(audio_features, audio_mask), expected, atol=1e-5
         )
+
+    def test_compute_output_shape_3d_and_4d(self):
+        embedder = self._make_embedder()
+        self.assertEqual(
+            tuple(embedder.compute_output_shape((2, 10, 16))), (2, 10, 32)
+        )
+        # The backbone calls the embedder on `(batch, clips, frames, feat)`.
+        self.assertEqual(
+            tuple(embedder.compute_output_shape((2, 3, 10, 16))),
+            (2, 3, 10, 32),
+        )
+
+    def test_single_arg_call(self):
+        embedder = self._make_embedder()
+        audio_features = np.random.rand(2, 10, 16).astype("float32")
+        self.assertAllClose(
+            embedder(audio_features),
+            embedder(audio_features, np.ones((2, 10), dtype="bool")),
+        )
+
+    def test_build_validates_input_shape(self):
+        embedder = self._make_embedder(audio_embed_dim=16)
+        with self.assertRaisesRegex(ValueError, "audio_embed_dim=16"):
+            embedder.build((None, None, 12))
+        for shape in ((None, None, 16), None):
+            embedder = self._make_embedder(audio_embed_dim=16)
+            embedder.build(shape)
+            self.assertEqual(
+                tuple(embedder.embedding_projection.kernel.shape), (16, 32)
+            )
+
+    def test_int8_quantization_round_trip(self):
+        embedder = self._make_embedder()
+        audio_features = np.random.rand(2, 10, 16).astype("float32")
+        embedder(audio_features)
+        embedder.quantize("int8")
+        expected = embedder(audio_features)
+
+        restored = Gemma4UnifiedAudioEmbedder.from_config(embedder.get_config())
+        restored.build((None, None, 16))
+        self.assertEqual(len(restored.weights), len(embedder.weights))
+        restored.set_weights(embedder.get_weights())
+        self.assertAllClose(restored(audio_features), expected)

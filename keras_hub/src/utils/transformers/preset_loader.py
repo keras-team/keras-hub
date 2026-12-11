@@ -174,8 +174,6 @@ class TransformersPresetLoader(PresetLoader):
             )
 
     def check_backbone_class(self):
-        if hasattr(self.converter, "check_backbone_class"):
-            return self.converter.check_backbone_class(self.config)
         return self.converter.backbone_cls
 
     def load_backbone(self, cls, load_weights, **kwargs):

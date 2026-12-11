@@ -275,6 +275,35 @@ class TransformersPresetLoaderTest(TestCase):
                     "hf://dummy", {"model_type": unsupported}
                 )
 
+    def test_gemma4_unified_assistant_from_preset(self):
+        from keras_hub.src.models.gemma4.gemma4_assistant_causal_lm import (
+            Gemma4AssistantCausalLM,
+        )
+        from keras_hub.src.models.gemma4.gemma4_backbone import Gemma4Backbone
+        from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
+            tiny_hf_unified_text_config,
+        )
+
+        config = {
+            "model_type": "gemma4_unified_assistant",
+            "architectures": ["Gemma4UnifiedAssistantForCausalLM"],
+            "backbone_hidden_size": 16,
+            "use_ordered_embeddings": False,
+            "num_centroids": 2,
+            "centroid_intermediate_top_k": 1,
+            "text_config": tiny_hf_unified_text_config(
+                attention_k_eq_v=False, num_kv_shared_layers=0
+            ),
+        }
+        preset_dir = self._write_preset(config)
+        assistant = Gemma4AssistantCausalLM.from_preset(
+            preset_dir, load_weights=False
+        )
+        self.assertIsInstance(assistant, Gemma4AssistantCausalLM)
+        self.assertIsInstance(assistant.backbone, Gemma4Backbone)
+        # Unified assistants share every KV cache layer with the target.
+        self.assertEqual(assistant.backbone.num_kv_shared_layers, 2)
+
     def test_gemma4_unified_converters_preserve_user_subclasses(self):
         from keras_hub.src.models.gemma4_unified.gemma4_unified_audio_converter import (  # noqa: E501
             Gemma4UnifiedAudioConverter,

@@ -12,17 +12,19 @@ from keras_hub.src.layers.preprocessing.audio_converter import AudioConverter
 from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (
     Gemma4UnifiedBackbone,
 )
+from keras_hub.src.models.gemma4_unified.gemma4_unified_converter_utils import (  # noqa: E501
+    _TFOrPythonCallMixin,
+)
 from keras_hub.src.utils.tensor_utils import (
     convert_preprocessing_outputs_python,
 )
 from keras_hub.src.utils.tensor_utils import convert_to_numpy
-from keras_hub.src.utils.tensor_utils import in_tf_function
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import tf
 
 
 @keras_hub_export("keras_hub.layers.Gemma4UnifiedAudioConverter")
-class Gemma4UnifiedAudioConverter(AudioConverter):
+class Gemma4UnifiedAudioConverter(_TFOrPythonCallMixin, AudioConverter):
     """Encoder-free audio feature extraction for Gemma 4 Unified.
 
     Chunks raw 16 kHz audio into fixed-length frames of
@@ -73,6 +75,10 @@ class Gemma4UnifiedAudioConverter(AudioConverter):
     def audio_subsampling_factor(self):
         """Output frames per audio soft-token (always 1, no subsampling)."""
         return 1
+
+    def audio_shape(self):
+        """Returns the shape of a single preprocessed audio sample."""
+        return (None, self.audio_samples_per_token)
 
     def _call_python(self, audio):
         spt = self.audio_samples_per_token
@@ -133,14 +139,6 @@ class Gemma4UnifiedAudioConverter(AudioConverter):
             features = tf.squeeze(features, axis=0)
 
         return features
-
-    def call(self, audio):
-        """Chunk raw waveform(s) into fixed-length frames."""
-        # Dispatch on in_tf_function() rather than _use_tf_workflow() so eager
-        # ragged waveform lists bypass @preprocessing_function input coercion.
-        if in_tf_function():
-            return self._call_tf(audio)
-        return self._call_python(audio)
 
     def get_config(self):
         config = super().get_config()

@@ -659,17 +659,7 @@ class PresetLoader:
         default arguments. This means
         """
         if "backbone" not in kwargs:
-            from keras_hub.src.models.backbone import Backbone
-
-            detected = self.check_backbone_class()
-            backbone_class = (
-                detected
-                if (
-                    isinstance(detected, type)
-                    and issubclass(detected, Backbone)
-                )
-                else cls.backbone_cls
-            )
+            backbone_class = cls.backbone_cls
             backbone_kwargs, kwargs = self.get_backbone_kwargs(**kwargs)
             kwargs["backbone"] = self.load_backbone(
                 backbone_class, load_weights, **backbone_kwargs

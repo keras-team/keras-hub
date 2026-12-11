@@ -12,15 +12,43 @@ from keras_hub.src.models.gemma4.gemma4_image_converter import (
 from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (
     Gemma4UnifiedBackbone,
 )
-from keras_hub.src.utils.tensor_utils import convert_preprocessing_outputs_grain
+from keras_hub.src.models.gemma4_unified.gemma4_unified_converter_utils import (  # noqa: E501
+    _TFOrPythonCallMixin,
+)
+from keras_hub.src.utils.tensor_utils import (
+    convert_preprocessing_outputs_python,
+)
 from keras_hub.src.utils.tensor_utils import convert_to_numpy
-from keras_hub.src.utils.tensor_utils import in_grain_data_pipeline
-from keras_hub.src.utils.tensor_utils import in_tf_function
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import tf
 
 # Large value used to push padding patches to the end during argsort.
 _PADDING_SORT_SENTINEL = 1_000_000_000
+
+# `ImageConverter` arguments that configure the base `keras.layers.Resizing`,
+# which `Gemma4AspectRatioResizing` replaces: only their defaults (what
+# `get_config()` emits) are accepted.
+_IGNORED_IMAGE_CONVERTER_DEFAULTS = {
+    "image_size": None,
+    "crop_to_aspect_ratio": True,
+    "pad_to_aspect_ratio": False,
+    "interpolation": "bilinear",
+    "antialias": False,
+}
+
+
+def _reject_ineffective_kwargs(cls_name, kwargs, defaults):
+    """Raise if `kwargs` sets any key of `defaults` to a non-default value."""
+    bad = {
+        k: kwargs[k]
+        for k in defaults
+        if k in kwargs and kwargs[k] != defaults[k]
+    }
+    if bad:
+        raise ValueError(
+            f"`{cls_name}` resizes each image by aspect ratio and ignores "
+            f"these arguments; leave them at their defaults. Received: {bad}"
+        )
 
 
 def _patches_merge_numpy(patches, positions_xy, length):
@@ -94,7 +122,7 @@ def _patches_merge_numpy(patches, positions_xy, length):
 
 
 @keras_hub_export("keras_hub.layers.Gemma4UnifiedImageConverter")
-class Gemma4UnifiedImageConverter(ImageConverter):
+class Gemma4UnifiedImageConverter(_TFOrPythonCallMixin, ImageConverter):
     """Preprocess raw images for Gemma4 Unified (12B) vision inputs.
 
     Unlike `Gemma4ImageConverter` which produces teacher-level patches,
@@ -108,8 +136,13 @@ class Gemma4UnifiedImageConverter(ImageConverter):
             to `280`.
         pooling_kernel_size: int. Number of teacher patches merged along each
             spatial axis. Defaults to `3`.
+        scale: float, list of floats or `None`. Multiplier applied to raw
+            pixel values. Defaults to `1.0 / 255.0`; `None` leaves pixel
+            values unscaled.
         **kwargs: Additional keyword arguments forwarded to
-            `keras_hub.layers.ImageConverter`.
+            `keras_hub.layers.ImageConverter`. `image_size`, `interpolation`,
+            `antialias`, `crop_to_aspect_ratio` and `pad_to_aspect_ratio`
+            only accept their defaults: images are resized per aspect ratio.
 
     Examples:
 
@@ -130,12 +163,16 @@ class Gemma4UnifiedImageConverter(ImageConverter):
         patch_size=16,
         max_soft_tokens=280,
         pooling_kernel_size=3,
+        scale=1.0 / 255.0,
         **kwargs,
     ):
         # Always do image preprocessing in float32.
         kwargs.pop("dtype", None)
         dtype = "float32"
-        super().__init__(dtype=dtype, **kwargs)
+        _reject_ineffective_kwargs(
+            type(self).__name__, kwargs, _IGNORED_IMAGE_CONVERTER_DEFAULTS
+        )
+        super().__init__(scale=scale, dtype=dtype, **kwargs)
         self._convert_input_args = False
         self._allow_non_tensor_positional_args = True
         self.patch_size = patch_size
@@ -149,6 +186,20 @@ class Gemma4UnifiedImageConverter(ImageConverter):
             pooling_kernel_size=self.pooling_kernel_size,
             two_pass_uint8_resize=True,
         )
+
+    @property
+    def image_size(self):
+        """Always `None`: images are resized per aspect ratio, not to a size."""
+        return None
+
+    @image_size.setter
+    def image_size(self, value):
+        if value is not None:
+            raise ValueError(
+                "`Gemma4UnifiedImageConverter` resizes each image dynamically "
+                "and has no fixed `image_size`. Received: "
+                f"image_size={value}"
+            )
 
     def compute_output_spec(self, inputs):
         is_dict = isinstance(inputs, dict)
@@ -173,12 +224,11 @@ class Gemma4UnifiedImageConverter(ImageConverter):
         return outputs
 
     def _normalize_image_python(self, x):
+        x = ops.cast(x, self.compute_dtype)
         if self.scale is not None:
             scale = self._expand_non_channel_dims(self.scale, x)
             x, scale = self._convert_types(x, scale, self.compute_dtype)
             x = x * scale
-        else:
-            x = ops.cast(x, self.compute_dtype) / 255.0
         if self.offset is not None:
             offset = self._expand_non_channel_dims(self.offset, x)
             x, offset = self._convert_types(x, offset, x.dtype)
@@ -262,25 +312,13 @@ class Gemma4UnifiedImageConverter(ImageConverter):
                 merged_patches = np.squeeze(merged_patches, axis=0)
                 merged_positions = np.squeeze(merged_positions, axis=0)
 
-        if in_grain_data_pipeline():
-            outputs = {
+        # Backend tensors normally, NumPy arrays inside a Grain pipeline.
+        outputs = convert_preprocessing_outputs_python(
+            {
                 "pixel_values": merged_patches.astype(self.compute_dtype),
                 "pixel_position_ids": merged_positions.astype(np.int32),
             }
-            if is_dict:
-                outputs = {**inputs, **outputs}
-            return convert_preprocessing_outputs_grain(outputs)
-
-        pixel_values = ops.convert_to_tensor(
-            merged_patches, dtype=self.compute_dtype
         )
-        pixel_position_ids = ops.convert_to_tensor(
-            merged_positions, dtype="int32"
-        )
-        outputs = {
-            "pixel_values": pixel_values,
-            "pixel_position_ids": pixel_position_ids,
-        }
         if is_dict:
             return {**inputs, **outputs}
         return outputs
@@ -294,13 +332,12 @@ class Gemma4UnifiedImageConverter(ImageConverter):
             raw = tf.expand_dims(raw, axis=0)
 
         x = self.resizing.call(raw)
+        x = tf.cast(x, self.compute_dtype)
 
         if self.scale is not None:
             scale = self._expand_non_channel_dims(self.scale, x)
             x, scale = self._convert_types(x, scale, self.compute_dtype)
             x = x * scale
-        else:
-            x = tf.cast(x, self.compute_dtype) / 255.0
         if self.offset is not None:
             offset = self._expand_non_channel_dims(self.offset, x)
             x, offset = self._convert_types(x, offset, x.dtype)
@@ -368,13 +405,6 @@ class Gemma4UnifiedImageConverter(ImageConverter):
         if is_dict:
             return {**inputs, **outputs}
         return outputs
-
-    def call(self, inputs):
-        # Dispatch on in_tf_function() rather than _use_tf_workflow() so eager
-        # variable-size lists bypass @preprocessing_function input coercion.
-        if in_tf_function():
-            return self._call_tf(inputs)
-        return self._call_python(inputs)
 
     def _patches_merge_tf(self, patches, positions_xy, length):
         """Merge k×k groups of teacher patches (TF graph-safe path)."""

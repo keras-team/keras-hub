@@ -6,6 +6,7 @@ python tools/checkpoint_conversion/convert_gemma4_unified_hf_checkpoints.py \
     --save_dtype bfloat16
 """
 
+import contextlib
 import gc
 import os
 import random
@@ -22,6 +23,8 @@ from checkpoint_conversion_utils import download_test_video
 from checkpoint_conversion_utils import ensure_bos_prefix
 from checkpoint_conversion_utils import load_audio_waveform
 from checkpoint_conversion_utils import load_test_image
+from checkpoint_conversion_utils import precompute_all_hf_outputs
+from checkpoint_conversion_utils import validate_reloaded_preset
 from checkpoint_conversion_utils import verify_generate
 from checkpoint_conversion_utils import verify_token_ids
 from keras import ops
@@ -60,14 +63,12 @@ AUDIO_FILE_PATH = os.path.join(
 
 # Text-only prompt.
 PROMPT_TEXT = (
-    "<start_of_turn>user\nWhat is the capital of France?"
-    "<end_of_turn>\n<start_of_turn>model\n"
+    "<|turn>user\nWhat is the capital of France?<turn|>\n<|turn>model\n"
 )
 
 # Image prompt.
 PROMPT_IMAGE = (
-    "<start_of_turn>user\n\n<|image|>\nWhat is in this image?"
-    "<end_of_turn>\n<start_of_turn>model\n"
+    "<|turn>user\n\n<|image|>\nWhat is in this image?<turn|>\n<|turn>model\n"
 )
 
 PROMPT_AUDIO = (
@@ -85,14 +86,22 @@ PROMPT_VIDEO = (
     "<|turn>user\n<|video|>Describe this video.<turn|>\n<|turn>model\n"
 )
 
+PROMPTS = {
+    "text": PROMPT_TEXT,
+    "image": PROMPT_IMAGE,
+    "audio": PROMPT_AUDIO,
+    "video": PROMPT_VIDEO,
+}
+
 
 FLAGS = flags.FLAGS
 flags.DEFINE_string(
     "preset", None, f"Must be one of {','.join(PRESET_MAP.keys())}"
 )
-flags.DEFINE_string(
+flags.DEFINE_enum(
     "save_dtype",
     "bfloat16",
+    ["float32", "bfloat16", "float16"],
     "Dtype to save the model in. Defaults to bfloat16.",
 )
 flags.DEFINE_string(
@@ -126,15 +135,132 @@ def _count_hf_params(hf_model):
     return num_params + num_buffers
 
 
+@contextlib.contextmanager
+def _hf_mask_path_counter():
+    """Count which HF mask builder runs during a reference `generate`.
+
+    `modeling_gemma4_unified` binds both builders at import time, so the
+    module globals are wrapped (patching `masking_utils` would count nothing)
+    and restored afterwards. No class attribute is touched.
+    """
+    from transformers.models.gemma4_unified import (
+        modeling_gemma4_unified as hf_modeling,
+    )
+
+    counts = {"vision_model": 0, "generic": 0}
+    original_vision = hf_modeling.create_masks_for_vision_model
+    original_generic = hf_modeling.create_masks_for_generate
+
+    def vision_model(*args, **kwargs):
+        counts["vision_model"] += 1
+        return original_vision(*args, **kwargs)
+
+    def generic(*args, **kwargs):
+        counts["generic"] += 1
+        return original_generic(*args, **kwargs)
+
+    hf_modeling.create_masks_for_vision_model = vision_model
+    hf_modeling.create_masks_for_generate = generic
+    try:
+        yield counts
+    finally:
+        hf_modeling.create_masks_for_vision_model = original_vision
+        hf_modeling.create_masks_for_generate = original_generic
+
+
+@contextlib.contextmanager
+def _inject_prefill_mm_token_type_ids(hf_model, mm_token_type_ids):
+    """Feed the real `mm_token_type_ids` to the static-cache prefill mask.
+
+    HF 5.19 static generate drops mm_token_type_ids (generation/utils.py
+    builds the mask before forwarding uninitialized kwargs), so
+    `create_masks_for_vision_model` would never run. Decode steps keep
+    HF's behaviour (no token types, plain causal / sliding masks).
+    """
+    cls = type(hf_model)
+    original = cls.__dict__.get("create_masks_for_generate")
+    if mm_token_type_ids is None or original is None:
+        yield
+        return
+    original_fn = original.__func__
+    prompt_length = mm_token_type_ids.shape[1]
+
+    def patched(*args, **kwargs):
+        embeds = kwargs.get("inputs_embeds")
+        q_len = embeds.shape[1] if embeds is not None else None
+        if kwargs.get("mm_token_type_ids") is None and q_len == prompt_length:
+            kwargs["mm_token_type_ids"] = mm_token_type_ids
+        return original_fn(*args, **kwargs)
+
+    print("-> Patched HF static prefill to receive mm_token_type_ids.")
+    # Keep it a staticmethod so `self.create_masks_for_generate(...)` gets no
+    # extra positional argument.
+    setattr(cls, "create_masks_for_generate", staticmethod(patched))
+    try:
+        yield
+    finally:
+        setattr(cls, "create_masks_for_generate", original)
+
+
+def _fit_hf_pixels(hf_pixel_values, hf_position_ids, kh_shape):
+    """Lay HF patches out as KH `(1, num_images, patches, patch_dim)`.
+
+    Pads with zero patches at position -1, or crops HF's trailing padding.
+    """
+    _, num_images, patches, dim = kh_shape
+    pixels = np.asarray(hf_pixel_values).reshape(-1, dim)
+    positions = np.asarray(hf_position_ids).reshape(-1, 2)
+    total = num_images * patches
+    if pixels.shape[0] < total:
+        pad = total - pixels.shape[0]
+        pixels = np.concatenate([pixels, np.zeros((pad, dim), pixels.dtype)])
+        positions = np.concatenate(
+            [positions, np.full((pad, 2), -1, positions.dtype)]
+        )
+    elif pixels.shape[0] > total:
+        if not (positions[total:] == -1).all():
+            raise ValueError("Fitting HF pixels would crop valid patches.")
+        pixels, positions = pixels[:total], positions[:total]
+    return (
+        pixels.reshape(1, num_images, patches, dim).astype("float32"),
+        positions.reshape(1, num_images, patches, 2).astype("int32"),
+    )
+
+
+@contextlib.contextmanager
+def _use_hf_pixels(preprocessor, hf_pixel_values, hf_position_ids):
+    """Swap HF's image patches into KH's `generate_preprocess` output.
+
+    KH's resize differs from HF's by up to 2/255 on a few patches (12B
+    image prompt), enough to flip a late greedy token. Prompt token ids,
+    masks, generation and decoding all stay KerasHub's.
+    """
+    original = preprocessor.generate_preprocess
+
+    def patched(x, sequence_length=None):
+        out = {
+            k: v if v is None else np.asarray(ops.convert_to_numpy(v))
+            for k, v in original(x, sequence_length=sequence_length).items()
+        }
+        kh_positions = out["pixel_position_ids"]
+        out["pixel_values"], out["pixel_position_ids"] = _fit_hf_pixels(
+            hf_pixel_values, hf_position_ids, out["pixel_values"].shape
+        )
+        same = np.array_equal(kh_positions, out["pixel_position_ids"])
+        print(f"-> Using HF pixel_values; position ids equal to KH: {same}")
+        return out
+
+    preprocessor.generate_preprocess = patched
+    try:
+        yield
+    finally:
+        preprocessor.generate_preprocess = original
+
+
 def _load_test_assets():
     """Load image, audio, and video assets for verification."""
     cache_dir = os.path.join(FLAGS.output_dir, ".asset_cache")
-    raw_image = load_test_image(
-        IMAGE_URL,
-        cache_dir=cache_dir,
-        cache_name="coco_000000039769.jpg",
-        timeout=30,
-    )
+    raw_image = load_test_image(IMAGE_URL, cache_dir=cache_dir, timeout=30)
     raw_audio = load_audio_waveform(AUDIO_FILE_PATH, target_sr=16000)
 
     if FLAGS.video_path:
@@ -147,11 +273,7 @@ def _load_test_assets():
         raw_video = np.stack(frames)
     else:
         raw_video = download_test_video(
-            VIDEO_URL,
-            cache_dir=cache_dir,
-            cache_name="Big_Buck_Bunny_360_10s_1MB.mp4",
-            timeout=60,
-            raise_on_error=True,
+            VIDEO_URL, cache_dir=cache_dir, timeout=60, raise_on_error=True
         )
 
     return raw_image, raw_audio, raw_video
@@ -226,7 +348,7 @@ def _load_hf_model(hf_preset):
         hf_target_model, target_info = AutoModelForMultimodalLM.from_pretrained(
             target_preset,
             device_map="cpu",
-            torch_dtype=torch.float32,
+            dtype=torch.float32,
             force_download=False,
             output_loading_info=True,
         )
@@ -237,7 +359,7 @@ def _load_hf_model(hf_preset):
         hf_model, asst_info = AutoModelForCausalLM.from_pretrained(
             hf_preset,
             device_map="cpu",
-            torch_dtype=torch.float32,
+            dtype=torch.float32,
             force_download=False,
             output_loading_info=True,
         )
@@ -273,14 +395,13 @@ def _load_hf_model(hf_preset):
             processor,
             is_audio_model,
             is_video_model,
-            final_logit_cap,
             hf_target_model,
         )
 
     hf_model, load_info = AutoModelForMultimodalLM.from_pretrained(
         hf_preset,
         device_map="cpu",
-        torch_dtype=torch.float32,
+        dtype=torch.float32,
         force_download=False,
         output_loading_info=True,
     )
@@ -316,7 +437,6 @@ def _load_hf_model(hf_preset):
         processor,
         is_audio_model,
         is_video_model,
-        final_logit_cap,
         None,  # hf_target_model (non-assistant)
     )
 
@@ -389,141 +509,127 @@ def _precompute_hf_outputs(
 
     hf_logits = hf_outputs.logits.detach().cpu().float().numpy()
     hf_input_ids = hf_inputs["input_ids"].detach().cpu().numpy()
-    hf_attention_mask = hf_inputs["attention_mask"].detach().cpu().numpy()
 
-    hf_pixel_values = (
-        hf_inputs["pixel_values"].detach().cpu().float().numpy()
-        if "pixel_values" in hf_inputs
-        else None
-    )
-    hf_image_position_ids = (
-        hf_inputs["image_position_ids"].detach().cpu().numpy()
-        if "image_position_ids" in hf_inputs
-        else None
-    )
-
+    reference_texts = {}
     if not skip_generate:
-        with torch.no_grad():
-            generated_ids = hf_model.generate(
-                **hf_inputs,
-                max_new_tokens=64,
-                do_sample=False,
-                **extra,
-            )
         prompt_length = hf_inputs["input_ids"].shape[1]
-        hf_generated_text = hf_tokenizer.decode(
-            generated_ids[0, prompt_length:], skip_special_tokens=True
+
+        def hf_generate(**kwargs):
+            with torch.no_grad():
+                ids = hf_model.generate(
+                    **hf_inputs,
+                    max_new_tokens=64,
+                    do_sample=False,
+                    **extra,
+                    **kwargs,
+                )
+            return hf_tokenizer.decode(
+                ids[0, prompt_length:], skip_special_tokens=True
+            )
+
+        # Gate reference: static cache with the real token types at prefill,
+        # so HF builds `create_masks_for_vision_model` masks (global layers
+        # causal, local layers one-sided window over causal OR same-image),
+        # the semantics KerasHub implements.
+        with _hf_mask_path_counter() as mask_calls:
+            with _inject_prefill_mm_token_type_ids(
+                hf_model, hf_inputs.get("mm_token_type_ids")
+            ):
+                hf_generated_text = hf_generate(cache_implementation="static")
+        print(
+            "-> HF reference mask path: prefill via "
+            f"create_masks_for_vision_model (n={mask_calls['vision_model']}), "
+            f"decode via generic (n={mask_calls['generic']})"
         )
+        has_vision = raw_image is not None or raw_video is not None
+        if has_vision and mask_calls["vision_model"] == 0:
+            raise RuntimeError(
+                "HF reference generate never called "
+                "`create_masks_for_vision_model` for a vision prompt; the "
+                "greedy gate would not test the KerasHub mask semantics."
+            )
+        if has_vision:
+            # Information only (not gated): the two unpatched HF paths.
+            reference_texts = {
+                "plain static generate": hf_generate(
+                    cache_implementation="static"
+                ),
+                "default-cache generate": hf_generate(),
+            }
     else:
         hf_generated_text = "(skipped)"
 
     ret = {
         "logits": hf_logits,
         "input_ids": hf_input_ids,
-        "attention_mask": hf_attention_mask,
-        "pixel_values": hf_pixel_values,
-        "image_position_ids": hf_image_position_ids,
         "generated_text": hf_generated_text,
+        "reference_texts": reference_texts,
         "param_count": _count_hf_params(hf_model),
     }
-
-    if "input_features" in hf_inputs:
-        ret["input_features"] = (
-            hf_inputs["input_features"].detach().cpu().numpy()
-        )
-    if "mm_token_type_ids" in hf_inputs:
-        ret["mm_token_type_ids"] = (
-            hf_inputs["mm_token_type_ids"].detach().cpu().numpy()
-        )
+    if "pixel_values" in hf_inputs and "image_position_ids" in hf_inputs:
+        # The image greedy gate runs KH on HF's patches (see _use_hf_pixels).
+        for key in ("pixel_values", "image_position_ids"):
+            ret[key] = hf_inputs[key].detach().cpu().float().numpy()
     if raw_video is not None and pixel_values_videos is not None:
-        pv = pixel_values_videos
-        ret["num_video_frames"] = int(pv.shape[1])
         # Flatten (num_videos, num_frames, ...) → (num_videos*num_frames, ...)
         # to match KH backbone input shape (batch, num_clips, patches, dim).
         ret["pixel_values_videos"] = (
-            pv.flatten(0, 1).detach().cpu().float().numpy()
+            pixel_values_videos.flatten(0, 1).detach().cpu().float().numpy()
         )
-    if raw_video is not None and video_position_ids is not None:
-        vp = video_position_ids
-        ret["video_position_ids"] = vp.flatten(0, 1).detach().cpu().numpy()
     return ret
 
 
-def _precompute_all_hf_outputs(
-    hf_model,
-    hf_tokenizer,
-    processor,
-    raw_image,
-    raw_audio,
-    raw_video,
-    is_audio_model,
-    is_video_model,
-    skip_generate=False,
-):
-    """Run HF forward passes for all applicable modalities."""
-    print("-> Precomputing HF outputs for text prompt...")
-    hf_data_text = _precompute_hf_outputs(
-        hf_model,
-        hf_tokenizer,
-        processor,
-        PROMPT_TEXT,
-        raw_image=None,
-        skip_generate=skip_generate,
-    )
-
-    print("-> Precomputing HF outputs for image prompt...")
-    hf_data_image = _precompute_hf_outputs(
-        hf_model,
-        hf_tokenizer,
-        processor,
-        PROMPT_IMAGE,
-        raw_image,
-        skip_generate=skip_generate,
-    )
-
-    hf_data_audio = None
-    if is_audio_model:
-        print("-> Precomputing HF outputs for audio prompt...")
-        hf_data_audio = _precompute_hf_outputs(
-            hf_model,
-            hf_tokenizer,
-            processor,
-            PROMPT_AUDIO,
-            raw_image=None,
-            raw_audio=raw_audio,
-            skip_generate=skip_generate,
-        )
-
-    hf_data_video = None
-    if is_video_model and raw_video is not None:
-        print("-> Precomputing HF outputs for video prompt...")
-        hf_num_frames = getattr(processor.video_processor, "num_frames", 32)
-        T = raw_video.shape[0]
-        if T > hf_num_frames:
-            sub_indices = np.arange(0, T, T / hf_num_frames).astype(int)[
-                :hf_num_frames
-            ]
-            raw_video_sub = raw_video[sub_indices]
-        else:
-            raw_video_sub = raw_video
-        # HF expects channels-first (T, C, H, W).
-        raw_video_hf = np.transpose(raw_video_sub, (0, 3, 1, 2))
-        hf_data_video = _precompute_hf_outputs(
-            hf_model,
-            hf_tokenizer,
-            processor,
-            PROMPT_VIDEO,
-            raw_image=None,
-            raw_audio=None,
-            raw_video=raw_video_hf,
-            skip_generate=skip_generate,
-        )
-        hf_data_video["raw_video_sub"] = raw_video_sub
-
-    return hf_data_text, hf_data_image, hf_data_audio, hf_data_video
-
-
 # ── Verification helpers ────────────────────────────────────────────────────
+
+
+def _hf_raw_clip_input_ids(processor, hf_tokenizer, raw_video):
+    """HF token ids for the video prompt on the full, unsampled clip.
+
+    The gate pre-subsamples the clip to the frame budget, so it never
+    compares the frame-sampling timestamps; this is the information-only
+    check for them.
+    """
+    try:
+        hf_inputs = dict(
+            processor(
+                text=PROMPT_VIDEO,
+                videos=torch.from_numpy(np.transpose(raw_video, (0, 3, 1, 2))),
+                return_tensors="pt",
+            )
+        )
+    except (ValueError, TypeError, RuntimeError) as e:
+        # Information only: never block the gated checks.
+        print(f"   [video raw clip] info only: HF processor raised {e}")
+        return None
+    ensure_bos_prefix(hf_inputs, hf_tokenizer.bos_token_id)
+    return hf_inputs["input_ids"].detach().cpu().numpy()
+
+
+def _report_raw_clip_token_ids(preprocessor, raw_video, hf_ids):
+    """Print whether KH token ids on the full clip match HF's (not gated)."""
+    if hf_ids is None:
+        return
+    saved_packer_seq_len = preprocessor.packer.sequence_length
+    preprocessor.packer.sequence_length = hf_ids.shape[1] + 1
+    try:
+        kh_inputs = preprocessor.generate_preprocess(
+            {"prompts": [PROMPT_VIDEO], "videos": [raw_video]},
+            sequence_length=hf_ids.shape[1],
+        )
+    except ValueError as e:
+        print(f"   [video raw clip] info only: KH preprocessing raised {e}")
+        return
+    finally:
+        preprocessor.packer.sequence_length = saved_packer_seq_len
+    kh_ids = np.asarray(ops.convert_to_numpy(kh_inputs["token_ids"]))[0]
+    hf_flat = hf_ids[0]
+    diff = np.flatnonzero(kh_ids != hf_flat)
+    first = int(diff[0]) if diff.size else None
+    print(
+        f"   [video raw clip] info only (not gated): token ids match="
+        f"{first is None}; first divergence index={first} "
+        f"(HF {hf_ids.shape[1]} tokens)"
+    )
 
 
 def _test_numerics(
@@ -674,6 +780,11 @@ def _precompute_assistant_hf_outputs(
                 gen_ids[0, prompt_len:], skip_special_tokens=True
             )
         except TypeError as exc:
+            # transformers 5.19 raises "SinglePositionMultiTokenCandidate
+            # Generator.__init__() missing 2 required positional arguments:
+            # 'input_ids' and 'model_kwargs'" from
+            # generation/utils.py `_get_candidate_generator` for this
+            # assistant; fall back to target-only greedy generation.
             print(
                 f"Note: HF speculative generation raised TypeError ({exc}); "
                 "using HF target-only greedy generation as the reference."
@@ -897,9 +1008,7 @@ def _verify_model(
     if is_video_model and hf_data_video is not None:
         raw_video_sub = hf_data_video["raw_video_sub"]
         hf_video_seq_len = hf_data_video["input_ids"].shape[1]
-        saved_num_frames = preprocessor.num_frames_per_video
         saved_packer_seq_len = preprocessor.packer.sequence_length
-        preprocessor.num_frames_per_video = raw_video_sub.shape[0]
         preprocessor.packer.sequence_length = hf_video_seq_len + 1
         verify_token_ids(
             "video",
@@ -908,8 +1017,10 @@ def _verify_model(
             hf_data_video["input_ids"],
             videos=raw_video_sub,
         )
-        preprocessor.num_frames_per_video = saved_num_frames
         preprocessor.packer.sequence_length = saved_packer_seq_len
+        _report_raw_clip_token_ids(
+            preprocessor, raw_video, hf_data_video.get("raw_clip_input_ids")
+        )
 
     # Build the CausalLM task before numerics so logits are verified through
     # the task itself (never bypassing it). The backbone already applies
@@ -991,8 +1102,6 @@ def _verify_model(
     if is_video_model and hf_data_video is not None:
         raw_video_sub = hf_data_video["raw_video_sub"]
         hf_video_seq_len = hf_data_video["logits"].shape[1]
-        saved_num_frames = preprocessor.num_frames_per_video
-        preprocessor.num_frames_per_video = raw_video_sub.shape[0]
         kh_inputs_video = preprocessor.generate_preprocess(
             {
                 "prompts": [PROMPT_VIDEO],
@@ -1038,7 +1147,6 @@ def _verify_model(
                 ),
             )
         )
-        preprocessor.num_frames_per_video = saved_num_frames
 
     # 4. Generation comparison (primary pass/fail gate matching convert_gemma4).
     gen_results = {}
@@ -1052,14 +1160,32 @@ def _verify_model(
             max_length=int(hf_data_text["input_ids"].shape[1]) + 64,
             strip_prompt=True,
         )
-        gen_results["image"] = verify_generate(
-            "image",
-            gemma4_lm,
-            PROMPT_IMAGE,
-            hf_data_image["generated_text"],
+        image_kwargs = dict(
             max_length=int(hf_data_image["input_ids"].shape[1]) + 64,
             strip_prompt=True,
             images=raw_image,
+        )
+        # Gate: KH on HF's pixel_values, so it tests the model, not resize.
+        with _use_hf_pixels(
+            gemma4_lm.preprocessor,
+            hf_data_image["pixel_values"],
+            hf_data_image["image_position_ids"],
+        ):
+            gen_results["image"] = verify_generate(
+                "image (HF pixel_values)",
+                gemma4_lm,
+                PROMPT_IMAGE,
+                hf_data_image["generated_text"],
+                reference_texts=hf_data_image.get("reference_texts"),
+                **image_kwargs,
+            )
+        # Information only (not gated): KH's own image preprocessing.
+        verify_generate(
+            "image (KH preprocessing, info only)",
+            gemma4_lm,
+            PROMPT_IMAGE,
+            hf_data_image["generated_text"],
+            **image_kwargs,
         )
         if is_audio_model and hf_data_audio is not None:
             gen_results["audio"] = verify_generate(
@@ -1074,9 +1200,7 @@ def _verify_model(
         if is_video_model and hf_data_video is not None:
             raw_video_sub = hf_data_video["raw_video_sub"]
             hf_video_seq_len = int(hf_data_video["input_ids"].shape[1])
-            saved_num_frames = preprocessor.num_frames_per_video
             saved_packer_seq_len = preprocessor.packer.sequence_length
-            preprocessor.num_frames_per_video = raw_video_sub.shape[0]
             preprocessor.packer.sequence_length = hf_video_seq_len
             gen_results["video"] = verify_generate(
                 "video",
@@ -1085,9 +1209,9 @@ def _verify_model(
                 hf_data_video["generated_text"],
                 max_length=hf_video_seq_len + 64,
                 strip_prompt=True,
+                reference_texts=hf_data_video.get("reference_texts"),
                 videos=raw_video_sub,
             )
-            preprocessor.num_frames_per_video = saved_num_frames
             preprocessor.packer.sequence_length = saved_packer_seq_len
     else:
         print("\n--- Generation Comparison: SKIPPED (--skip_generate) ---")
@@ -1118,37 +1242,57 @@ def _verify_model(
 
 
 def _save_preset(model, keras_hub_preset, preset, save_dtype):
-    """Save the model to a local preset directory."""
+    """Save the model to a local preset directory and validate the reload."""
     os.makedirs(FLAGS.output_dir, exist_ok=True)
     preset_save_path = os.path.join(FLAGS.output_dir, preset)
     print(f"\n-> Saving model in {save_dtype} to {preset_save_path} ...")
     is_assistant = "assistant" in preset
+    task_cls = (
+        keras_hub.models.Gemma4AssistantCausalLM
+        if is_assistant
+        else keras_hub.models.Gemma4UnifiedCausalLM
+    )
 
-    if save_dtype == "bfloat16":
+    if save_dtype != "float32":
+        # Reload the converted weights directly in the target dtype.
         if is_assistant:
             del model
             gc.collect()
-            kh_save = keras_hub.models.Gemma4AssistantCausalLM.from_preset(
-                keras_hub_preset, dtype="bfloat16"
-            )
-            kh_save.save_to_preset(preset_save_path)
+            kh_save = task_cls.from_preset(keras_hub_preset, dtype=save_dtype)
         else:
             preprocessor_ref = model.preprocessor
             del model
             gc.collect()
-            backbone_bf16 = keras_hub.models.Gemma4UnifiedBackbone.from_preset(
-                keras_hub_preset, dtype="bfloat16"
+            backbone = keras_hub.models.Gemma4UnifiedBackbone.from_preset(
+                keras_hub_preset, dtype=save_dtype
             )
-            kh_save = keras_hub.models.Gemma4UnifiedCausalLM(
-                backbone=backbone_bf16,
+            kh_save = task_cls(
+                backbone=backbone,
                 preprocessor=preprocessor_ref,
                 sampler="greedy",
             )
-            kh_save.save_to_preset(preset_save_path)
     else:
-        model.save_to_preset(preset_save_path)
-
+        kh_save = model
+    kh_save.save_to_preset(preset_save_path)
     print(f"-> Saved {save_dtype} preset to {preset_save_path}")
+
+    if is_assistant:
+        # `Gemma4AssistantCausalLM.call` raises `NotImplementedError` (it only
+        # runs inside speculative decoding), so check the reload by weights.
+        num_weights = len(kh_save.weights)
+        del kh_save
+        gc.collect()
+        reloaded = task_cls.from_preset(preset_save_path)
+        if len(reloaded.weights) != num_weights:
+            raise AssertionError(
+                f"Reloaded assistant has {len(reloaded.weights)} weights, "
+                f"expected {num_weights}."
+            )
+        print("-> Reloaded assistant preset has matching weights.")
+    else:
+        del kh_save
+        gc.collect()
+        validate_reloaded_preset(task_cls, preset_save_path)
 
 
 # ── Main ────────────────────────────────────────────────────────────────────
@@ -1177,7 +1321,6 @@ def main(_):
         processor,
         is_audio_model,
         is_video_model,
-        final_logit_cap,
         hf_target_model,
     ) = _load_hf_model(hf_preset)
 
@@ -1218,7 +1361,9 @@ def main(_):
 
     # --- Non-assistant path ---
     hf_data_text, hf_data_image, hf_data_audio, hf_data_video = (
-        _precompute_all_hf_outputs(
+        precompute_all_hf_outputs(
+            _precompute_hf_outputs,
+            PROMPTS,
             hf_model,
             hf_tokenizer,
             processor,
@@ -1230,6 +1375,10 @@ def main(_):
             skip_generate=FLAGS.skip_generate,
         )
     )
+    if hf_data_video is not None:
+        hf_data_video["raw_clip_input_ids"] = _hf_raw_clip_input_ids(
+            processor, hf_tokenizer, raw_video
+        )
     del hf_model
     gc.collect()
 

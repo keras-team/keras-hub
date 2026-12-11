@@ -9,11 +9,6 @@ from keras_hub.src.utils.preset_utils import load_json
 backbone_cls = Gemma4Backbone
 
 
-def check_backbone_class(transformers_config):
-    _ = transformers_config["model_type"]
-    return Gemma4Backbone
-
-
 def convert_backbone_config(transformers_config):
     """Map a Transformers config dict → Gemma4Backbone keyword arguments
     for assistant.

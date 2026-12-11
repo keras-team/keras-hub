@@ -23,6 +23,7 @@ from checkpoint_conversion_utils import download_test_video
 from checkpoint_conversion_utils import ensure_bos_prefix
 from checkpoint_conversion_utils import load_audio_waveform
 from checkpoint_conversion_utils import load_test_image
+from checkpoint_conversion_utils import precompute_all_hf_outputs
 from checkpoint_conversion_utils import verify_generate
 from checkpoint_conversion_utils import verify_token_ids
 from keras import ops
@@ -92,6 +93,13 @@ PROMPT_AUDIO = (
 PROMPT_VIDEO = (
     "<|turn>user\n<|video|>Describe this video.<turn|>\n<|turn>model\n"
 )
+
+PROMPTS = {
+    "text": PROMPT_TEXT,
+    "image": PROMPT_IMAGE,
+    "audio": PROMPT_AUDIO,
+    "video": PROMPT_VIDEO,
+}
 
 
 FLAGS = flags.FLAGS
@@ -525,7 +533,10 @@ def _test_numerics(label, backbone, keras_hub_inputs, hf_logits):
 
 def _load_test_assets():
     """Load image, audio, and video assets for verification."""
-    raw_image = load_test_image(IMAGE_URL, timeout=30)
+    # Same default location as the unified script, which caches under its
+    # `--output_dir` (default ".").
+    cache_dir = os.path.join(os.getcwd(), ".asset_cache")
+    raw_image = load_test_image(IMAGE_URL, cache_dir=cache_dir, timeout=30)
     raw_audio = load_audio_waveform(
         AUDIO_FILE_PATH, target_sr=16000, fallback_silence_seconds=3
     )
@@ -541,7 +552,7 @@ def _load_test_assets():
     else:
         # No local path supplied — download the standard Big Buck Bunny clip.
         raw_video = download_test_video(
-            VIDEO_URL, timeout=60, raise_on_error=False
+            VIDEO_URL, cache_dir=cache_dir, timeout=60, raise_on_error=False
         )
 
     return raw_image, raw_audio, raw_video
@@ -635,86 +646,6 @@ def _load_hf_model(hf_preset):
         None,  # hf_target_model
         None,  # target_hidden_size
     )
-
-
-def _precompute_all_hf_outputs(
-    hf_model,
-    hf_tokenizer,
-    processor,
-    raw_image,
-    raw_audio,
-    raw_video,
-    is_audio_model,
-    is_video_model,
-    skip_generate=False,
-):
-    """Run HF forward passes for all applicable modalities and return
-    results."""
-    print("-> Precomputing HF outputs for text prompt...")
-    hf_data_text = _precompute_hf_outputs(
-        hf_model,
-        hf_tokenizer,
-        processor,
-        PROMPT_TEXT,
-        raw_image=None,
-        skip_generate=skip_generate,
-    )
-
-    print("-> Precomputing HF outputs for image prompt...")
-    hf_data_image = _precompute_hf_outputs(
-        hf_model,
-        hf_tokenizer,
-        processor,
-        PROMPT_IMAGE,
-        raw_image,
-        skip_generate=skip_generate,
-    )
-
-    hf_data_audio = None
-    if is_audio_model:
-        print("-> Precomputing HF outputs for audio prompt...")
-        hf_data_audio = _precompute_hf_outputs(
-            hf_model,
-            hf_tokenizer,
-            processor,
-            PROMPT_AUDIO,
-            raw_image=None,
-            raw_audio=raw_audio,
-            skip_generate=skip_generate,
-        )
-
-    hf_data_video = None
-    if is_video_model and raw_video is not None:
-        print("-> Precomputing HF outputs for video prompt...")
-        # Pre-subsample to processor's expected frame count so that HF stores
-        # frames_indices = [0, 1, ..., N-1].  When KH also receives these same
-        # N frames it uses sequential indices for timestamps, so both pipelines
-        # produce identical timestamp tokens (i / fps for i in 0..N-1).
-        hf_num_frames = getattr(processor.video_processor, "num_frames", 32)
-        T = raw_video.shape[0]
-        if T > hf_num_frames:
-            sub_indices = np.arange(0, T, T / hf_num_frames).astype(int)[
-                :hf_num_frames
-            ]
-            raw_video_sub = raw_video[sub_indices]
-        else:
-            raw_video_sub = raw_video
-        # HF expects channels-first (T, C, H, W).
-        raw_video_hf = np.transpose(raw_video_sub, (0, 3, 1, 2))
-        hf_data_video = _precompute_hf_outputs(
-            hf_model,
-            hf_tokenizer,
-            processor,
-            PROMPT_VIDEO,
-            raw_image=None,
-            raw_audio=None,
-            raw_video=raw_video_hf,
-            skip_generate=skip_generate,
-        )
-        # Store subsampled frames (channels-last) for KH verification.
-        hf_data_video["raw_video_sub"] = raw_video_sub
-
-    return hf_data_text, hf_data_image, hf_data_audio, hf_data_video
 
 
 def _precompute_assistant_hf_outputs(
@@ -863,7 +794,7 @@ def _precompute_assistant_hf_outputs(
             if not isinstance(raw_video, np.ndarray):
                 raw_video = np.array(raw_video)
             # Subsample to processor's expected frame count so that KH gets
-            # the same frames (mirrors _precompute_all_hf_outputs).
+            # the same frames (mirrors precompute_all_hf_outputs).
             hf_num_frames = getattr(processor.video_processor, "num_frames", 32)
             T = raw_video.shape[0]
             if T > hf_num_frames:
@@ -1477,7 +1408,9 @@ def main(_):
 
     # --- Non-assistant path (unchanged from master) ---
     hf_data_text, hf_data_image, hf_data_audio, hf_data_video = (
-        _precompute_all_hf_outputs(
+        precompute_all_hf_outputs(
+            _precompute_hf_outputs,
+            PROMPTS,
             hf_model,
             hf_tokenizer,
             processor,

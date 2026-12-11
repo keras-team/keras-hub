@@ -24,6 +24,49 @@ from keras_hub.src.utils.transformers.convert_gemma4 import (  # noqa: F401
 
 backbone_cls = Gemma4UnifiedBackbone
 
+# HF `Gemma4UnifiedImageProcessor` / `Gemma4UnifiedVideoProcessor` class
+# defaults (`rescale_factor` comes from the HF base processors). HF fills
+# any flag a `processor_config.json` section omits from these.
+_HF_IMAGE_PROCESSOR_DEFAULTS = {
+    "do_resize": True,
+    "do_rescale": True,
+    "rescale_factor": 1 / 255,
+    "do_normalize": False,
+    "image_mean": [0.0, 0.0, 0.0],
+    "image_std": [1.0, 1.0, 1.0],
+}
+_HF_VIDEO_PROCESSOR_DEFAULTS = {
+    **_HF_IMAGE_PROCESSOR_DEFAULTS,
+    "do_normalize": True,
+}
+
+
+def _with_hf_defaults(section, defaults):
+    """Processor `section` with missing keys taken from HF `defaults`.
+
+    An absent or `null` section counts as empty; explicit keys win.
+    """
+    return {**defaults, **(section or {})}
+
+
+def _resolve_max_soft_tokens(image_processor, vision_config, processor_config):
+    """Soft tokens per image, resolved one way for every consumer."""
+    return (
+        image_processor.get("max_soft_tokens")
+        or processor_config.get("image_seq_length")
+        or vision_config.get("num_soft_tokens")
+        or vision_config.get("default_output_length")
+        or 280
+    )
+
+
+def _image_processor_config(processor_config):
+    """`image_processor` section; a missing key falls back to the top level.
+
+    An explicit `"image_processor": null` means no image processor.
+    """
+    return processor_config.get("image_processor", processor_config) or {}
+
 
 def load_image_converter_config(preset, transformers_config):
     """Return kwargs for Gemma4UnifiedImageConverter, or None for text-only."""
@@ -34,30 +77,23 @@ def load_image_converter_config(preset, transformers_config):
         return None
 
     processor_config = load_json(preset, "processor_config.json")
-    image_processor = processor_config.get("image_processor", processor_config)
-    scale, offset = None, None
-    if image_processor.get("do_rescale") or image_processor.get("do_normalize"):
-        scale, offset = _compute_scale_offset(
-            image_processor, "image_processor"
-        )
-
-    patch_size = vision_config["patch_size"]
-    pooling_kernel_size = vision_config["pooling_kernel_size"]
-    max_soft_tokens = (
-        image_processor.get("max_soft_tokens")
-        or vision_config.get("num_soft_tokens")
-        or vision_config.get("default_output_length")
-        or 280
+    image_processor = _with_hf_defaults(
+        _image_processor_config(processor_config), _HF_IMAGE_PROCESSOR_DEFAULTS
     )
-
-    return {
+    config = {
         "image_size": None,
-        "patch_size": patch_size,
-        "max_soft_tokens": max_soft_tokens,
-        "pooling_kernel_size": pooling_kernel_size,
-        "scale": scale,
-        "offset": offset,
+        "patch_size": vision_config["patch_size"],
+        "max_soft_tokens": _resolve_max_soft_tokens(
+            image_processor, vision_config, processor_config
+        ),
+        "pooling_kernel_size": vision_config["pooling_kernel_size"],
     }
+    # Validates `do_resize`; `None` scale / offset (no rescale or normalize)
+    # means identity.
+    config["scale"], config["offset"] = _compute_scale_offset(
+        image_processor, "image_processor"
+    )
+    return config
 
 
 def load_audio_converter_config(preset, transformers_config):
@@ -83,11 +119,15 @@ def load_video_converter_config(preset, transformers_config):
         return None
 
     processor_config = load_json(preset, "processor_config.json")
-    if "video_processor" not in processor_config:
+    video_proc = processor_config.get("video_processor")
+    if not video_proc:
+        # Absent or an explicit `"video_processor": null`.
         return None
 
-    video_proc = processor_config["video_processor"]
-    scale, offset = _compute_scale_offset(video_proc, "video_processor")
+    scale, offset = _compute_scale_offset(
+        _with_hf_defaults(video_proc, _HF_VIDEO_PROCESSOR_DEFAULTS),
+        "video_processor",
+    )
     return {
         "num_frames": video_proc["num_frames"],
         "max_soft_tokens": video_proc["max_soft_tokens"],
@@ -113,13 +153,23 @@ def load_preprocessor_config(preset, transformers_config):
         ]
 
     video_proc = processor_config.get("video_processor")
-    if video_proc is not None:
+    if video_proc:
         result.update(
             {
                 "num_frames_per_video": video_proc["num_frames"],
                 "num_vision_tokens_per_frame": video_proc["max_soft_tokens"],
                 "video_fps": 24.0,
             }
+        )
+
+    vision_config = transformers_config.get("vision_config")
+    if vision_config is not None:
+        # Same resolution as `load_image_converter_config`, so the
+        # preprocessor's placeholder count matches the converter's output.
+        result["num_vision_tokens_per_image"] = _resolve_max_soft_tokens(
+            _image_processor_config(processor_config),
+            vision_config,
+            processor_config,
         )
     return result
 
@@ -156,7 +206,7 @@ def convert_backbone_config(transformers_config, cls=None, dtype=None):
                 num_soft_tokens=num_soft_tokens,
                 pooling_kernel_size=pooling_kernel_size,
                 patch_size=patch_size,
-                layer_norm_epsilon=vis_cfg.get("rms_norm_eps", 1e-6),
+                layer_norm_epsilon=vis_cfg["rms_norm_eps"],
                 dtype=dtype,
             )
         else:
@@ -167,7 +217,7 @@ def convert_backbone_config(transformers_config, cls=None, dtype=None):
             audio_encoder = Gemma4UnifiedAudioEmbedder(
                 hidden_dim=text_cfg["hidden_size"],
                 audio_embed_dim=aud_cfg["audio_embed_dim"],
-                layer_norm_epsilon=aud_cfg.get("rms_norm_eps", 1e-6),
+                layer_norm_epsilon=aud_cfg["rms_norm_eps"],
                 dtype=dtype,
             )
         else:
@@ -188,7 +238,7 @@ def convert_backbone_config(transformers_config, cls=None, dtype=None):
             or 6
         )
 
-    global_head_dim = text_cfg.get("global_head_dim", None)
+    global_head_dim = text_cfg["global_head_dim"]
     rope_params = text_cfg.get("rope_parameters") or {}
     full_rope = rope_params.get("full_attention") or {}
     sliding_rope = rope_params.get("sliding_attention") or {}
@@ -204,15 +254,20 @@ def convert_backbone_config(transformers_config, cls=None, dtype=None):
     if rope_type not in ("proportional", "default"):
         raise ValueError(f"Unsupported rope_type: {rope_type}.")
     local_rope_theta = sliding_rope.get("rope_theta")
+    if local_rope_theta is None:
+        local_rope_theta = text_cfg.get("rope_theta")
 
-    attention_k_eq_v = text_cfg.get("attention_k_eq_v", False)
+    # Keys every published Gemma 4 unified text config (12B-it and the
+    # assistant) serializes are indexed; only keys absent there
+    # (`attn_logit_softcapping`, top-level `rope_theta`) use `.get`.
+    attention_k_eq_v = text_cfg["attention_k_eq_v"]
     num_global_kv_heads = (
         text_cfg.get("num_global_key_value_heads", None)
         if attention_k_eq_v
         else None
     )
 
-    sliding_window = text_cfg.get("sliding_window")
+    sliding_window = text_cfg["sliding_window"]
     use_sliding_window = bool(sliding_window and sliding_window > 0)
 
     hf_bidir = text_cfg.get("use_bidirectional_attention")
@@ -231,15 +286,15 @@ def convert_backbone_config(transformers_config, cls=None, dtype=None):
         "attention_logit_soft_cap": text_cfg.get(
             "attn_logit_softcapping", None
         ),
-        "final_logit_soft_cap": text_cfg.get("final_logit_softcapping", None),
+        "final_logit_soft_cap": text_cfg["final_logit_softcapping"],
         "use_sliding_window_attention": use_sliding_window,
         "sliding_window_size": sliding_window or 512,
         "sliding_window_pattern": sliding_window_pattern,
-        "layer_norm_epsilon": text_cfg.get("rms_norm_eps", 1e-6),
+        "layer_norm_epsilon": text_cfg["rms_norm_eps"],
         "layer_types": layer_types,
         "vision_encoder": vision_encoder,
         "audio_encoder": audio_encoder,
-        "num_kv_shared_layers": text_cfg.get("num_kv_shared_layers", 0),
+        "num_kv_shared_layers": text_cfg["num_kv_shared_layers"],
         "num_global_key_value_heads": num_global_kv_heads,
         "hidden_size_per_layer_input": (
             text_cfg.get("hidden_size_per_layer_input") or 0

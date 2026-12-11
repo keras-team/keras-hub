@@ -35,6 +35,9 @@ from keras_hub.src.models.gemma4_unified.gemma4_unified_vision_embedder import (
 )
 from keras_hub.src.tests.mocks.mock_gemma4_tokenizer import MockGemma4Tokenizer
 from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
+    multi_audio_clip_inputs,
+)
+from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
     raw_image_preprocessor_kwargs,
 )
 from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
@@ -42,7 +45,6 @@ from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
 )
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
-from keras_hub.src.utils.tensor_utils import tf
 
 
 class Gemma4UnifiedCausalLMTest(TestCase, parameterized.TestCase):
@@ -120,21 +122,17 @@ class Gemma4UnifiedCausalLMTest(TestCase, parameterized.TestCase):
             "backbone": self.backbone,
         }
 
+        # Python / NumPy inputs so the suite also runs without TensorFlow.
+        # Every prompt has exactly one `<|image|>` for its one image.
         self.train_data = (
             {
-                "prompts": tf.constant(
-                    [
-                        "the quick brown fox <|image|> <|audio|>",
-                        "the quick brown fox <|audio|>",
-                    ]
-                ),
-                "responses": tf.constant(
-                    ["the earth is round", "the earth is round"]
-                ),
-                "images": tf.constant(
-                    np.ones([2, 2, 16, 16, 3], dtype="float32")
-                ),
-                "audio": tf.constant(np.ones((2, 32), dtype="float32")),
+                "prompts": [
+                    "the quick brown fox <|image|> <|audio|>",
+                    "the quick brown fox <|image|> <|audio|>",
+                ],
+                "responses": ["the earth is round", "the earth is round"],
+                "images": np.ones([2, 1, 16, 16, 3], dtype="float32"),
+                "audio": np.ones((2, 32), dtype="float32"),
             },
         )
         self.input_data = self.preprocessor(*self.train_data)[0]
@@ -263,27 +261,65 @@ class Gemma4UnifiedCausalLMTest(TestCase, parameterized.TestCase):
         )
         self.assertIsInstance(img_out, str)
 
-        aud_out = lm.generate(
+        # Greedy sampling makes both calls deterministic, so `strip_prompt`
+        # can be checked against the unstripped output instead of searching
+        # random-weight text for prompt words.
+        lm.compile(sampler="greedy")
+
+        def check_strip_prompt(inputs, max_length):
+            full = lm.generate(inputs, max_length=max_length)
+            stripped = lm.generate(
+                inputs, max_length=max_length, strip_prompt=True
+            )
+            self.assertIsInstance(stripped, str)
+            self.assertTrue(full.startswith("the quick"), msg=full)
+            self.assertTrue(
+                full.rstrip().endswith(stripped.strip()),
+                msg=f"{full!r} vs {stripped!r}",
+            )
+            self.assertLess(len(stripped.strip()), len(full.strip()))
+
+        check_strip_prompt(
             {
                 "prompts": "the quick <|audio|>",
                 "audio": np.ones((32,), dtype="float32"),
             },
             max_length=20,
-            strip_prompt=True,
         )
-        self.assertIsInstance(aud_out, str)
-        self.assertNotIn("the quick", aud_out)
-
-        vid_out = lm.generate(
+        check_strip_prompt(
             {
                 "prompts": "the quick <|video|>",
                 "videos": np.ones((2, 16, 16, 3), dtype="float32"),
             },
             max_length=32,
-            strip_prompt=True,
         )
-        self.assertIsInstance(vid_out, str)
-        self.assertNotIn("the quick", vid_out)
+
+    def test_generate_multi_audio_padding_compaction(self):
+        """`generate` prefill compacts audio like the backbone does."""
+        lm = Gemma4UnifiedCausalLM(preprocessor=None, backbone=self.backbone)
+        # Clip 0 has 3 real frames, clip 1 has 5: without compaction clip
+        # 0's padding frame 3 is scattered onto clip 1's first position.
+        inputs, mutated = multi_audio_clip_inputs(64, [3, 5])
+        for data in (inputs, mutated):
+            data["padding_mask"] = data["padding_mask"].copy()
+            data["padding_mask"][0, 20:] = False
+
+        class _StopAfterPrefill(Exception):
+            pass
+
+        prefills = []
+        build_cache = lm._build_cache
+
+        def capture(*args, **kwargs):
+            hidden_states, _ = build_cache(*args, **kwargs)
+            prefills.append(ops.convert_to_numpy(hidden_states))
+            raise _StopAfterPrefill()
+
+        with patch.object(lm, "_build_cache", side_effect=capture):
+            for data in (inputs, mutated):
+                with self.assertRaises(_StopAfterPrefill):
+                    lm.generate_step(data)
+        self.assertAllClose(prefills[0], prefills[1], atol=0.0, rtol=0.0)
 
     @pytest.mark.large
     def test_local_preset(self):
@@ -306,6 +342,38 @@ class Gemma4UnifiedCausalLMTest(TestCase, parameterized.TestCase):
         generic = CausalLM.from_preset(preset_dir)
         self.assertIsInstance(generic, Gemma4UnifiedCausalLM)
         self.assertAllClose(generic(input_data), expected_out, atol=1e-4)
+
+    @pytest.mark.large
+    def test_multimodal_preset_round_trip(self):
+        preset_dir, _, _, preproc, model = save_tiny_unified_preset(
+            os.path.join(self.get_temp_dir(), "local_mm_preset"),
+            self.get_test_data_dir(),
+            include_task=True,
+            include_multimodal=True,
+        )
+        input_data = preproc(
+            {
+                "prompts": ["the quick <|image|>"],
+                "responses": ["round"],
+                "images": [np.ones((1, 16, 16, 3), dtype="float32")],
+            }
+        )[0]
+        expected_out = model(input_data)
+
+        reloaded = Gemma4UnifiedCausalLM.from_preset(preset_dir)
+        self.assertIsInstance(
+            reloaded.backbone.vision_encoder, Gemma4UnifiedVisionEmbedder
+        )
+        self.assertIsInstance(
+            reloaded.backbone.audio_encoder, Gemma4UnifiedAudioEmbedder
+        )
+        self.assertIsInstance(
+            reloaded.preprocessor.audio_converter, Gemma4UnifiedAudioConverter
+        )
+        self.assertIsInstance(
+            reloaded.preprocessor.video_converter, Gemma4UnifiedVideoConverter
+        )
+        self.assertAllClose(reloaded(input_data), expected_out, atol=1e-4)
 
 
 class Gemma4UnifiedCausalLMBehaviorTest(TestCase, parameterized.TestCase):
@@ -454,3 +522,43 @@ class Gemma4UnifiedCausalLMBehaviorTest(TestCase, parameterized.TestCase):
         self.assertEqual(caller_dict["prompts"], "the quick")
         # [np.ndarray] must stay rank-2 (batch of 1), not wrapped to rank-3.
         self.assertEqual(np.asarray(normalized[0]["audio"]).ndim, 2)
+
+    def test_scalar_prompt_videos_are_batched_once(self):
+        video_converter = Gemma4UnifiedVideoConverter(
+            patch_size=4,
+            max_soft_tokens=4,
+            pooling_kernel_size=3,
+            num_frames=4,
+        )
+        preprocessor = Gemma4UnifiedCausalLMPreprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=None,
+            video_converter=video_converter,
+            sequence_length=64,
+            num_frames_per_video=4,
+            num_vision_tokens_per_frame=4,
+            max_images_per_prompt=0,
+            num_vision_tokens_per_image=0,
+        )
+        lm = Gemma4UnifiedCausalLM(
+            preprocessor=preprocessor,
+            backbone=Gemma4UnifiedBackbone(**self.backbone_kwargs),
+        )
+        frame = np.ones((16, 16, 3), dtype="float32")
+        video = np.stack([frame] * 4)
+        forms = {
+            "4d_ndarray": video,
+            "4d_backend_tensor": ops.convert_to_tensor(video),
+            "list_of_3d_frames": [frame] * 4,
+            "batched_list": [video],
+        }
+        for name, videos in forms.items():
+            normalized, is_scalar = lm._normalize_generate_inputs(
+                {"prompts": "<|video|> hi", "videos": videos}
+            )
+            self.assertTrue(is_scalar)
+            out = preprocessor.generate_preprocess(normalized[0])
+            # (batch=1, frames=4, soft tokens=4, 3 * 12 * 12 patch dim).
+            self.assertEqual(
+                tuple(out["pixel_values"].shape), (1, 4, 4, 432), msg=name
+            )

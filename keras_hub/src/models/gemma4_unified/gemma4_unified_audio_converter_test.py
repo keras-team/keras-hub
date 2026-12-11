@@ -1,10 +1,12 @@
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.gemma4_unified.gemma4_unified_audio_converter import (
     Gemma4UnifiedAudioConverter,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class Gemma4UnifiedAudioConverterTest(TestCase):
@@ -122,10 +124,9 @@ class Gemma4UnifiedAudioConverterTest(TestCase):
         out = converter(waveform)
         self.assertEqual(out.shape, (25, 640))
 
+    @pytest.mark.requires_tf
     def test_tf_data_map(self):
         """Works inside tf.data.Dataset.map on all backends."""
-        import tensorflow as tf
-
         converter = Gemma4UnifiedAudioConverter(**self.init_kwargs)
         batch = np.ones((2, 25), dtype="float32")
         ds = tf.data.Dataset.from_tensor_slices(batch).batch(2).map(converter)
@@ -138,3 +139,20 @@ class Gemma4UnifiedAudioConverterTest(TestCase):
         clips = [np.ones(10, dtype="float32"), np.ones(25, dtype="float32")]
         out = converter(clips)
         self.assertEqual(tuple(out.shape), (2, 3, 10))
+
+    def test_audio_shape(self):
+        converter = Gemma4UnifiedAudioConverter(**self.init_kwargs)
+        self.assertEqual(converter.audio_shape(), (None, 10))
+
+    def test_preprocessing_layer_basics(self):
+        waveforms = (
+            np.random.default_rng(0).standard_normal((2, 40)).astype("float32")
+        )
+        self.run_preprocessing_layer_test(
+            cls=Gemma4UnifiedAudioConverter,
+            init_kwargs=self.init_kwargs,
+            input_data=waveforms,
+        )
+        self.run_serialization_test(
+            Gemma4UnifiedAudioConverter(**self.init_kwargs)
+        )

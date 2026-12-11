@@ -6,20 +6,36 @@ from keras_hub.src.layers.preprocessing.video_converter import VideoConverter
 from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (
     Gemma4UnifiedBackbone,
 )
+from keras_hub.src.models.gemma4_unified.gemma4_unified_converter_utils import (  # noqa: E501
+    _TFOrPythonCallMixin,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (
+    _IGNORED_IMAGE_CONVERTER_DEFAULTS,
+)
 from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (
     Gemma4UnifiedImageConverter,
+)
+from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (
+    _reject_ineffective_kwargs,
 )
 from keras_hub.src.utils.tensor_utils import (
     convert_preprocessing_outputs_python,
 )
 from keras_hub.src.utils.tensor_utils import convert_to_numpy
-from keras_hub.src.utils.tensor_utils import in_tf_function
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import tf
 
 
+def _same_value(a, b):
+    """`scale` / `offset` equality for `None`, scalars and per-channel lists."""
+    if a is None or b is None:
+        return a is None and b is None
+    a, b = np.asarray(a, dtype="float64"), np.asarray(b, dtype="float64")
+    return bool(np.all(a == b))
+
+
 @keras_hub_export("keras_hub.layers.Gemma4UnifiedVideoConverter")
-class Gemma4UnifiedVideoConverter(VideoConverter):
+class Gemma4UnifiedVideoConverter(_TFOrPythonCallMixin, VideoConverter):
     """Video converter for Gemma4 Unified model.
 
     This layer handles video inputs by sampling frames (keeping all unique
@@ -38,7 +54,22 @@ class Gemma4UnifiedVideoConverter(VideoConverter):
             video. Defaults to `32`.
         image_converter: A `Gemma4UnifiedImageConverter` instance to use for
             per-frame processing. If `None` (default), one is created
-            automatically.
+            automatically. When given, per-frame `scale` / `offset` come from
+            it, and image-converter arguments passed here must keep their
+            defaults.
+        scale: float, list of floats or `None`. Pixel multiplier for the
+            default per-frame converter. Defaults to `1.0 / 255.0`.
+        offset: float, list of floats or `None`. Pixel offset for the default
+            per-frame converter. Defaults to `None`.
+        **kwargs: `ImageConverter`-only arguments go to the per-frame
+            converter, which accepts only their defaults (its aspect-ratio
+            resizing ignores them); the remaining `Layer` arguments (e.g.
+            `name`, `dtype`) apply to this layer only.
+
+    Calling the layer on a 5-D batch or on a list of videos returns a dict
+    with `pixel_values` of shape `(num_videos, frames, patches, dim)` and
+    `pixel_position_ids` of shape `(num_videos, frames, patches, 2)`. Videos
+    in a list with fewer frames are padded with `-1` position ids.
 
     Examples:
 
@@ -54,6 +85,25 @@ class Gemma4UnifiedVideoConverter(VideoConverter):
 
     backbone_cls = Gemma4UnifiedBackbone
 
+    # Keyword arguments only `ImageConverter` accepts. They configure the
+    # per-frame child converter and are not valid `Layer` arguments.
+    _IMAGE_CONVERTER_ONLY_KWARGS = (
+        "image_size",
+        "crop_to_aspect_ratio",
+        "pad_to_aspect_ratio",
+        "interpolation",
+        "antialias",
+        "bounding_box_format",
+        "data_format",
+    )
+    # Defaults of the routed arguments: with an explicit `image_converter`
+    # only these values (what `get_config()` emits) are accepted.
+    _ROUTED_KWARG_DEFAULTS = {
+        **_IGNORED_IMAGE_CONVERTER_DEFAULTS,
+        "bounding_box_format": "yxyx",
+        "data_format": None,
+    }
+
     def __init__(
         self,
         patch_size=16,
@@ -61,24 +111,72 @@ class Gemma4UnifiedVideoConverter(VideoConverter):
         pooling_kernel_size=3,
         num_frames=32,
         image_converter=None,
+        scale=1.0 / 255.0,
+        offset=None,
         **kwargs,
     ):
-        super().__init__(**kwargs)
+        child_kwargs = {
+            key: kwargs.pop(key)
+            for key in self._IMAGE_CONVERTER_ONLY_KWARGS
+            if key in kwargs
+        }
+        if image_converter is not None:
+            # These would configure a child converter that is not built.
+            _reject_ineffective_kwargs(
+                type(self).__name__, child_kwargs, self._ROUTED_KWARG_DEFAULTS
+            )
+            for name, value, default in (
+                ("scale", scale, 1.0 / 255.0),
+                ("offset", offset, None),
+            ):
+                own = getattr(image_converter, name)
+                if not (_same_value(value, default) or _same_value(value, own)):
+                    raise ValueError(
+                        f"`{name}` is taken from `image_converter` "
+                        f"({name}={own}); set it there. Received: "
+                        f"{name}={value}"
+                    )
+            # Report the scaling that is actually applied per frame.
+            scale, offset = image_converter.scale, image_converter.offset
+        # `kwargs` now holds only `Layer` arguments (`name`, `dtype`, ...),
+        # which belong to this layer and are not forwarded to the child.
+        super().__init__(scale=scale, offset=offset, **kwargs)
         self._convert_input_args = False
         self._allow_non_tensor_positional_args = True
         if image_converter is not None:
             self.image_converter = image_converter
         else:
+            # The child rejects non-default resize arguments, which its
+            # aspect-ratio resizing ignores.
             self.image_converter = Gemma4UnifiedImageConverter(
                 patch_size=patch_size,
                 max_soft_tokens=max_soft_tokens,
                 pooling_kernel_size=pooling_kernel_size,
-                **kwargs,
+                scale=scale,
+                offset=offset,
+                **child_kwargs,
             )
         self.num_frames = num_frames
         self.patch_size = patch_size
         self.max_soft_tokens = max_soft_tokens
         self.pooling_kernel_size = pooling_kernel_size
+
+    def compute_output_spec(self, inputs):
+        shape = tuple(inputs.shape)
+        if len(shape) == 4:
+            shape = (1,) + shape
+        batch, frames = shape[0], shape[1]
+        num_sampled = None if frames is None else min(frames, self.num_frames)
+        patch_dim = (self.patch_size * self.pooling_kernel_size) ** 2 * 3
+        prefix = (batch, num_sampled, self.max_soft_tokens)
+        return {
+            "pixel_values": keras.KerasTensor(
+                prefix + (patch_dim,), dtype=self.image_converter.compute_dtype
+            ),
+            "pixel_position_ids": keras.KerasTensor(
+                prefix + (2,), dtype="int32"
+            ),
+        }
 
     def _sample_indices_numpy(self, total_frames):
         if total_frames <= 0:
@@ -116,27 +214,53 @@ class Gemma4UnifiedVideoConverter(VideoConverter):
             "pixel_position_ids": np.expand_dims(pos, axis=0),
         }
 
+    def _process_video_list_python(self, videos):
+        """Convert a list of videos into one frame-padded batch.
+
+        Each video (a 4-D array or a list of 3-D frames) is sampled and
+        converted on its own. Shorter videos are padded to the longest with
+        zero `pixel_values` and `-1` `pixel_position_ids`, so the result has
+        the same `(num_videos, frames, patches, dim)` layout as 5-D input.
+        """
+        outs = [self._process_single_video_python(v) for v in videos]
+        max_f = max(o["pixel_values"].shape[1] for o in outs)
+        pvs, poss = [], []
+        for o in outs:
+            pv, pos = o["pixel_values"], o["pixel_position_ids"]
+            pad_f = max_f - pv.shape[1]
+            if pad_f > 0:
+                pv = np.pad(pv, ((0, 0), (0, pad_f), (0, 0), (0, 0)))
+                pos = np.pad(
+                    pos,
+                    ((0, 0), (0, pad_f), (0, 0), (0, 0)),
+                    constant_values=-1,
+                )
+            pvs.append(pv)
+            poss.append(pos)
+        return {
+            "pixel_values": np.concatenate(pvs, axis=0).astype("float32"),
+            "pixel_position_ids": np.concatenate(poss, axis=0).astype("int32"),
+        }
+
     def _call_python(self, inputs):
         if isinstance(inputs, (list, tuple)):
             if len(inputs) == 0:
                 raise ValueError("Video input cannot be empty.")
             first = inputs[0]
-            if isinstance(first, (list, tuple)):
-                outputs = [
-                    self._process_single_video_python(video) for video in inputs
-                ]
-                return convert_preprocessing_outputs_python(outputs)
-            first_np = np.asarray(convert_to_numpy(first))
-            if first_np.ndim == 3:
-                video_np = np.stack(
-                    [np.asarray(convert_to_numpy(f)) for f in inputs], axis=0
-                )
-                out = self._process_single_video_python(video_np)
-                return convert_preprocessing_outputs_python(out)
-            outputs = [
-                self._process_single_video_python(video) for video in inputs
-            ]
-            return convert_preprocessing_outputs_python(outputs)
+            if not isinstance(first, (list, tuple)):
+                first_np = np.asarray(convert_to_numpy(first))
+                if first_np.ndim == 3:
+                    # A single video given as a list of 3-D frames.
+                    video_np = np.stack(
+                        [np.asarray(convert_to_numpy(f)) for f in inputs],
+                        axis=0,
+                    )
+                    out = self._process_single_video_python(video_np)
+                    return convert_preprocessing_outputs_python(out)
+            # A list of videos: same dict layout as a 5-D batch.
+            return convert_preprocessing_outputs_python(
+                self._process_video_list_python(inputs)
+            )
 
         video_np = np.asarray(convert_to_numpy(inputs))
         if video_np.ndim == 4:
@@ -208,14 +332,6 @@ class Gemma4UnifiedVideoConverter(VideoConverter):
             "pixel_values": pixel_values,
             "pixel_position_ids": pixel_position_ids,
         }
-
-    def call(self, inputs):
-        # Dispatch on in_tf_function() rather than _use_tf_workflow() so eager
-        # tuples, nested frame lists, and empty containers bypass
-        # @preprocessing_function input coercion.
-        if in_tf_function():
-            return self._call_tf(inputs)
-        return self._call_python(inputs)
 
     def get_config(self):
         config = super().get_config()

@@ -1,5 +1,6 @@
 import keras
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (
@@ -77,6 +78,7 @@ class Gemma4UnifiedImageConverterTest(TestCase):
             f"{valid_pos[valid_pos < 0]}",
         )
 
+    @pytest.mark.requires_tf
     def test_tf_data_path(self):
         """Converter should work inside tf.data.Dataset.map."""
         converter = self._make_converter()
@@ -124,12 +126,16 @@ class Gemma4UnifiedImageConverterTest(TestCase):
         self.assertEqual(tuple(out_w["pixel_values"].shape), (1, 70, 6912))
         self.assertEqual(tuple(out_t["pixel_values"].shape), (1, 70, 6912))
 
+    @pytest.mark.requires_tf
+    def test_extreme_aspect_ratio_long_side_cap_tf_data(self):
+        converter = self._make_converter(max_soft_tokens=70)
+        wide = np.random.randint(0, 256, (1, 10, 2000, 3)).astype("float32")
         ds = tf.data.Dataset.from_tensor_slices(wide).batch(1).map(converter)
         for batch in ds.take(1):
             self.assertEqual(tuple(batch["pixel_values"].shape), (1, 70, 6912))
 
     def test_unbatched_3d_variable_size_list_and_symbolic_input(self):
-        """Supports 3-D unbatched, tf.data 3-D, lists, and KerasTensor."""
+        """Supports 3-D unbatched, lists, and KerasTensor."""
         converter = self._make_converter(
             patch_size=4, max_soft_tokens=4, pooling_kernel_size=2
         )
@@ -137,12 +143,6 @@ class Gemma4UnifiedImageConverterTest(TestCase):
         out_3d = converter(img_3d)
         self.assertEqual(tuple(out_3d["pixel_values"].shape), (4, 192))
         self.assertEqual(tuple(out_3d["pixel_position_ids"].shape), (4, 2))
-
-        ds = tf.data.Dataset.from_tensor_slices(np.stack([img_3d, img_3d])).map(
-            converter
-        )
-        for item in ds.take(1):
-            self.assertEqual(tuple(item["pixel_values"].shape), (4, 192))
 
         img_a = np.random.randint(0, 256, (16, 16, 3)).astype("float32")
         img_b = np.random.randint(0, 256, (8, 24, 3)).astype("float32")
@@ -155,3 +155,78 @@ class Gemma4UnifiedImageConverterTest(TestCase):
         self.assertEqual(
             tuple(sym_out["pixel_position_ids"].shape), (None, 4, 2)
         )
+
+    @pytest.mark.requires_tf
+    def test_unbatched_3d_tf_data(self):
+        converter = self._make_converter(
+            patch_size=4, max_soft_tokens=4, pooling_kernel_size=2
+        )
+        img_3d = np.random.randint(0, 256, (16, 16, 3)).astype("float32")
+        ds = tf.data.Dataset.from_tensor_slices(np.stack([img_3d, img_3d])).map(
+            converter
+        )
+        for item in ds.take(1):
+            self.assertEqual(tuple(item["pixel_values"].shape), (4, 192))
+
+    def test_scale_none_is_noop(self):
+        img = np.ones((16, 16, 3), dtype="float32")
+        kwargs = {"patch_size": 4, "max_soft_tokens": 4}
+        default = self._make_converter(pooling_kernel_size=2, **kwargs)
+        unscaled = self._make_converter(
+            pooling_kernel_size=2, scale=None, **kwargs
+        )
+        pv_default = ops.convert_to_numpy(default(img)["pixel_values"])
+        pv_unscaled = ops.convert_to_numpy(unscaled(img)["pixel_values"])
+        # Default divides by 255; `scale=None` leaves pixels unchanged.
+        self.assertAllClose(pv_default, np.full_like(pv_default, 1 / 255.0))
+        self.assertAllClose(pv_unscaled, np.ones_like(pv_unscaled))
+
+    def test_image_size_reports_none(self):
+        converter = self._make_converter()
+        self.assertIsNone(converter.image_size)
+        self.assertIsNone(converter.get_config()["image_size"])
+        with self.assertRaisesRegex(ValueError, "no fixed `image_size`"):
+            converter.image_size = (32, 32)
+
+    def test_constructor_rejects_ineffective_kwargs(self):
+        # Aspect-ratio resizing replaces the base `Resizing` layer, so these
+        # arguments would be silently ignored.
+        kwargs = {"patch_size": 4, "max_soft_tokens": 4}
+        for bad in (
+            {"image_size": (4, 4)},
+            {"interpolation": "bicubic"},
+            {"antialias": True},
+            {"crop_to_aspect_ratio": False},
+            {"crop_to_aspect_ratio": False, "pad_to_aspect_ratio": True},
+        ):
+            with self.assertRaisesRegex(ValueError, "ignores", msg=str(bad)):
+                Gemma4UnifiedImageConverter(**kwargs, **bad)
+        # Explicit defaults (what `get_config()` emits) are accepted.
+        converter = Gemma4UnifiedImageConverter(
+            image_size=None,
+            interpolation="bilinear",
+            antialias=False,
+            crop_to_aspect_ratio=True,
+            pad_to_aspect_ratio=False,
+            **kwargs,
+        )
+        restored = Gemma4UnifiedImageConverter.from_config(
+            converter.get_config()
+        )
+        self.assertEqual(restored.get_config(), converter.get_config())
+
+    def test_preprocessing_layer_basics(self):
+        # 16x16 inputs already sit on the resize grid, so the eager, `tf.data`
+        # and Grain paths see identical pixels.
+        init_kwargs = {
+            "patch_size": 4,
+            "max_soft_tokens": 4,
+            "pooling_kernel_size": 2,
+        }
+        images = np.random.randint(0, 256, (2, 16, 16, 3)).astype("float32")
+        self.run_preprocessing_layer_test(
+            cls=Gemma4UnifiedImageConverter,
+            init_kwargs=init_kwargs,
+            input_data=images,
+        )
+        self.run_serialization_test(Gemma4UnifiedImageConverter(**init_kwargs))

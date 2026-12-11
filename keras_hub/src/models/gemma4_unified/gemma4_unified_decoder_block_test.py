@@ -126,9 +126,7 @@ class Gemma4UnifiedDecoderBlockTest(TestCase):
         expected_mask[1, 8, 8:9] = True
         return vision_mask, expected_mask
 
-    def _global_vision_block(self):
-        # A global layer with a window far smaller than the sequence: the
-        # window must not apply, and the image overlay must.
+    def _vision_block(self, is_global_attention, sliding_window_size=4):
         return Gemma4UnifiedTextDecoderBlock(
             hidden_dim=self.hidden_dim,
             intermediate_dim=64,
@@ -137,14 +135,19 @@ class Gemma4UnifiedDecoderBlockTest(TestCase):
             num_key_value_heads=8,
             use_vision_bidirectional_attention=True,
             use_sliding_window_attention=True,
-            sliding_window_size=4,
-            is_global_attention=True,
+            sliding_window_size=sliding_window_size,
+            is_global_attention=is_global_attention,
         )
 
-    def test_global_layer_applies_image_overlay(self):
-        # HF `Gemma4UnifiedModel.forward` applies the blockwise overlay to
-        # full-attention layers as well as sliding ones.
-        vision_mask, expected_mask = self._vision_fixture()
+    def _global_vision_block(self):
+        # A global layer with a window far smaller than the sequence: neither
+        # the window nor the image overlay may apply.
+        return self._vision_block(is_global_attention=True)
+
+    def test_global_layer_is_causal_with_vision_mask(self):
+        # HF `create_masks_for_vision_model`: full-attention layers stay
+        # purely causal, even inside an image block.
+        vision_mask, _ = self._vision_fixture()
         attn_mask = self._global_vision_block()._compute_attention_mask(
             x=self.dummy_input,
             padding_mask=None,
@@ -153,12 +156,16 @@ class Gemma4UnifiedDecoderBlockTest(TestCase):
             cache_update_index=0,
         )
         self.assertAllEqual(
-            expected_mask.astype(bool),
+            self._build_causal_mask().astype(bool),
             ops.convert_to_numpy(attn_mask).astype(bool),
         )
 
-    def test_prefill_with_cache_applies_image_overlay(self):
-        block = self._global_vision_block()
+    def test_prefill_with_cache_applies_image_overlay_on_local_layers(self):
+        # Window larger than the sequence, so only the overlay matters.
+        block = self._vision_block(
+            is_global_attention=False,
+            sliding_window_size=2 * self.total_sequence_length,
+        )
         vision_mask, expected_mask = self._vision_fixture()
         length = self.total_sequence_length
         # The cache is only read via `ops.shape(cache)[2]`, so zeros of the
@@ -174,6 +181,18 @@ class Gemma4UnifiedDecoderBlockTest(TestCase):
         )
         self.assertAllEqual(
             expected_mask.astype(bool),
+            ops.convert_to_numpy(attn_mask).astype(bool),
+        )
+        # The same prefill on a global layer stays causal.
+        attn_mask = self._global_vision_block()._compute_attention_mask(
+            x=self.dummy_input,
+            padding_mask=None,
+            vision_mask=vision_mask,
+            cache=cache,
+            cache_update_index=0,
+        )
+        self.assertAllEqual(
+            self._build_causal_mask().astype(bool),
             ops.convert_to_numpy(attn_mask).astype(bool),
         )
         # Decode step mid-sequence with the `(B, 1)` slice `verify_next`
@@ -195,8 +214,7 @@ class Gemma4UnifiedDecoderBlockTest(TestCase):
         )
         # `verify_next` window at `safe_start == 0` with k = 2: the query is
         # shorter than the cache, so the all-True image slice must not open
-        # columns 1 and 2 for row 0. Green on the previous guard too; this
-        # window exists to keep "gate always True" red.
+        # columns 1 and 2 for row 0.
         attn_mask = block._compute_attention_mask(
             x=self.dummy_input[:, :3],
             padding_mask=None,
@@ -209,6 +227,95 @@ class Gemma4UnifiedDecoderBlockTest(TestCase):
             expected_window[:, i, : i + 1] = True
         self.assertAllEqual(
             expected_window, ops.convert_to_numpy(attn_mask).astype(bool)
+        )
+
+    def test_sliding_window_one_sided_after_vision_overlay(self):
+        # Local layer, window 2, one image at positions 1..5 of 9 tokens.
+        # HF: allowed(q, k) = (k <= q or same_image(q, k)) and k > q - 2.
+        seq, window = 9, 2
+        image = range(1, 6)
+        vision_mask = np.zeros((1, seq), bool)
+        vision_mask[0, 1:6] = True
+        x = np.random.rand(1, seq, self.hidden_dim)
+        expected = np.zeros((1, seq, seq), bool)
+        for q in range(seq):
+            for k in range(seq):
+                same_image = q in image and k in image
+                expected[0, q, k] = (k <= q or same_image) and k > q - window
+
+        local_mask = ops.convert_to_numpy(
+            self._vision_block(
+                is_global_attention=False, sliding_window_size=window
+            )._compute_attention_mask(
+                x=x,
+                padding_mask=None,
+                vision_mask=vision_mask,
+                cache=None,
+                cache_update_index=0,
+            )
+        ).astype(bool)
+        self.assertAllEqual(expected, local_mask)
+        # Text query 7 vs text key 4: outside the window, masked.
+        self.assertFalse(local_mask[0, 7, 4])
+        # Same image, key 4 behind the query: the window applies after the
+        # overlay (AND-outer), so it is masked.
+        self.assertFalse(local_mask[0, 5, 1])
+        # Same image, key 4 ahead of the query: the window is one-sided, so
+        # it is visible. A symmetric band would mask it.
+        self.assertTrue(local_mask[0, 1, 5])
+
+        global_mask = ops.convert_to_numpy(
+            self._vision_block(
+                is_global_attention=True, sliding_window_size=window
+            )._compute_attention_mask(
+                x=x,
+                padding_mask=None,
+                vision_mask=vision_mask,
+                cache=None,
+                cache_update_index=0,
+            )
+        ).astype(bool)
+        # Global layers are causal: no forward look into the image.
+        self.assertFalse(global_mask[0, 1, 5])
+        self.assertTrue(global_mask[0, 5, 1])
+
+    def test_layer_basics(self):
+        init_kwargs = {
+            "hidden_dim": 16,
+            "intermediate_dim": 32,
+            "head_dim": 8,
+            "num_query_heads": 2,
+            "num_key_value_heads": 1,
+            "use_vision_bidirectional_attention": True,
+            "use_sliding_window_attention": True,
+            "sliding_window_size": 4,
+        }
+        x = np.random.rand(2, 6, 16).astype("float32")
+        # Weight counts depend on the inherited Gemma 4 block layout, so
+        # read them from a built instance rather than hardcoding them.
+        probe = Gemma4UnifiedTextDecoderBlock(**init_kwargs)
+        probe(x)
+        self.run_layer_test(
+            cls=Gemma4UnifiedTextDecoderBlock,
+            init_kwargs=init_kwargs,
+            input_data=x,
+            # `call` returns `(x, new_cache)`; without an input cache the
+            # block still returns its fresh key/value cache of shape
+            # `(batch, 2, seq, num_key_value_heads, head_dim)`.
+            expected_output_shape=((2, 6, 16), (2, 2, 6, 1, 8)),
+            expected_num_trainable_weights=len(probe.trainable_weights),
+            expected_num_non_trainable_weights=len(probe.non_trainable_weights),
+            expected_num_non_trainable_variables=len(
+                probe.non_trainable_variables
+            ),
+            run_training_check=False,
+            # The mixed-precision pass calls `compute_output_spec` without a
+            # cache, which the inherited Gemma 4 attention shape logic does
+            # not support; dtype handling is covered by the Gemma 4 suite.
+            run_precision_checks=False,
+        )
+        self.run_serialization_test(
+            Gemma4UnifiedTextDecoderBlock(**init_kwargs)
         )
 
     def test_prefill_traces_with_dynamic_shapes(self):

@@ -17,8 +17,11 @@ class Gemma4UnifiedTextDecoderBlock(Gemma4TextDecoderBlock):
 
     Subclasses `Gemma4TextDecoderBlock` with two unified-model differences:
 
-    1. Vision bidirectional attention applies to every layer (global included)
-       and during cached prefill (when `output_length == input_length`).
+    1. Attention masks follow HF `create_masks_for_vision_model`: global
+       layers are purely causal; local layers OR the same-image
+       bidirectional overlay into the causal mask and then apply a one-sided
+       sliding window. The overlay is kept during cached prefill (when
+       `output_length == input_length`) and dropped on decode steps.
     2. Dense FFW calls the `EinsumDense` sublayers directly so quantization
        (e.g. `int8`) applies per-channel scales.
     """
@@ -80,18 +83,15 @@ class Gemma4UnifiedTextDecoderBlock(Gemma4TextDecoderBlock):
             cache_index=cache_update_index,
         )
 
-        # Restrict causal mask to sliding window BEFORE OR-ing vision mask.
-        # HF ordering: (causal AND sliding) OR vision_bidirec.
-        if self.is_sliding_attention:
-            causal_mask = self.attention._mask_sliding_window(
-                causal_mask,
-                cache_update_index=cache_update_index,
-            )
-
-        # Vision bidirectional attention in every layer, global included: HF
-        # `Gemma4UnifiedModel.forward` passes `block_sequence_ids` to both the
-        # full- and sliding-attention mask builders.
-        if vision_mask is not None and self.use_vision_bidirectional_attention:
+        # HF `create_masks_for_vision_model`: global (full-attention) layers
+        # stay purely causal. Local layers OR the same-image bidirectional
+        # overlay into the causal mask first and apply the sliding window
+        # after, i.e. AND(sliding_window, OR(causal, blockwise)).
+        if (
+            vision_mask is not None
+            and self.use_vision_bidirectional_attention
+            and not self.is_global_attention
+        ):
             overlay = self._compute_image_bidirectional_attention_mask(
                 vision_mask
             )
@@ -108,10 +108,37 @@ class Gemma4UnifiedTextDecoderBlock(Gemma4TextDecoderBlock):
                 )
             causal_mask = ops.logical_or(causal_mask, overlay)
 
+        if self.is_sliding_attention:
+            causal_mask = ops.logical_and(
+                causal_mask,
+                self._sliding_lower_bound(
+                    output_length, input_length, cache_update_index
+                ),
+            )
+
         if decoder_mask is not None:
             causal_mask = ops.minimum(decoder_mask, causal_mask)
 
         return causal_mask
+
+    def _sliding_lower_bound(
+        self, output_length, input_length, cache_update_index
+    ):
+        """One-sided sliding window: key `k` is visible to query `q` iff
+        `k > q - sliding_window_size` (HF `sliding_window_overlay`).
+
+        Unlike `Gemma4Attention._mask_sliding_window` there is no upper bound,
+        so a query may still see a later same-image key at any distance.
+        """
+        q_abs = ops.arange(output_length, dtype="float32") + ops.cast(
+            cache_update_index, "float32"
+        )
+        k_abs = ops.arange(input_length, dtype="float32")
+        window = ops.expand_dims(k_abs, axis=0) > (
+            ops.expand_dims(q_abs, axis=1)
+            - ops.cast(self.sliding_window_size, "float32")
+        )
+        return ops.expand_dims(window, axis=0)
 
     def _apply_dense_ffw(self, normalized_x):
         x1 = self.gating_ffw(normalized_x)

@@ -1,13 +1,20 @@
+import grain
+import keras
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.gemma4_unified.gemma4_unified_backbone import (
     Gemma4UnifiedBackbone,
 )
+from keras_hub.src.models.gemma4_unified.gemma4_unified_image_converter import (
+    Gemma4UnifiedImageConverter,
+)
 from keras_hub.src.models.gemma4_unified.gemma4_unified_video_converter import (
     Gemma4UnifiedVideoConverter,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.tests.test_case import assert_grain_safe_types
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -75,18 +82,111 @@ class Gemma4UnifiedVideoConverterTest(TestCase):
 
         outputs = converter(videos)
 
-        self.assertIsInstance(outputs, list)
-        self.assertEqual(len(outputs), 2)
+        # A list of videos returns the same dict layout as a 5-D batch.
+        self.assertIsInstance(outputs, dict)
+        self.assertEqual(ops.shape(outputs["pixel_values"]), (2, 2, 1, 432))
+        self.assertEqual(ops.shape(outputs["pixel_position_ids"]), (2, 2, 1, 2))
 
-        # Each video gets a batch dim of 1 added by _process_single_video.
-        self.assertEqual(
-            ops.shape(outputs[0]["pixel_values"]),
-            (1, 2, 1, 432),
+    def test_list_of_4d_videos_returns_padded_dict(self):
+        converter = Gemma4UnifiedVideoConverter(
+            patch_size=4, max_soft_tokens=1, num_frames=4
         )
-        self.assertEqual(
-            ops.shape(outputs[0]["pixel_position_ids"]),
-            (1, 2, 1, 2),
+        short = np.random.randint(0, 256, size=(2, 12, 12, 3)).astype("float32")
+        long = np.random.randint(0, 256, size=(6, 12, 12, 3)).astype("float32")
+        outputs = converter([short, long])
+        pv = ops.convert_to_numpy(outputs["pixel_values"])
+        pos = ops.convert_to_numpy(outputs["pixel_position_ids"])
+        self.assertEqual(pv.shape, (2, 4, 1, 432))
+        # The 2-frame video is padded to 4 frames with -1 positions.
+        self.assertTrue(np.all(pos[0, 2:] == -1))
+        self.assertTrue(np.all(pv[0, 2:] == 0))
+        self.assertTrue(np.all(pos[0, :2] >= 0))
+        self.assertTrue(np.all(pos[1] >= 0))
+        # Rows match converting each video on its own.
+        alone = converter(short[np.newaxis])
+        self.assertAllClose(
+            pv[0, :2], ops.convert_to_numpy(alone["pixel_values"])[0]
         )
+
+    def test_child_converter_name_and_image_kwargs(self):
+        kwargs = {"patch_size": 4, "max_soft_tokens": 1, "num_frames": 2}
+        converter = Gemma4UnifiedVideoConverter(
+            name="vc", interpolation="bilinear", **kwargs
+        )
+        self.assertEqual(converter.name, "vc")
+        self.assertNotEqual(converter.image_converter.name, "vc")
+        restored = Gemma4UnifiedVideoConverter.from_config(
+            converter.get_config()
+        )
+        self.assertNotEqual(restored.image_converter.name, restored.name)
+        # The per-frame aspect-ratio resizing ignores resize arguments, so
+        # non-default values are rejected rather than silently dropped.
+        with self.assertRaisesRegex(ValueError, "interpolation"):
+            Gemma4UnifiedVideoConverter(interpolation="nearest", **kwargs)
+
+    def test_explicit_image_converter_rejects_unused_kwargs(self):
+        kwargs = {"patch_size": 4, "max_soft_tokens": 1, "num_frames": 2}
+        child = Gemma4UnifiedImageConverter(
+            patch_size=4, max_soft_tokens=1, scale=None
+        )
+        with self.assertRaisesRegex(ValueError, "interpolation"):
+            Gemma4UnifiedVideoConverter(
+                image_converter=child, interpolation="nearest", **kwargs
+            )
+        with self.assertRaisesRegex(ValueError, "scale"):
+            Gemma4UnifiedVideoConverter(
+                image_converter=child, scale=0.5, **kwargs
+            )
+        # Default values are accepted; scaling comes from the child.
+        converter = Gemma4UnifiedVideoConverter(
+            image_converter=child,
+            image_size=None,
+            interpolation="bilinear",
+            **kwargs,
+        )
+        self.assertIsNone(converter.scale)
+        restored = Gemma4UnifiedVideoConverter.from_config(
+            converter.get_config()
+        )
+        self.assertIsNone(restored.scale)
+        self.assertIsNone(restored.image_converter.scale)
+
+    def test_default_scale_divides_by_255(self):
+        converter = Gemma4UnifiedVideoConverter(
+            patch_size=4, max_soft_tokens=1, num_frames=2
+        )
+        video = np.ones((1, 2, 12, 12, 3), dtype="float32")
+        pv = ops.convert_to_numpy(converter(video)["pixel_values"])
+        self.assertAllClose(pv, np.full_like(pv, 1 / 255.0))
+
+    def test_symbolic_input(self):
+        converter = Gemma4UnifiedVideoConverter(
+            patch_size=4, max_soft_tokens=1, num_frames=2
+        )
+        outputs = converter(keras.Input((8, 12, 12, 3), batch_size=2))
+        self.assertEqual(tuple(outputs["pixel_values"].shape), (2, 2, 1, 432))
+        self.assertEqual(
+            tuple(outputs["pixel_position_ids"].shape), (2, 2, 1, 2)
+        )
+        outputs = converter(keras.Input((None, 12, 12, 3)))
+        self.assertEqual(
+            tuple(outputs["pixel_values"].shape), (None, None, 1, 432)
+        )
+
+    def test_serialization_and_grain(self):
+        init_kwargs = {"patch_size": 4, "max_soft_tokens": 1, "num_frames": 2}
+        converter = Gemma4UnifiedVideoConverter(**init_kwargs)
+        self.run_serialization_test(converter)
+        # A 4-D input is one video and returns a batch of one, so the
+        # per-sample comparison in `run_preprocessing_layer_test` does not
+        # apply; check a batched Grain record directly.
+        video = np.random.randint(0, 256, size=(2, 3, 12, 12, 3)).astype(
+            "float32"
+        )
+        expected = converter(video)
+        (grain_output,) = list(grain.MapDataset.source([video]).map(converter))
+        assert_grain_safe_types(grain_output)
+        self.assertAllClose(expected, grain_output)
 
     def test_video_converter_single_video_and_frame_list(self):
         converter = Gemma4UnifiedVideoConverter(
@@ -119,6 +219,7 @@ class Gemma4UnifiedVideoConverterTest(TestCase):
             Gemma4UnifiedVideoConverter.backbone_cls, Gemma4UnifiedBackbone
         )
 
+    @pytest.mark.requires_tf
     def test_tf_data_map(self):
         converter = Gemma4UnifiedVideoConverter(
             patch_size=4, max_soft_tokens=1, num_frames=2
@@ -155,11 +256,8 @@ class Gemma4UnifiedVideoConverterTest(TestCase):
         self.assertEqual(ops.shape(out_tuple["pixel_values"]), (1, 2, 1, 432))
 
         out_nested = converter([[frame, frame], [frame, frame, frame]])
-        self.assertIsInstance(out_nested, list)
-        self.assertEqual(len(out_nested), 2)
-        self.assertEqual(
-            ops.shape(out_nested[0]["pixel_values"]), (1, 2, 1, 432)
-        )
+        self.assertIsInstance(out_nested, dict)
+        self.assertEqual(ops.shape(out_nested["pixel_values"]), (2, 2, 1, 432))
 
     def test_frame_sampling_matches_hf_rule(self):
         """Pin arange(num_frames) * total // num_frames for T >= num_frames."""

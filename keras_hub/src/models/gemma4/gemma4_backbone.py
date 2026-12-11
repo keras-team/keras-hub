@@ -521,6 +521,7 @@ class Gemma4Backbone(Backbone):
                 image_embeddings=audio_embeddings,
                 text_embeddings=x,
                 vision_indices=audio_indices_input,
+                valid_mask=self._get_audio_valid_mask(audio_mel_mask_input),
             )
 
         # Force connection of audio_mask_input if not used in per-layer
@@ -725,6 +726,10 @@ class Gemma4Backbone(Backbone):
 
     def _get_vision_valid_mask(self, pixel_position_ids):
         """Return optional bool mask of valid vision slots for interleaving."""
+        return None
+
+    def _get_audio_valid_mask(self, audio_mel_mask):
+        """Return optional bool mask of valid audio slots for interleaving."""
         return None
 
     def get_config(self):

@@ -110,15 +110,34 @@ def _maybe_to_tf(obj):
     return obj
 
 
+def _truncation_message(kind):
+    """Error text when `sequence_length` cuts `kind` ("Image"/"Video")."""
+    return (
+        f"{kind} placeholders were truncated. Please raise `sequence_length`."
+    )
+
+
 @keras_hub_export("keras_hub.models.Gemma4UnifiedCausalLMPreprocessor")
 class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
     """Gemma4 Unified Causal LM preprocessor.
 
     Subclasses `Gemma4CausalLMPreprocessor` for `Gemma4UnifiedBackbone`:
     inherits `build`, `get_config`, `from_config`, TF `call`,
-    `generate_preprocess`, `generate_postprocess`, `_format_output`, and
-    `_get_vision_indices`, overriding only the unified-model hooks and
+    `generate_preprocess`, `generate_postprocess` and `_format_output`,
+    overriding only the unified-model hooks and
     providing a TF-free pure-Python/NumPy path outside `tf.data`.
+
+    Called for training (not `generate_preprocess`), the layer always
+    returns an `(x, y, sample_weight)` tuple. With `"responses"`, labels and
+    weights cover the response; without them, `y` is the shifted prompt and
+    every non-padding token is weighted, as in `CausalLMPreprocessor`.
+
+    Inside `tf.data` / `tf.function` the inherited TF path is used: images
+    of different sizes and videos of different lengths in one batch are
+    zero-padded to the batch maximum before resizing or frame sampling (a
+    fixed-shape constraint of graph mode). Ragged image batches have their
+    padded image slots masked out. The eager and Grain paths convert every
+    image and video individually, so prefer them for mixed-size media.
 
     Args:
         tokenizer: A `keras_hub.models.Gemma4UnifiedTokenizer` instance.
@@ -149,6 +168,10 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
     audio_converter_cls = Gemma4UnifiedAudioConverter
     video_converter_cls = Gemma4UnifiedVideoConverter
 
+    # Media kind named by the truncation error; set per call by
+    # `_prepare_vision_and_expand_prompts`.
+    _truncation_kind = "Image"
+
     def _check_tf_installed(self):
         pass
 
@@ -177,6 +200,28 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             return 3 * (ps**2)
         return 48
 
+    def _get_vision_indices(
+        self, vision_mask, max_tokens=None, expected_vision_tokens=None
+    ):
+        """Base indices, with a truncation check that names the media kind.
+
+        Mirrors the base check (eager `ValueError`, graph `Assert`) but says
+        "Video" for video prompts; the base text always says "Image".
+        """
+        if expected_vision_tokens is not None:
+            counts = tf.reduce_sum(tf.cast(vision_mask, tf.int32), axis=1)
+            expected = tf.cast(expected_vision_tokens, tf.int32)
+            message = _truncation_message(self._truncation_kind)
+            if tf.executing_eagerly():
+                if np.any(counts.numpy() < expected.numpy()):
+                    raise ValueError(message)
+            assert_op = tf.debugging.Assert(
+                tf.reduce_all(counts >= expected), [message]
+            )
+            with tf.control_dependencies([assert_op]):
+                vision_mask = tf.identity(vision_mask)
+        return super()._get_vision_indices(vision_mask, max_tokens=max_tokens)
+
     def _max_vision_tokens(self, vision_mask, has_videos=False, use_tf=True):
         if has_videos and self.video_converter is not None:
             if use_tf:
@@ -199,6 +244,18 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
         if images is not None and videos is not None:
             raise ValueError(
                 "Cannot process both `images` and `videos` in the same call."
+            )
+
+    def _check_text_only_inputs(self, x):
+        """Reject any media input on a text-only preprocessor."""
+        if not self.text_only_model:
+            return
+        media_keys = ("pixel_values", "images", "videos", "audio", "audio_mel")
+        received = [k for k in media_keys if x.get(k) is not None]
+        if received:
+            raise ValueError(
+                "Text-only preprocessor received multimodal inputs: "
+                f"{received}."
             )
 
     def _prepare_vision_and_expand_prompts(
@@ -228,11 +285,20 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             pixel_position_ids = videos_dict["pixel_position_ids"]
 
         expected_vision_tokens = None
+        self._truncation_kind = "Video" if videos is not None else "Image"
         if self.image_converter is not None:
+            # Video frames are not images: with `videos` there are no images
+            # to count against `<|image|>` placeholders.
             prompts, expected_vision_tokens = self._expand_image_prompt(
-                prompts, pixel_position_ids, batched=batched
+                prompts,
+                None if videos is not None else pixel_position_ids,
+                batched=batched,
             )
         if self.video_converter is not None:
+            if videos is not None:
+                expected_vision_tokens = self._expected_video_tokens(
+                    prompts, videos
+                )
             prompts = self._expand_video_prompt(prompts, videos)
         return prompts, pixel_values, pixel_position_ids, expected_vision_tokens
 
@@ -328,7 +394,38 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             return _maybe_to_tf(self._preprocess_images_python(images, batched))
         if isinstance(images, tf.Tensor) and len(images.shape) == 5:
             images = images[:, : self.max_images_per_prompt]
-        return super()._preprocess_images(images, batched)
+        counts = None
+        if isinstance(images, tf.RaggedTensor):
+            # Count real images per row with the same rank normalization as
+            # the base `_preprocess_images`: a rank-5 batch has a ragged image
+            # axis; anything that becomes rank 4 is one image per row.
+            rows = images if batched else tf.expand_dims(images, axis=0)
+            if len(rows.shape) == 5:
+                counts = tf.cast(rows.row_lengths(axis=1), tf.int32)
+            else:
+                counts = tf.ones([rows.nrows()], dtype=tf.int32)
+            counts = tf.minimum(counts, self.max_images_per_prompt)
+        outputs = super()._preprocess_images(images, batched)
+        if counts is None:
+            return outputs
+        # The base path pads ragged rows with all-zero images, which the
+        # converter turns into valid patches. Mark those slots as padding so
+        # they are neither counted as images nor interleaved.
+        pixel_values = outputs["pixel_values"]
+        pixel_position_ids = outputs["pixel_position_ids"]
+        slot_ids = tf.range(tf.shape(pixel_position_ids)[1], dtype=tf.int32)
+        is_real = slot_ids[tf.newaxis, :] < counts[:, tf.newaxis]
+        is_real = is_real[:, :, tf.newaxis, tf.newaxis]
+        return {
+            "pixel_values": tf.where(
+                is_real, pixel_values, tf.zeros_like(pixel_values)
+            ),
+            "pixel_position_ids": tf.where(
+                is_real,
+                pixel_position_ids,
+                -tf.ones_like(pixel_position_ids),
+            ),
+        }
 
     def _preprocess_audio_python(self, audio, batched):
         if isinstance(audio, (list, tuple)):
@@ -384,28 +481,7 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             arr = np.asarray(convert_to_numpy(videos))
             vid_list = [arr] if arr.ndim == 4 else list(arr)
 
-        outs = [
-            self.video_converter._process_single_video_python(v)
-            for v in vid_list
-        ]
-        max_f = max(o["pixel_values"].shape[1] for o in outs)
-        pvs, poss = [], []
-        for o in outs:
-            pv, pos = o["pixel_values"], o["pixel_position_ids"]
-            pad_f = max_f - pv.shape[1]
-            if pad_f > 0:
-                pv = np.pad(pv, ((0, 0), (0, pad_f), (0, 0), (0, 0)))
-                pos = np.pad(
-                    pos,
-                    ((0, 0), (0, pad_f), (0, 0), (0, 0)),
-                    constant_values=-1,
-                )
-            pvs.append(pv)
-            poss.append(pos)
-        return {
-            "pixel_values": np.concatenate(pvs, axis=0).astype("float32"),
-            "pixel_position_ids": np.concatenate(poss, axis=0).astype("int32"),
-        }
+        return self.video_converter._process_video_list_python(vid_list)
 
     def _preprocess_videos(self, videos, batched):
         if not in_tf_function():
@@ -471,11 +547,12 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
         for b, prompt in enumerate(prompts):
             parts = prompt.split(self.image_placeholder)
             n_occ = len(parts) - 1
-            if n_imgs[b] < n_occ:
+            if n_imgs[b] != n_occ:
                 raise ValueError(
-                    f"Expected at least {n_occ} images for the placeholders "
-                    f"in prompt {b}, but only received {int(n_imgs[b])} valid "
-                    "images."
+                    f"Prompt {b} has {n_occ} `{self.image_placeholder}` "
+                    f"placeholders but {int(n_imgs[b])} images were "
+                    "provided. The number of images must match the number "
+                    "of placeholders."
                 )
             counts = counts_mat[b, :n_occ]
             totals.append(int(np.sum(counts)))
@@ -527,8 +604,11 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             tf.int32,
         )
         assert_op = tf.debugging.Assert(
-            tf.reduce_all(num_images_provided >= num_placeholders),
-            ["Not enough images for the <|image|> placeholders."],
+            tf.reduce_all(num_images_provided == num_placeholders),
+            [
+                "The number of images must match the number of "
+                "<|image|> placeholders."
+            ],
         )
         with tf.control_dependencies([assert_op]):
             prompts = tf.identity(prompts)
@@ -570,31 +650,103 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             fn_output_signature=(tf.string, tf.int32),
         )
 
-    def _video_num_frames(self, videos, batch_index=None):
-        """Return kept frame count min(total_frames, num_frames_per_video)."""
+    def _video_total_frames(self, videos, batch_index=None):
+        """Return the raw frame count of one video, or `None` if unknown."""
         if videos is None:
-            return self.num_frames_per_video
+            return None
         v = videos
         if isinstance(v, (list, tuple)):
             if not v:
-                return self.num_frames_per_video
-            if batch_index is not None and batch_index < len(v):
+                return None
+            # A 1-element list of videos (`[arr_4d]` or `[frame_list]`) is
+            # that video, whether or not a batch index was given.
+            index = batch_index
+            if index is None and len(v) == 1:
+                index = 0
+            if index is not None and index < len(v):
                 first = v[0]
                 is_multi = isinstance(first, (list, tuple)) or (
                     hasattr(first, "shape") and len(first.shape) >= 4
                 )
                 if is_multi:
-                    v = v[batch_index]
+                    v = v[index]
         if isinstance(v, (list, tuple)):
-            total_f = len(v)
-        elif hasattr(v, "shape") and len(v.shape) >= 4:
+            return len(v)
+        if hasattr(v, "shape") and len(v.shape) >= 4:
             f_dim = v.shape[-4]
-            if f_dim is None:
-                return self.num_frames_per_video
-            total_f = int(f_dim)
+            return None if f_dim is None else int(f_dim)
+        return None
+
+    def _default_frame_indices(self, videos, batch_index=None):
+        """Source frame indices the video converter keeps for one video.
+
+        Matches HF, which stamps each frame with its sampled source index.
+        Falls back to `range(num_frames_per_video)` when the frame count is
+        unknown (dynamic shapes inside `tf.function`).
+        """
+        total = self._video_total_frames(videos, batch_index=batch_index)
+        if total is None:
+            return list(range(self.num_frames_per_video))
+        if total <= 0:
+            return []
+        if self.video_converter is None:
+            return list(range(min(total, self.num_frames_per_video)))
+        indices = self.video_converter._sample_indices_numpy(total)
+        return [int(i) for i in indices]
+
+    def _video_frames_and_fps(self, videos, batch_index):
+        meta_list = getattr(self, "video_metadata", None)
+        if meta_list is not None and not isinstance(meta_list, (list, tuple)):
+            meta_list = [meta_list]
+        if meta_list is not None and batch_index < len(meta_list):
+            meta = meta_list[batch_index]
+            return meta["frames_indices"], meta.get("fps", self.video_fps)
+        return (
+            self._default_frame_indices(videos, batch_index=batch_index),
+            self.video_fps,
+        )
+
+    def _num_video_items(self, n_tokens, prompts):
+        """Rows to build video expansions for on the TF path.
+
+        One per per-video token count or `video_metadata` entry, since those
+        rows can differ. Otherwise every row has the same count, so the
+        static batch size (or 1, which broadcasts) is enough.
+        """
+        if isinstance(n_tokens, list):
+            return len(n_tokens)
+        meta_list = getattr(self, "video_metadata", None)
+        if meta_list is not None:
+            return len(meta_list) if isinstance(meta_list, (list, tuple)) else 1
+        return int(prompts.shape[0] or 1)
+
+    def _expected_video_tokens(self, prompts, videos):
+        """Per-sample vision tokens the video expansion should produce.
+
+        Used to detect `<|video|>` expansions that `sequence_length`
+        truncates. `prompts` are the unexpanded prompts (list or tensor).
+        """
+        if videos is None or self.video_converter is None:
+            return None
+        n_tokens = self._compute_video_n_tokens(videos)
+        if isinstance(prompts, (list, tuple)):
+            num_items = len(prompts)
         else:
-            return self.num_frames_per_video
-        return min(total_f, self.num_frames_per_video)
+            num_items = self._num_video_items(n_tokens, prompts)
+        per_row = []
+        for b in range(num_items):
+            nt = n_tokens[b] if isinstance(n_tokens, list) else n_tokens
+            f_idx, _ = self._video_frames_and_fps(videos, b)
+            per_row.append(int(nt) * len(f_idx))
+        if isinstance(prompts, (list, tuple)):
+            has_video = np.array(
+                [self.video_placeholder in p for p in prompts], dtype=bool
+            )
+            return np.where(has_video, np.array(per_row), 0).astype("int32")
+        has_video = tf.strings.regex_full_match(
+            prompts, f"(?s).*{re.escape(self.video_placeholder)}.*"
+        )
+        return tf.where(has_video, tf.constant(per_row, dtype=tf.int32), 0)
 
     def _expand_video_prompt_python(self, prompts, videos):
         n_tokens = (
@@ -603,19 +755,10 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             else self.num_vision_tokens_per_frame
         )
         vid_re = re.compile(re.escape(self.video_placeholder))
-        meta_list = getattr(self, "video_metadata", None)
-        if meta_list is not None and not isinstance(meta_list, (list, tuple)):
-            meta_list = [meta_list]
         out = []
         for b, prompt in enumerate(prompts):
             nt = n_tokens[b] if isinstance(n_tokens, list) else n_tokens
-            if meta_list is not None and b < len(meta_list):
-                f_idx = meta_list[b]["frames_indices"]
-                fps = meta_list[b].get("fps", self.video_fps)
-            else:
-                nf = self._video_num_frames(videos, batch_index=b)
-                f_idx = list(range(nf))
-                fps = self.video_fps
+            f_idx, fps = self._video_frames_and_fps(videos, b)
             rep = self._build_video_replacement(nt, f_idx, fps)
             out.append(vid_re.sub(rep, prompt, count=1))
         return out
@@ -630,9 +773,8 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
         meta_list = getattr(self, "video_metadata", None)
 
         if meta_list is None and not isinstance(n_tokens, list):
-            nf = self._video_num_frames(videos)
             replacement = self._build_video_replacement(
-                n_tokens, list(range(nf)), self.video_fps
+                n_tokens, self._default_frame_indices(videos), self.video_fps
             )
             return tf.strings.regex_replace(prompts, vid_pattern, replacement)
 
@@ -645,23 +787,11 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
 
         # Graph-safe path for >=2 videos inside tf.function / tf.data: build
         # per-sample replacement strings and map tf.strings.regex_replace.
-        if meta_list is not None and not isinstance(meta_list, (list, tuple)):
-            meta_list = [meta_list]
-        num_items = (
-            len(n_tokens)
-            if isinstance(n_tokens, list)
-            else (len(meta_list) if meta_list is not None else 1)
-        )
+        num_items = self._num_video_items(n_tokens, prompts)
         repls = []
         for b in range(num_items):
             nt = n_tokens[b] if isinstance(n_tokens, list) else n_tokens
-            if meta_list is not None and b < len(meta_list):
-                f_idx = meta_list[b]["frames_indices"]
-                fps = meta_list[b].get("fps", self.video_fps)
-            else:
-                nf = self._video_num_frames(videos, batch_index=b)
-                f_idx = list(range(nf))
-                fps = self.video_fps
+            f_idx, fps = self._video_frames_and_fps(videos, b)
             repls.append(self._build_video_replacement(nt, f_idx, fps))
         repl_tensor = tf.constant(repls, dtype=tf.string)
         return tf.map_fn(
@@ -708,12 +838,8 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
                     f"Batch mismatch: {len(prompts)} vs {len(responses)}."
                 )
 
-        if self.text_only_model and (
-            pixel_values is not None or images is not None or audio is not None
-        ):
-            raise ValueError(
-                "Text-only preprocessor received multimodal inputs."
-            )
+        if is_dict:
+            self._check_text_only_inputs(x)
         self._validate_multimodal_inputs(images, videos)
         return (
             prompts,
@@ -761,10 +887,17 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
 
         expected_vision_tokens = None
         if self.image_converter is not None:
+            # Video frames are not images (see the TF path).
             prompts, expected_vision_tokens = self._expand_image_prompt_python(
-                prompts, pixel_position_ids, batched=batched
+                prompts,
+                None if videos is not None else pixel_position_ids,
+                batched=batched,
             )
         if self.video_converter is not None:
+            if videos is not None:
+                expected_vision_tokens = self._expected_video_tokens(
+                    prompts, videos
+                )
             prompts = self._expand_video_prompt_python(prompts, videos)
         if (
             self.audio_converter is not None
@@ -818,7 +951,7 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
         self,
         token_ids,
         padding_mask,
-        response_mask,
+        label_mask,
         pixel_values,
         pixel_position_ids,
         images,
@@ -847,7 +980,7 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
                     }
                 )
             y_out = token_ids[..., 1:] if return_labels else y
-            sw_out = response_mask[..., 1:] if return_labels else sample_weight
+            sw_out = label_mask[..., 1:] if return_labels else sample_weight
             token_out = token_ids[..., :-1] if return_labels else token_ids
             pad_out = padding_mask[..., :-1] if return_labels else padding_mask
             position_ids = np.tile(
@@ -899,7 +1032,7 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             vision_mask = np.zeros_like(token_ids, dtype=bool)
 
         if return_labels:
-            y_out, sw_out = token_ids[..., 1:], response_mask[..., 1:]
+            y_out, sw_out = token_ids[..., 1:], label_mask[..., 1:]
             token_ids = token_ids[..., :-1]
             vision_mask = vision_mask[..., :-1]
             padding_mask = padding_mask[..., :-1]
@@ -910,10 +1043,8 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
         if expected_vision_tokens is not None and np.any(
             np.sum(vision_mask, axis=1) < expected_vision_tokens
         ):
-            raise ValueError(
-                "Image placeholders were truncated. "
-                "Please raise `sequence_length`."
-            )
+            kind = "Video" if has_videos else "Image"
+            raise ValueError(_truncation_message(kind))
 
         max_vision_tokens = self._max_vision_tokens(
             vision_mask, has_videos=has_videos, use_tf=False
@@ -1025,7 +1156,13 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             if responses is not None
             else (tokenized_prompts,)
         )
-        return_labels = (not for_generate) and (responses is not None)
+        # Like `CausalLMPreprocessor`, a training call always returns
+        # `(x, y, sample_weight)`: labels come from `responses` when given,
+        # otherwise from the shifted prompt tokens. Only an explicit `y`
+        # without `responses` is passed through unchanged.
+        return_labels = (not for_generate) and (
+            responses is not None or y is None
+        )
         pack_length = target_seq_len + 1 if return_labels else target_seq_len
         token_ids, segment_ids = self.packer(
             segments,
@@ -1037,6 +1174,8 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
         segment_ids = np.asarray(convert_to_numpy(segment_ids), dtype="int32")
         response_mask = segment_ids == 1
         padding_mask = token_ids != self.tokenizer.pad_token_id
+        # Loss covers the response when there is one, else every real token.
+        label_mask = response_mask if responses is not None else padding_mask
 
         audio_indices, audio_mask = None, None
         if (
@@ -1051,7 +1190,7 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
         return self._format_python_output(
             token_ids=token_ids,
             padding_mask=padding_mask,
-            response_mask=response_mask,
+            label_mask=label_mask,
             pixel_values=pixel_values,
             pixel_position_ids=pixel_position_ids,
             images=images,
@@ -1071,6 +1210,21 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
 
     def call(self, x, y=None, sample_weight=None, sequence_length=None):
         if self._use_tf_workflow():
+            # Plain string inputs (e.g. a `tf.data` dataset of prompts) are
+            # prompts, as on the eager path.
+            if not isinstance(x, dict):
+                x = {"prompts": x}
+            self._check_text_only_inputs(x)
+            if x.get("responses") is None and y is None:
+                # Without `responses` the base TF path returns a bare dict.
+                # Like `CausalLMPreprocessor` (and the eager path), pack one
+                # extra token and shift it into `(x, y, sample_weight)`.
+                length = sequence_length or self.sequence_length
+                full = super().call(x, sequence_length=length + 1)
+                has_audio = (
+                    x.get("audio") is not None or x.get("audio_mel") is not None
+                )
+                return self._shift_labels_tf(full, has_audio=has_audio)
             return super().call(
                 x,
                 y=y,
@@ -1085,10 +1239,73 @@ class Gemma4UnifiedCausalLMPreprocessor(Gemma4CausalLMPreprocessor):
             for_generate=False,
         )
 
+    def _shift_labels_tf(self, full, has_audio):
+        """Turn a `sequence_length + 1` TF output into `(x, y, sw)`.
+
+        y is the next token and every non-padding token is weighted, as in
+        `CausalLMPreprocessor`. Per-position features drop their last
+        position; vision/audio indices are recomputed from the trimmed masks.
+        A vision token in the dropped position raises, as on the eager path.
+        Audio tokens there are dropped on both paths (neither checks audio
+        truncation), so audio needs no assert.
+        """
+        token_ids = full["token_ids"]
+        y = token_ids[..., 1:]
+        sample_weight = full["padding_mask"][..., 1:]
+        x = dict(full)
+        for key in (
+            "token_ids",
+            "padding_mask",
+            "position_ids",
+            "vision_mask",
+            "audio_mask",
+        ):
+            if key in x:
+                x[key] = x[key][..., :-1]
+        if "vision_mask" in x:
+            kept = tf.reduce_sum(tf.cast(x["vision_mask"], tf.int32), axis=-1)
+            packed = tf.reduce_sum(
+                tf.cast(full["vision_mask"], tf.int32), axis=-1
+            )
+            assert_op = tf.debugging.assert_equal(
+                kept,
+                packed,
+                message=_truncation_message(self._truncation_kind),
+            )
+            with tf.control_dependencies([assert_op]):
+                x["vision_mask"] = tf.identity(x["vision_mask"])
+        unbatched = len(token_ids.shape) == 1
+
+        def batched(t):
+            return t[tf.newaxis] if unbatched else t
+
+        def restore(t):
+            return t[0] if unbatched else t
+
+        if "vision_indices" in x:
+            # Defensive: with the assert above no vision token is dropped,
+            # so this equals the untrimmed indices (they are per-row
+            # positions). Keep the original slot capacity so shapes stay
+            # stable.
+            capacity = tf.shape(batched(full["vision_indices"]))[1]
+            x["vision_indices"] = restore(
+                self._get_vision_indices(
+                    vision_mask=batched(x["vision_mask"]),
+                    max_tokens=capacity,
+                )
+            )
+        if has_audio and "audio_indices" in x:
+            x["audio_indices"] = restore(
+                self._get_audio_indices(batched(x["audio_mask"]))
+            )
+        return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
+
     def generate_preprocess(self, x, sequence_length=None):
         """Convert strings and media to integer/tensor inputs for generation."""
         x = _backend_tensors_to_numpy(x)
         if self._use_tf_workflow():
+            if isinstance(x, dict):
+                self._check_text_only_inputs(x)
             return super().generate_preprocess(
                 x, sequence_length=sequence_length
             )

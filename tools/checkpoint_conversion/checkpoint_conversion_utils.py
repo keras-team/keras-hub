@@ -88,13 +88,18 @@ def count_keras_params(backbone, exclude_name_substrings=()):
 def download_with_retry(
     url, cache_dir=None, cache_name=None, timeout=60, retries=3
 ):
-    """Download `url` with retries, optionally caching under `cache_dir`."""
+    """Download `url` with retries, optionally caching under `cache_dir`.
+
+    The cache file name defaults to the URL's basename.
+    """
     import time
+    from urllib.parse import urlparse
 
     import requests
 
     cache_path = None
-    if cache_dir is not None and cache_name is not None:
+    if cache_dir is not None:
+        cache_name = cache_name or os.path.basename(urlparse(url).path)
         os.makedirs(cache_dir, exist_ok=True)
         cache_path = os.path.join(cache_dir, cache_name)
         if os.path.exists(cache_path):
@@ -104,7 +109,12 @@ def download_with_retry(
     last_err = None
     for attempt in range(1, retries + 1):
         try:
-            response = requests.get(url, timeout=timeout)
+            # Some asset hosts reject requests without a User-Agent.
+            response = requests.get(
+                url,
+                timeout=timeout,
+                headers={"User-Agent": "keras-hub-checkpoint-conversion"},
+            )
             response.raise_for_status()
             data = response.content
             if cache_path is not None:
@@ -139,6 +149,8 @@ def download_test_video(
     try:
         import av
     except ImportError:
+        if raise_on_error:
+            raise
         print(
             "Warning: PyAV not installed; skipping video download. "
             "Install with `pip install av`."
@@ -235,9 +247,14 @@ def verify_generate(
     strip_prompt=False,
     prompt_markers=("<start_of_turn>model\n", "<|turn>model\n"),
     assistant_model=None,
+    reference_texts=None,
     **media_kwargs,
 ):
-    """Run KH `.generate()` and compare output against HF-generated text."""
+    """Run KH `.generate()` and compare output against HF-generated text.
+
+    `reference_texts` optionally maps a label to another HF generation that
+    is only logged against the KH output.
+    """
     generate_kwargs = {"max_length": max_length}
     if strip_prompt:
         generate_kwargs["strip_prompt"] = True
@@ -266,7 +283,112 @@ def verify_generate(
     else:
         print(f"\n[{label}]🔶 HF generate output:\n  {hf_generated_text}")
         print(f"[{label}]🔶 KH generate output:\n  {kh_text}")
+    if not matched:
+        kh, hf = str(kh_text).strip(), (hf_generated_text or "").strip()
+        index = next(
+            (i for i, (a, b) in enumerate(zip(kh, hf)) if a != b),
+            min(len(kh), len(hf)),
+        )
+        print(f"[{label}]   first divergence at character {index}")
+    # Information only: other HF reference generations (not part of `matched`).
+    for name, text in (reference_texts or {}).items():
+        same = str(kh_text).strip() == (text or "").strip()
+        print(f"[{label}]   info: KH vs HF {name}: match={same} ({text!r})")
     return matched
+
+
+def precompute_all_hf_outputs(
+    precompute_fn,
+    prompts,
+    hf_model,
+    hf_tokenizer,
+    processor,
+    raw_image,
+    raw_audio,
+    raw_video,
+    is_audio_model,
+    is_video_model,
+    skip_generate=False,
+):
+    """Run HF forward passes for all applicable modalities and return
+    results.
+
+    Args:
+        precompute_fn: The script's per-prompt HF runner,
+            `precompute_fn(hf_model, hf_tokenizer, processor, prompt,
+            raw_image, raw_audio=None, raw_video=None, skip_generate=False)`.
+        prompts: dict with the `"text"`, `"image"`, `"audio"` and `"video"`
+            prompts.
+
+    Returns:
+        `(hf_data_text, hf_data_image, hf_data_audio, hf_data_video)`; the
+        audio and video entries are `None` when the modality is skipped.
+    """
+    print("-> Precomputing HF outputs for text prompt...")
+    hf_data_text = precompute_fn(
+        hf_model,
+        hf_tokenizer,
+        processor,
+        prompts["text"],
+        raw_image=None,
+        skip_generate=skip_generate,
+    )
+
+    print("-> Precomputing HF outputs for image prompt...")
+    hf_data_image = precompute_fn(
+        hf_model,
+        hf_tokenizer,
+        processor,
+        prompts["image"],
+        raw_image,
+        skip_generate=skip_generate,
+    )
+
+    hf_data_audio = None
+    if is_audio_model:
+        print("-> Precomputing HF outputs for audio prompt...")
+        hf_data_audio = precompute_fn(
+            hf_model,
+            hf_tokenizer,
+            processor,
+            prompts["audio"],
+            raw_image=None,
+            raw_audio=raw_audio,
+            skip_generate=skip_generate,
+        )
+
+    hf_data_video = None
+    if is_video_model and raw_video is not None:
+        print("-> Precomputing HF outputs for video prompt...")
+        # Pre-subsample to processor's expected frame count so that HF stores
+        # frames_indices = [0, 1, ..., N-1].  When KH also receives these same
+        # N frames it uses sequential indices for timestamps, so both pipelines
+        # produce identical timestamp tokens (i / fps for i in 0..N-1).
+        hf_num_frames = getattr(processor.video_processor, "num_frames", 32)
+        T = raw_video.shape[0]
+        if T > hf_num_frames:
+            sub_indices = np.arange(0, T, T / hf_num_frames).astype(int)[
+                :hf_num_frames
+            ]
+            raw_video_sub = raw_video[sub_indices]
+        else:
+            raw_video_sub = raw_video
+        # HF expects channels-first (T, C, H, W).
+        raw_video_hf = np.transpose(raw_video_sub, (0, 3, 1, 2))
+        hf_data_video = precompute_fn(
+            hf_model,
+            hf_tokenizer,
+            processor,
+            prompts["video"],
+            raw_image=None,
+            raw_audio=None,
+            raw_video=raw_video_hf,
+            skip_generate=skip_generate,
+        )
+        # Store subsampled frames (channels-last) for KH verification.
+        hf_data_video["raw_video_sub"] = raw_video_sub
+
+    return hf_data_text, hf_data_image, hf_data_audio, hf_data_video
 
 
 def test_parameter_count(keras_backbone, hf_param_count):

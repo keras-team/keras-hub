@@ -82,6 +82,20 @@ class Gemma4UnifiedCausalLM(Gemma4CausalLM):
                 ):
                     inputs["audio"] = [x]
 
+            if input_is_scalar and "videos" in inputs:
+                # One video for the scalar prompt given as a list of 3-D
+                # frames gains a batch axis. A 4-D array or tensor is already
+                # read as one video by the preprocessor, and a list whose
+                # items are 4-D videos or frame lists is already batched.
+                x = inputs["videos"]
+                if (
+                    isinstance(x, (list, tuple))
+                    and len(x) > 0
+                    and not isinstance(x[0], (list, tuple))
+                    and len(getattr(x[0], "shape", ())) == 3
+                ):
+                    inputs["videos"] = [list(x)]
+
             if "responses" in inputs:
                 inputs["responses"], _ = normalize(inputs["responses"])
         else:

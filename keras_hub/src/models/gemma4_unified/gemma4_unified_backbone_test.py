@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from absl.testing import parameterized
 
+from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.gemma4.gemma4_backbone import Gemma4Backbone
 from keras_hub.src.models.gemma4.gemma4_decoder_block import (
     Gemma4TextDecoderBlock,
@@ -20,6 +21,9 @@ from keras_hub.src.models.gemma4_unified.gemma4_unified_decoder_block import (
 )
 from keras_hub.src.models.gemma4_unified.gemma4_unified_vision_embedder import (
     Gemma4UnifiedVisionEmbedder,
+)
+from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
+    multi_audio_clip_inputs,
 )
 from keras_hub.src.tests.mocks.mock_gemma4_unified_fixtures import (
     save_tiny_unified_preset,
@@ -285,6 +289,51 @@ class Gemma4UnifiedBackboneTest(TestCase, parameterized.TestCase):
         out1 = model({**base, "pixel_values": pv1})
         out2 = model({**base, "pixel_values": pv2})
         self.assertAllClose(out1, out2, atol=0.0, rtol=0.0)
+
+    def _audio_compaction_inputs(self, valid_frames):
+        inputs, mutated = multi_audio_clip_inputs(
+            self.text_sequence_length, valid_frames
+        )
+        position_ids = np.arange(self.text_sequence_length, dtype="int32")[
+            np.newaxis, :
+        ]
+        for data in (inputs, mutated):
+            data["position_ids"] = position_ids
+            # The backbone takes integer masks.
+            data["padding_mask"] = data["padding_mask"].astype("int32")
+            data["audio_mask"] = data["audio_mask"].astype("int32")
+        return inputs, mutated
+
+    def test_multi_audio_padding_compaction(self):
+        """Clip-0 padding frames must not reach clip-1 token positions."""
+        model = Gemma4UnifiedBackbone(
+            **self.text_init_kwargs,
+            audio_encoder=Gemma4UnifiedAudioEmbedder(
+                hidden_dim=8, audio_embed_dim=8
+            ),
+            num_audio_tokens_per_clip=5,
+        )
+        # 3 + 5 valid frames: without compaction each clip contributes
+        # 8 // 2 = 4 frames, so clip 0's padding frame 3 lands on clip 1's
+        # first position.
+        data, mutated = self._audio_compaction_inputs([3, 5])
+        self.assertAllClose(model(data), model(mutated), atol=0.0, rtol=0.0)
+        # 2 + 5 = 7 valid frames is not divisible by the clip count; without
+        # compaction the scatter receives 6 updates for 7 indices.
+        data, _ = self._audio_compaction_inputs([2, 5])
+        out = model(data)
+        self.assertEqual(tuple(out.shape), (1, self.text_sequence_length, 8))
+
+    def test_image_size_optional_and_lora_names(self):
+        init_kwargs = dict(self.init_kwargs)
+        del init_kwargs["image_size"]
+        model = Gemma4UnifiedBackbone(**init_kwargs)
+        self.assertIsNone(model.image_size)
+        names = model.default_lora_layer_names()
+        # The encoder-free embedders have no SigLIP `query_proj`/`value_proj`.
+        self.assertNotIn("query_proj", names)
+        self.assertNotIn("value_proj", names)
+        self.assertEqual(names, Backbone.default_lora_layer_names(model))
 
     @pytest.mark.large
     def test_local_preset(self):
