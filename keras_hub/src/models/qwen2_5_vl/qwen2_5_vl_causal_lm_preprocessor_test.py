@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.qwen2_5_vl.qwen2_5_vl_causal_lm_preprocessor import (
@@ -14,6 +15,7 @@ from keras_hub.src.models.qwen2_5_vl.qwen2_5_vl_video_converter import (
     Qwen2_5VLVideoConverter,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class Qwen2_5VLCausalLMPreprocessorTest(TestCase):
@@ -690,10 +692,9 @@ class Qwen2_5VLCausalLMPreprocessorTest(TestCase):
                 }
             )
 
+    @pytest.mark.requires_tf
     def test_tf_data_map_text_only_dict(self):
         """Media-free dict inputs trace through `tf.data.Dataset.map`."""
-        import tensorflow as tf
-
         preprocessor = Qwen2_5VLCausalLMPreprocessor(**self.init_kwargs)
         ds = tf.data.Dataset.from_tensor_slices(
             {"prompts": ["air", "airport"]}
