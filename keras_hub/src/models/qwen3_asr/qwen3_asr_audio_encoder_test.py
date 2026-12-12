@@ -143,6 +143,53 @@ class Qwen3ASRAudioEncoderTest(TestCase):
         out_b = ops.convert_to_numpy(encoder(feats_b, mask))
         self.assertAllClose(out_a, out_b, atol=0.0, rtol=0.0)
 
+    def test_pad_to_longest_chunk_matches_own_width_chunk(self):
+        def build(n_window, n_window_infer, pad_to_longest_chunk):
+            return Qwen3ASRAudioEncoder(
+                num_mel_bins=16,
+                num_layers=1,
+                num_attention_heads=2,
+                intermediate_dim=32,
+                d_model=16,
+                n_window=n_window,
+                n_window_infer=n_window_infer,
+                downsample_hidden_size=8,
+                max_position_embeddings=13,
+                pad_to_longest_chunk=pad_to_longest_chunk,
+            )
+
+        encoder_a = build(50, 200, True)
+        encoder_b = build(15, 30, False)
+        encoder_c = build(50, 200, False)
+        for encoder in (encoder_a, encoder_b, encoder_c):
+            encoder.build()
+        rng = np.random.default_rng(0)
+        weights = [
+            0.3 * rng.normal(size=w.shape).astype("float32")
+            for w in encoder_a.get_weights()
+        ]
+        for encoder in (encoder_a, encoder_b, encoder_c):
+            encoder.set_weights(weights)
+
+        feats = rng.normal(size=(1, 30, 16)).astype("float32")
+        mask = np.ones((1, 30), dtype="int32")
+        out_a = ops.convert_to_numpy(encoder_a(feats, mask))
+        out_b = ops.convert_to_numpy(encoder_b(feats, mask))
+        out_c = ops.convert_to_numpy(encoder_c(feats, mask))
+        self.assertAllClose(out_a, out_b, atol=1e-5, rtol=1e-5)
+        self.assertGreater(np.abs(out_a - out_c[:, :4]).max(), 1e-3)
+        spec = encoder_a.compute_output_spec(
+            keras.KerasTensor((1, 30, 16)),
+            keras.KerasTensor((1, 30), dtype="int32"),
+        )
+        self.assertEqual(spec.shape, (1, 4, 16))
+
+        config = encoder_a.get_config()
+        self.assertTrue(config["pad_to_longest_chunk"])
+        self.assertTrue(
+            Qwen3ASRAudioEncoder.from_config(config).pad_to_longest_chunk
+        )
+
     def test_encoder_invalid_configs(self):
         with self.assertRaises(ValueError):
             Qwen3ASRAudioEncoder(n_window=0)

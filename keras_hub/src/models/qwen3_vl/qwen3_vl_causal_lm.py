@@ -107,6 +107,7 @@ class Qwen3VLCausalLM(CausalLM):
         scoring_mode="logits",
         layer_intercept_fn=None,
         target_ids=None,
+        **kwargs,
     ):
         """Score a generation represented by the provided token ids.
 
@@ -116,6 +117,8 @@ class Qwen3VLCausalLM(CausalLM):
                 `"token_ids"` and optionally `"padding_mask"`,
                 `"position_ids"`, `"pixel_values"`, `"image_grid_thw"` and
                 `"vision_indices"`, so images and videos are scored too.
+                The entries of the dict may also be passed as keyword
+                arguments.
             padding_mask: A `<bool>[batch_size, num_tokens]` tensor
                 marking the real tokens, as opposed to padding. Defaults to
                 all ones. A `"padding_mask"` in `token_ids` takes
@@ -158,6 +161,7 @@ class Qwen3VLCausalLM(CausalLM):
         inputs = token_ids
         if not isinstance(inputs, dict):
             inputs = {"token_ids": token_ids}
+        inputs = {**inputs, **kwargs}
         inputs = {k: v for k, v in inputs.items() if v is not None}
         if inputs.get("padding_mask") is None:
             if padding_mask is None:
@@ -166,26 +170,8 @@ class Qwen3VLCausalLM(CausalLM):
         backbone = self.backbone
         inputs = backbone._fill_inputs(inputs)
 
-        # The same steps as the backbone's functional model.
-        x = backbone.token_embedding(inputs["token_ids"])
-        deepstack_features = []
-        # Text-only inputs get zero-size vision inputs, which have nothing
-        # to encode.
-        if (
-            backbone.vision_encoder is not None
-            and inputs["pixel_values"].shape[1] != 0
-        ):
-            image_embeddings, *deepstack_features = backbone.vision_encoder(
-                {
-                    "pixel_values": inputs["pixel_values"],
-                    "image_grid_thw": inputs["image_grid_thw"],
-                }
-            )
-            x = backbone.interleave_embeddings(
-                image_embeddings=image_embeddings,
-                text_embeddings=x,
-                vision_indices=inputs["vision_indices"],
-            )
+        media = self._media_features(inputs)
+        x, deepstack_features = self._embed_score_inputs(inputs, media)
         x = layer_intercept_fn(x, -1)
         position_ids = ops.transpose(inputs["position_ids"], (0, 2, 1))
         rotary_embeddings = backbone.rotary_embedding.compute_embeddings(
@@ -238,8 +224,84 @@ class Qwen3VLCausalLM(CausalLM):
             return [{key: [value] for key, value in inputs.items()}], True
         return [inputs], False
 
+    def _media_features(self, inputs):
+        """Run the media towers on the preprocessor output.
+
+        Returns `(vision_embeddings, deepstack_features, vision_indices,
+        audio_embeddings, audio_indices)`. The audio entries are `None`
+        here; subclasses with an audio tower fill them in.
+        """
+        vision_indices = inputs.get("vision_indices", None)
+        pixel_values = inputs.get("pixel_values", None)
+        img_embeddings = deepstack_features = None
+        # Text-only prompts carry zero patches. The shape is static while
+        # tracing, so the vision tower stays out of the graph for them.
+        if (
+            self.backbone.vision_encoder is not None
+            and pixel_values is not None
+            and pixel_values.shape[1] != 0
+        ):
+            img_embeddings, *deepstack_features = self.backbone.vision_encoder(
+                {
+                    "pixel_values": pixel_values,
+                    "image_grid_thw": inputs["image_grid_thw"],
+                }
+            )
+        return img_embeddings, deepstack_features, vision_indices, None, None
+
+    def _embed_score_inputs(self, inputs, media):
+        """Embed `token_ids` and scatter the media features of `media` in.
+
+        Returns `(embeddings, deepstack_features)`, the same steps as the
+        backbone's functional model before the decoder layers.
+        """
+        backbone = self.backbone
+        img_embeddings, deepstack_features, vision_indices = media[:3]
+        audio_embeddings, audio_indices = media[3], media[4]
+        deepstack_features = deepstack_features or []
+        x = backbone.token_embedding(inputs["token_ids"])
+        # Text-only inputs get zero-size vision inputs, which have nothing
+        # to encode.
+        if img_embeddings is not None:
+            x = backbone.interleave_embeddings(
+                image_embeddings=img_embeddings,
+                text_embeddings=x,
+                vision_indices=vision_indices,
+            )
+        if audio_embeddings is not None:
+            x = backbone.interleave_audio(
+                image_embeddings=audio_embeddings,
+                text_embeddings=x,
+                vision_indices=audio_indices,
+            )
+        return x, deepstack_features
+
+    def _deepstack_updates(
+        self, embeddings, deepstack_features, vision_indices
+    ):
+        """Dense per-layer DeepStack additions, zero outside vision tokens."""
+        # Dense updates, the same scatter as `Qwen3VLDeepStackInject` on
+        # zeros.
+        shape = ops.shape(embeddings)
+        zeros = ops.zeros(
+            (shape[0] * shape[1], self.backbone.hidden_dim), embeddings.dtype
+        )
+        return [
+            ops.reshape(
+                add_vision_rows(zeros, feature, vision_indices, shape[1]),
+                shape,
+            )
+            for feature in deepstack_features
+        ]
+
     def _embed_prompt(
-        self, token_ids, img_embeddings, deepstack_features, vision_indices
+        self,
+        token_ids,
+        img_embeddings,
+        deepstack_features,
+        vision_indices,
+        audio_embeddings=None,
+        audio_indices=None,
     ):
         """Embed the prompt and densify its DeepStack contributions.
 
@@ -250,27 +312,24 @@ class Qwen3VLCausalLM(CausalLM):
             DeepStack layer, zero outside the vision tokens.
         """
         x = self.backbone.token_embedding(token_ids)
+        if img_embeddings is not None:
+            x = self.backbone.interleave_embeddings(
+                image_embeddings=img_embeddings,
+                text_embeddings=x,
+                vision_indices=vision_indices,
+            )
+        if audio_embeddings is not None:
+            x = self.backbone.interleave_audio(
+                image_embeddings=audio_embeddings,
+                text_embeddings=x,
+                vision_indices=audio_indices,
+            )
         if img_embeddings is None:
             return x, []
-        embeddings = self.backbone.interleave_embeddings(
-            image_embeddings=img_embeddings,
-            text_embeddings=x,
-            vision_indices=vision_indices,
+        return (
+            x,
+            self._deepstack_updates(x, deepstack_features, vision_indices),
         )
-        # Dense updates, the same scatter as `Qwen3VLDeepStackInject` on
-        # zeros.
-        shape = ops.shape(embeddings)
-        zeros = ops.zeros(
-            (shape[0] * shape[1], self.backbone.hidden_dim), embeddings.dtype
-        )
-        updates = [
-            ops.reshape(
-                add_vision_rows(zeros, feature, vision_indices, shape[1]),
-                shape,
-            )
-            for feature in deepstack_features
-        ]
-        return embeddings, updates
 
     def call_with_cache(
         self,
@@ -410,25 +469,20 @@ class Qwen3VLCausalLM(CausalLM):
             )
         position_ids = ops.transpose(ops.cast(position_ids, "int32"), (0, 2, 1))
 
-        img_embeddings = deepstack_features = None
-        vision_indices = inputs.get("vision_indices", None)
-        pixel_values = inputs.get("pixel_values", None)
-        # Text-only prompts carry zero patches. The shape is static while
-        # tracing, so the vision tower stays out of the graph for them.
-        if (
-            self.backbone.vision_encoder is not None
-            and pixel_values is not None
-            and pixel_values.shape[1] != 0
-        ):
-            img_embeddings, *deepstack_features = self.backbone.vision_encoder(
-                {
-                    "pixel_values": pixel_values,
-                    "image_grid_thw": inputs["image_grid_thw"],
-                }
-            )
-
+        (
+            img_embeddings,
+            deepstack_features,
+            vision_indices,
+            audio_embeddings,
+            audio_indices,
+        ) = self._media_features(inputs)
         prompt_embeddings, prompt_updates = self._embed_prompt(
-            token_ids, img_embeddings, deepstack_features, vision_indices
+            token_ids,
+            img_embeddings,
+            deepstack_features,
+            vision_indices,
+            audio_embeddings,
+            audio_indices,
         )
         hidden_states, cache = self._build_cache(
             token_ids,
@@ -471,19 +525,40 @@ class Qwen3VLCausalLM(CausalLM):
 
         # The steps only read these, so they are repeated for the beams once.
         beam_positions = per_beam(position_table)
-        if img_embeddings is not None:
+        has_media = img_embeddings is not None or audio_embeddings is not None
+        if has_media:
             beam_prompt_mask = per_beam(ops.cast(padding_mask, "bool"))
             # Index into the flattened batch, so the steps match against
-            # every vision token at once.
-            flat_indices = flat_vision_indices(vision_indices, max_length)[
-                None, :
-            ]
-            image_rows = ops.reshape(
-                img_embeddings, (-1, ops.shape(img_embeddings)[-1])
-            )
+            # every media token at once. Audio rows have no DeepStack
+            # features, so their updates stay zero.
+            media_rows = []
+            if img_embeddings is not None:
+                media_rows.append(
+                    (
+                        flat_vision_indices(vision_indices, max_length)[
+                            None, :
+                        ],
+                        ops.reshape(
+                            img_embeddings,
+                            (-1, ops.shape(img_embeddings)[-1]),
+                        ),
+                        True,
+                    )
+                )
+            if audio_embeddings is not None:
+                media_rows.append(
+                    (
+                        flat_vision_indices(audio_indices, max_length)[None, :],
+                        ops.reshape(
+                            audio_embeddings,
+                            (-1, ops.shape(audio_embeddings)[-1]),
+                        ),
+                        False,
+                    )
+                )
             deepstack_rows = [
                 ops.reshape(f, (-1, ops.shape(f)[-1]))
-                for f in deepstack_features
+                for f in deepstack_features or []
             ]
 
         def next(prompt, cache, index):
@@ -499,36 +574,50 @@ class Qwen3VLCausalLM(CausalLM):
             # carry features, so look the slot up among them rather than
             # keeping dense `(batch, seq_len, hidden_dim)` tensors around.
             embeddings = updates = None
-            if img_embeddings is not None:
+            if has_media:
                 slot_in_prompt = ops.slice(
                     beam_prompt_mask, [0, cache_update_index], [rows, 1]
                 )
                 row_ids = ops.arange(rows, dtype="int32") // num_beams
                 flat_slot = row_ids * max_length + cache_update_index
-                match = ops.equal(flat_indices, flat_slot[:, None])
-                is_vision = ops.logical_and(
-                    ops.any(match, axis=1, keepdims=True), slot_in_prompt
-                )[:, :, None]
-                # A slot in the prompt matches at most one vision token, so
-                # gather that row. Padded indices only point at padding
-                # slots, which `slot_in_prompt` masks out.
-                row = ops.argmax(match, axis=1)
+                embeddings = self.backbone.token_embedding(prompt)
+                vision_mask = None
+                vision_row = None
+                for flat_indices, rows_tensor, is_vision in media_rows:
+                    match = ops.equal(flat_indices, flat_slot[:, None])
+                    in_media = ops.logical_and(
+                        ops.any(match, axis=1, keepdims=True), slot_in_prompt
+                    )[:, :, None]
+                    # A slot in the prompt matches at most one media token,
+                    # so gather that row. Padded indices only point at
+                    # padding slots, which `slot_in_prompt` masks out.
+                    row = ops.argmax(match, axis=1)
 
-                def vision_feature(feature_rows):
-                    feature = ops.take(feature_rows, row, axis=0)[:, None, :]
-                    # The vision encoder may run in a different dtype than
-                    # the decoder, as when a preset is loaded in bfloat16.
-                    return ops.cast(feature, self.compute_dtype)
+                    def media_feature(feature_rows):
+                        feature = ops.take(feature_rows, row, axis=0)[
+                            :, None, :
+                        ]
+                        # The media towers may run in a different dtype than
+                        # the decoder, as when a preset is loaded in bfloat16.
+                        return ops.cast(feature, self.compute_dtype)
 
-                embeddings = ops.where(
-                    is_vision,
-                    vision_feature(image_rows),
-                    self.backbone.token_embedding(prompt),
-                )
-                updates = [
-                    ops.where(is_vision, vision_feature(feature), 0.0)
-                    for feature in deepstack_rows
-                ]
+                    feature = media_feature(rows_tensor)
+                    embeddings = ops.where(in_media, feature, embeddings)
+                    if is_vision:
+                        vision_mask = in_media
+                        vision_row = row
+                if vision_mask is not None and deepstack_rows:
+
+                    def deepstack_feature(feature_rows):
+                        feature = ops.take(feature_rows, vision_row, axis=0)[
+                            :, None, :
+                        ]
+                        return ops.cast(feature, self.compute_dtype)
+
+                    updates = [
+                        ops.where(vision_mask, deepstack_feature(feature), 0.0)
+                        for feature in deepstack_rows
+                    ]
             logits, hidden_states, cache = self.call_with_cache(
                 prompt,
                 cache,
