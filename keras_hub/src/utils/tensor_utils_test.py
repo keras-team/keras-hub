@@ -1,3 +1,5 @@
+from unittest import mock
+
 import grain
 import numpy as np
 import pytest
@@ -763,31 +765,50 @@ class StripToRaggedPythonTest(TestCase):
             [],
         )
 
-    def test_non_int32_ndarray_token_ids(self):
+    @parameterized.named_parameters(
+        ("int64", "int64", [0, 2**40, 27, 18, 2], [2**40, 27, 18]),
+        ("uint32", "uint32", [0, 2**31 + 5, 27, 18, 2], [2**31 + 5, 27, 18]),
+        (
+            "float32",
+            "float32",
+            [0, 3.7, 27, 18, 2],
+            [np.float32(3.7).item(), 27.0, 18.0],
+        ),
+    )
+    def test_non_int32_token_ids(self, dtype, values, expected):
         mask_1d = np.array([True, True, True, True, False], dtype="bool")
-        for ids, expected in (
-            (
-                np.array([0, 2**40, 27, 18, 2], dtype="int64"),
-                [2**40, 27, 18],
+        ids_np = np.array(values, dtype=dtype)
+        self.assertEqual(
+            strip_to_ragged_python(ids_np, mask_1d, self.IDS_TO_STRIP),
+            expected,
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                ids_np[None, :], mask_1d[None, :], self.IDS_TO_STRIP
             ),
-            (
-                np.array([0, 2**31 + 5, 27, 18, 2], dtype="uint32"),
-                [2**31 + 5, 27, 18],
-            ),
-            (
-                np.array([0, 3.7, 27, 18, 2], dtype="float32"),
-                [np.float32(3.7).item(), 27.0, 18.0],
-            ),
+            [expected],
+        )
+        # Backend tensors preserve float32 on all backends and int64 where
+        # supported (JAX defaults to x64=False; torch lacks uint32).
+        if dtype == "float32" or (
+            dtype == "int64" and config.backend() != "jax"
         ):
+            ids_tensor = ops.array(values, dtype=dtype)
             self.assertEqual(
-                strip_to_ragged_python(ids, mask_1d, self.IDS_TO_STRIP),
+                strip_to_ragged_python(ids_tensor, mask_1d, self.IDS_TO_STRIP),
                 expected,
             )
+
+    def test_dense_tensor_ids_to_strip(self):
+        ids_2d = np.array(self.IDS_2D, dtype="int32")
+        mask_2d = np.array(self.MASK_2D, dtype="bool")
+        for strip_arg in (
+            np.array(self.IDS_TO_STRIP, dtype="int32"),
+            ops.array(self.IDS_TO_STRIP, dtype="int32"),
+        ):
             self.assertEqual(
-                strip_to_ragged_python(
-                    ids[None, :], mask_1d[None, :], self.IDS_TO_STRIP
-                ),
-                [expected],
+                strip_to_ragged_python(ids_2d, mask_2d, strip_arg),
+                self.EXPECTED_2D,
             )
 
     def test_invalid_rank_and_ragged_masks(self):
@@ -873,26 +894,30 @@ class StripToRaggedPythonTest(TestCase):
                 ).to_list(),
             )
 
+    @parameterized.named_parameters(
+        ("bool", "bool"),
+        ("int32", "int32"),
+        ("int64", "int64"),
+        ("float32", "float32"),
+    )
     @pytest.mark.requires_tf
-    def test_ragged_tensor_inputs(self):
+    def test_ragged_tensor_mask_dtypes(self, dtype):
         uneven_ids = tf.ragged.constant(
             [[0, 3, 27, 18, 2], [0, 3, 27]], dtype="int32"
         )
-        uneven_mask_raw = tf.ragged.constant(
-            [[1, 1, 1, 1, 0], [1, 1, 1]], dtype="int32"
+        uneven_mask = tf.cast(
+            tf.ragged.constant([[1, 1, 1, 1, 0], [1, 1, 1]], dtype="int32"),
+            dtype,
         )
-        for dtype in ("bool", "int32", "int64", "float32"):
-            uneven_mask = tf.cast(uneven_mask_raw, dtype)
-            self.assertEqual(
-                strip_to_ragged_python(
-                    uneven_ids, uneven_mask, self.IDS_TO_STRIP
-                ),
-                strip_to_ragged(
-                    uneven_ids, uneven_mask, self.IDS_TO_STRIP
-                ).to_list(),
-            )
+        self.assertEqual(
+            strip_to_ragged_python(uneven_ids, uneven_mask, self.IDS_TO_STRIP),
+            strip_to_ragged(
+                uneven_ids, uneven_mask, self.IDS_TO_STRIP
+            ).to_list(),
+        )
 
-        # Non-binary int/float ragged masks.
+    @pytest.mark.requires_tf
+    def test_ragged_tensor_non_binary_masks(self):
         non_bin_ids = tf.ragged.constant(
             [[0, 3, 27], [4, 5, 6, 7, 8]], dtype="int32"
         )
@@ -915,8 +940,9 @@ class StripToRaggedPythonTest(TestCase):
                 ).to_list(),
             )
 
-        # int64 token_ids, empty rows, all-masked rows, 0-row ragged tensor,
-        # and 0 not in ids_to_strip.
+    @pytest.mark.requires_tf
+    def test_ragged_tensor_edge_cases(self):
+        # int64 token_ids and 0 not in ids_to_strip.
         ids_int64 = tf.ragged.constant([[0, 3, 27], [0, 5]], dtype="int64")
         mask_int64 = tf.ragged.constant(
             [[True, True, False], [True, True]], dtype="bool"
@@ -925,6 +951,7 @@ class StripToRaggedPythonTest(TestCase):
             strip_to_ragged_python(ids_int64, mask_int64, [1, 2]),
             strip_to_ragged(ids_int64, mask_int64, [1, 2]).to_list(),
         )
+        # Empty rows and all-masked rows.
         edge_ids = tf.ragged.constant([[], [3, 4], [5, 6]], dtype="int32")
         edge_mask = tf.ragged.constant(
             [[], [False, False], [True, True]], dtype="bool"
@@ -933,6 +960,7 @@ class StripToRaggedPythonTest(TestCase):
             strip_to_ragged_python(edge_ids, edge_mask, self.IDS_TO_STRIP),
             strip_to_ragged(edge_ids, edge_mask, self.IDS_TO_STRIP).to_list(),
         )
+        # 0-row ragged batch with empty ragged mask and empty dense mask.
         empty_batch_ids = tf.ragged.constant([], ragged_rank=1, dtype="int32")
         empty_batch_mask = tf.ragged.constant([], ragged_rank=1, dtype="bool")
         self.assertEqual(
@@ -943,9 +971,21 @@ class StripToRaggedPythonTest(TestCase):
                 empty_batch_ids, empty_batch_mask, self.IDS_TO_STRIP
             ).to_list(),
         )
-
+        self.assertEqual(
+            strip_to_ragged_python(
+                empty_batch_ids,
+                np.zeros((0, 5), dtype="bool"),
+                self.IDS_TO_STRIP,
+            ),
+            [],
+        )
         # 1D tensor/array ids_to_strip.
-        bool_uneven_mask = tf.cast(uneven_mask_raw, "bool")
+        uneven_ids = tf.ragged.constant(
+            [[0, 3, 27, 18, 2], [0, 3, 27]], dtype="int32"
+        )
+        bool_uneven_mask = tf.ragged.constant(
+            [[True, True, True, True, False], [True, True, True]], dtype="bool"
+        )
         expected_uneven = strip_to_ragged(
             uneven_ids, bool_uneven_mask, self.IDS_TO_STRIP
         ).to_list()
@@ -959,7 +999,8 @@ class StripToRaggedPythonTest(TestCase):
                 expected_uneven,
             )
 
-        # Mixed ragged + dense inputs.
+    @pytest.mark.requires_tf
+    def test_ragged_tensor_mixed_dense_inputs(self):
         uniform_ragged_ids = tf.ragged.constant(self.IDS_2D, dtype="int32")
         bool_mask_2d = np.array(self.MASK_2D, dtype="bool")
         expected_uniform = strip_to_ragged(
@@ -981,11 +1022,10 @@ class StripToRaggedPythonTest(TestCase):
         uniform_ragged_mask = tf.ragged.constant(
             bool_mask_2d.tolist(), dtype="bool"
         )
+        dense_ids_np = np.array(self.IDS_2D, dtype="int32")
         self.assertEqual(
             strip_to_ragged_python(
-                np.array(self.IDS_2D, dtype="int32"),
-                uniform_ragged_mask,
-                self.IDS_TO_STRIP,
+                dense_ids_np, uniform_ragged_mask, self.IDS_TO_STRIP
             ),
             strip_to_ragged(
                 tf.constant(self.IDS_2D, dtype="int32"),
@@ -993,6 +1033,13 @@ class StripToRaggedPythonTest(TestCase):
                 self.IDS_TO_STRIP,
             ).to_list(),
         )
+        for dense_ids in (dense_ids_np, ops.array(self.IDS_2D, dtype="int32")):
+            self.assertEqual(
+                strip_to_ragged(
+                    dense_ids, uniform_ragged_mask, self.IDS_TO_STRIP
+                ).to_list(),
+                expected_uniform,
+            )
         over_int32_ids = np.array(
             [[0, 2**40, 27, 18, 2, 1], [0, 3, 27, 2, 1, 1]], dtype="int64"
         )
@@ -1012,7 +1059,14 @@ class StripToRaggedPythonTest(TestCase):
             [[np.float32(3.7).item(), 27.0, 18.0], [3.0, 27.0]],
         )
 
-        # Invalid ragged inputs.
+    @pytest.mark.requires_tf
+    def test_ragged_tensor_invalid_inputs(self):
+        uneven_ids = tf.ragged.constant(
+            [[0, 3, 27, 18, 2], [0, 3, 27]], dtype="int32"
+        )
+        uniform_ragged_mask = tf.ragged.constant(
+            np.array(self.MASK_2D, dtype="bool").tolist(), dtype="bool"
+        )
         ragged_3d_ids = tf.ragged.constant([[[1, 2], [3]]], dtype="int32")
         ragged_3d_mask = tf.ragged.constant(
             [[[True, True], [True]]], dtype="bool"
@@ -1076,3 +1130,31 @@ class StripToRaggedPythonTest(TestCase):
             ).requires_grad_(True)
             grad_out = strip_to_ragged(ids_tensor, grad_mask, self.IDS_TO_STRIP)
             self.assertEqual(grad_out.to_list(), self.EXPECTED_2D)
+
+        ids_np = np.array(self.IDS_2D, dtype="int32")
+        mask_np = np.array(self.MASK_2D, dtype="bool")
+        with mock.patch.object(
+            tf.ragged, "boolean_mask", wraps=tf.ragged.boolean_mask
+        ) as mock_bm:
+            np_out = strip_to_ragged(ids_np, mask_np, self.IDS_TO_STRIP)
+        self.assertTrue(tf.is_tensor(mock_bm.call_args[0][0]))
+        self.assertEqual(np_out.to_list(), self.EXPECTED_2D)
+
+        @tf.function(input_signature=[tf.TensorSpec([], tf.bool)])
+        def run_nested(s):
+            mask = [[s, s, s], ops.array([True, True, False])]
+            ids = np.array([[1, 0, 5], [4, 2, 9]], dtype="int32")
+            return strip_to_ragged(ids, mask, [0, 2])
+
+        self.assertEqual(run_nested(tf.constant(True)).to_list(), [[1, 5], [4]])
+
+        bf16_rows = [
+            ops.cast(ops.array([1.0, 1.0, 1.0], dtype="float32"), "bfloat16"),
+            ops.cast(ops.array([1.0, 1.0, 0.0], dtype="float32"), "bfloat16"),
+        ]
+        bf16_out = strip_to_ragged(
+            np.array([[1, 0, 5], [4, 2, 9]], dtype="int32"),
+            bf16_rows,
+            [0, 2],
+        )
+        self.assertEqual(bf16_out.to_list(), [[1, 5], [4]])

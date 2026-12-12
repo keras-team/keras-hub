@@ -710,14 +710,9 @@ def compute_padding_mask(token_ids, pad_token_id):
 
 def _to_tf_compatible(x):
     if ops.is_tensor(x) and not tf.is_tensor(x):
-        return ops.convert_to_numpy(x)
+        return tf.convert_to_tensor(ops.convert_to_numpy(x))
     if isinstance(x, (list, tuple)):
-        converted = [_to_tf_compatible(el) for el in x]
-        if any(
-            isinstance(el, (np.ndarray, np.generic)) for el in converted
-        ) and not any(tf.is_tensor(el) for el in converted):
-            return np.asarray(converted)
-        return converted
+        return [_to_tf_compatible(el) for el in x]
     return x
 
 
@@ -726,20 +721,12 @@ def strip_to_ragged(token_ids, mask, ids_to_strip):
     assert_tf_installed("strip_to_ragged")
     token_ids = _to_tf_compatible(token_ids)
     mask = _to_tf_compatible(mask)
-    if not tf.is_tensor(token_ids) and not isinstance(token_ids, np.ndarray):
+    if not tf.is_tensor(token_ids):
         token_ids = tf.convert_to_tensor(token_ids)
     mask = tf.cast(mask, "bool")
     for id in ids_to_strip:
         mask = mask & (token_ids != id)
     return tf.ragged.boolean_mask(token_ids, mask)
-
-
-def _to_dense_numpy(x, dtype, preserve_ndarray_dtype=False):
-    if ops.is_tensor(x):
-        return ops.convert_to_numpy(x).astype(dtype)
-    if isinstance(x, np.ndarray):
-        return x if preserve_ndarray_dtype else np.asarray(x, dtype=dtype)
-    return np.asarray(x, dtype=dtype)
 
 
 def _strip_ragged_to_python(
@@ -753,9 +740,7 @@ def _strip_ragged_to_python(
             )
         token_rows = token_ids.to_list()
     else:
-        token_ids = _to_dense_numpy(
-            token_ids, "int32", preserve_ndarray_dtype=True
-        )
+        token_ids = convert_to_numpy(token_ids)
         if token_ids.ndim not in (1, 2):
             raise ValueError(
                 "`token_ids` must have rank 1 or 2. "
@@ -772,7 +757,7 @@ def _strip_ragged_to_python(
     if mask_is_ragged:
         mask_rank = mask.shape.rank
     else:
-        mask = _to_dense_numpy(mask, "bool")
+        mask = np.asarray(convert_to_numpy(mask), dtype="bool")
         mask_rank = mask.ndim
     if mask_rank != 2:
         raise ValueError(
@@ -816,8 +801,8 @@ def strip_to_ragged_python(token_ids, mask, ids_to_strip):
             token_ids, mask, ids_to_strip, ids_is_ragged, mask_is_ragged
         )
 
-    token_ids = _to_dense_numpy(token_ids, "int32", preserve_ndarray_dtype=True)
-    mask = _to_dense_numpy(mask, "bool")
+    token_ids = convert_to_numpy(token_ids)
+    mask = np.asarray(convert_to_numpy(mask), dtype="bool")
     if token_ids.ndim not in (1, 2):
         raise ValueError(
             "`token_ids` must have rank 1 or 2. "
@@ -830,7 +815,7 @@ def strip_to_ragged_python(token_ids, mask, ids_to_strip):
         )
 
     for id in ids_to_strip:
-        mask = mask & (token_ids != id)
+        mask = mask & (token_ids != int(id))
     if token_ids.ndim == 1:
         token_ids = token_ids[mask].tolist()
     else:
