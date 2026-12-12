@@ -203,7 +203,11 @@ class Qwen3AudioEncoderTransformerLayer(keras.layers.Layer):
 
 
 class Qwen3ASRAudioEncoder(keras.layers.Layer):
-    """Qwen3 ASR Audio Encoder."""
+    """Qwen3 ASR Audio Encoder.
+
+    `pad_to_longest_chunk` pads chunks to the longest chunk in the input,
+    not `n_window * 2`, matching Qwen3-Omni.
+    """
 
     def __init__(
         self,
@@ -217,6 +221,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
         n_window_infer=800,
         downsample_hidden_size=480,
         max_position_embeddings=13,
+        pad_to_longest_chunk=False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -247,6 +252,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
         self.n_window_infer = n_window_infer
         self.downsample_hidden_size = downsample_hidden_size
         self.max_position_embeddings = max_position_embeddings
+        self.pad_to_longest_chunk = pad_to_longest_chunk
         self.pos_emb_const = compute_sinusoidal_positional_embedding(
             self.max_position_embeddings, self.d_model
         ).astype("float32")
@@ -343,26 +349,30 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
             ops.expand_dims(input_features_mask, -1), input_features.dtype
         )
         T = ops.shape(x)[1]
+        chunk_len = self.chunk_len
+        static_T = input_features.shape[1]
+        if (
+            self.pad_to_longest_chunk
+            and static_T is not None
+            and static_T < self.chunk_len
+        ):
+            chunk_len = static_T
 
-        pad_len = (self.chunk_len - (T % self.chunk_len)) % self.chunk_len
+        pad_len = (chunk_len - (T % chunk_len)) % chunk_len
         x = ops.pad(x, [[0, 0], [0, pad_len], [0, 0]])
         input_features_mask = ops.pad(
             input_features_mask, [[0, 0], [0, pad_len]]
         )
 
         total_T = ops.shape(x)[1]
-        num_chunks = total_T // self.chunk_len
+        num_chunks = total_T // chunk_len
 
         # chunked: (B, num_chunks, chunk_len, F)
-        chunked = ops.reshape(
-            x, (batch_size, -1, self.chunk_len, self.num_mel_bins)
-        )
+        chunked = ops.reshape(x, (batch_size, -1, chunk_len, self.num_mel_bins))
         # Transpose to (B, num_chunks, F, chunk_len) for Conv2D (N, H, W, C)
         # where H=F, W=chunk_len, C=1
         chunked = ops.transpose(chunked, (0, 1, 3, 2))
-        chunked = ops.reshape(
-            chunked, (-1, self.num_mel_bins, self.chunk_len, 1)
-        )
+        chunked = ops.reshape(chunked, (-1, self.num_mel_bins, chunk_len, 1))
 
         # Strictly symmetric pad(1, 1) to match PyTorch Conv2d(..., padding=1)
         conv_out = ops.pad(chunked, [[0, 0], [1, 1], [1, 1], [0, 0]])
@@ -395,7 +405,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
 
         # Handle mask
         chunk_masks = ops.reshape(
-            input_features_mask, (batch_size * num_chunks, self.chunk_len)
+            input_features_mask, (batch_size * num_chunks, chunk_len)
         )
         chunk_lens = ops.sum(chunk_masks, axis=-1)
         chunk_aftercnn_lens = self._post_cnn_length(chunk_lens)
@@ -465,8 +475,14 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
     def compute_output_spec(self, input_features, input_features_mask):
         T = input_features.shape[1]
         if T is not None:
-            num_chunks = (T + self.chunk_len - 1) // self.chunk_len
-            output_len = num_chunks * self.chunk_output_len
+            chunk_len = self.chunk_len
+            if self.pad_to_longest_chunk and T < self.chunk_len:
+                chunk_len = T
+            num_chunks = (T + chunk_len - 1) // chunk_len
+            rows = chunk_len
+            for _ in range(3):
+                rows = (rows + 2 - 3) // 2 + 1
+            output_len = num_chunks * rows
         else:
             output_len = None
         return keras.KerasTensor(
@@ -488,6 +504,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
                 "n_window_infer": self.n_window_infer,
                 "downsample_hidden_size": self.downsample_hidden_size,
                 "max_position_embeddings": self.max_position_embeddings,
+                "pad_to_longest_chunk": self.pad_to_longest_chunk,
             }
         )
         return config

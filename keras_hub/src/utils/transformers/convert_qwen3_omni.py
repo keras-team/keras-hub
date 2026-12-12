@@ -100,6 +100,7 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
             n_window_infer=audio_config["n_window_infer"],
             dropout=audio_config["dropout"],
             max_position_embeddings=post_cnn_len,
+            pad_to_longest_chunk=True,
             dtype=dtype,
         )
         backbone_config["audio_projector"] = Qwen3ASRMultiModalProjector(

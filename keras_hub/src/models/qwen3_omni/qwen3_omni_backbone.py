@@ -166,6 +166,11 @@ class Qwen3OmniBackbone(Backbone):
             )
         if audio_encoder is not None and audio_projector is None:
             raise ValueError("`audio_encoder` requires an `audio_projector`.")
+        if audio_encoder is not None and not audio_encoder.pad_to_longest_chunk:
+            raise ValueError(
+                "Qwen3-Omni pads audio chunks to the longest chunk. Pass "
+                "`pad_to_longest_chunk=True` to the `Qwen3ASRAudioEncoder`."
+            )
         if (
             audio_projector is not None
             and audio_projector.output_dim != hidden_dim

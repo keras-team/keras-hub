@@ -54,7 +54,7 @@ def _vision_encoder():
     )
 
 
-def _audio_encoder():
+def _audio_encoder(pad_to_longest_chunk=True):
     # `n_window=8` chunks the frames by 16, and three stride-2 convs
     # compress each chunk to 2 output rows.
     return Qwen3ASRAudioEncoder(
@@ -67,6 +67,7 @@ def _audio_encoder():
         n_window_infer=16,
         downsample_hidden_size=4,
         max_position_embeddings=4,
+        pad_to_longest_chunk=pad_to_longest_chunk,
     )
 
 
@@ -344,6 +345,12 @@ class Qwen3OmniMultimodalBackboneTest(TestCase):
     def test_audio_encoder_requires_projector(self):
         with self.assertRaisesRegex(ValueError, "audio_projector"):
             Qwen3OmniBackbone(**dict(self.init_kwargs, audio_projector=None))
+
+    def test_audio_encoder_requires_longest_chunk_padding(self):
+        with self.assertRaisesRegex(ValueError, "pads audio chunks"):
+            Qwen3OmniBackbone(
+                **dict(self.init_kwargs, audio_encoder=_audio_encoder(False))
+            )
 
     def test_num_parameters(self):
         model = Qwen3OmniBackbone(**self.init_kwargs)

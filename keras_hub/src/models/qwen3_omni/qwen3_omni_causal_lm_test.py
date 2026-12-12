@@ -113,6 +113,7 @@ class Qwen3OmniCausalLMTest(TestCase):
             n_window_infer=16,
             downsample_hidden_size=4,
             max_position_embeddings=4,
+            pad_to_longest_chunk=True,
         )
         audio_projector = Qwen3ASRMultiModalProjector(d_model=8, output_dim=16)
         backbone = Qwen3OmniBackbone(

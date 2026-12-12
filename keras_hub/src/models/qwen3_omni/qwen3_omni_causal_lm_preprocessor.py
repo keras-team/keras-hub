@@ -735,11 +735,11 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
         max_items = max([len(s["grids"]) for s in samples] + [0])
         # == audio shapes ==
         chunk_len = self._chunk_len if self.audio_converter else 100
-        chunk_rows = chunk_len
-        for _ in range(3):
-            chunk_rows = (chunk_rows - 1) // 2 + 1
         max_clips = max([len(s["audio"]) for s in samples] + [0])
         max_frames = max([a[1] for s in samples for a in s["audio"]] + [0])
+        chunk_rows = min(chunk_len, max_frames) if max_frames else 0
+        for _ in range(3):
+            chunk_rows = (chunk_rows - 1) // 2 + 1 if chunk_rows else 0
         chunks_per_clip = -(-max_frames // chunk_len) if max_frames else 0
         rows_per_clip = chunks_per_clip * chunk_rows
         if not training and all(

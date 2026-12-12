@@ -378,10 +378,9 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         self.assertEqual(x["image_grid_thw"].shape, (1, 0, 3))
         self.assertEqual(x["vision_indices"].shape, (1, 0))
 
-    def test_audio_rows_pad_to_chunks(self):
-        # 8000 samples are 50 mel frames: half a chunk, 7 tokens, but the
-        # clip still owns a full 13-row chunk block. The 6 rows its tokens
-        # do not use point at padding positions of the sample.
+    def test_audio_rows_use_longest_chunk_width(self):
+        # 8000 samples are 50 mel frames, so the longest chunk is 50 frames
+        # wide and its three stride-2 convolutions produce exactly 7 rows.
         audio = np.ones((8000,), dtype="float32") * 0.5
         x = self.preprocessor.generate_preprocess(
             {"prompts": [AUDIO_PROMPT], "audio": [[audio]]}
@@ -391,15 +390,9 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         self.assertEqual(int((token_ids == audio_id).sum()), 7)
         mask = keras.ops.convert_to_numpy(x["padding_mask"])[0]
         self.assertEqual(int(mask.sum()), 12)
-        self.assertAllEqual(
-            x["audio_indices"],
-            [[3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17]],
-        )
+        self.assertAllEqual(x["audio_indices"], [[3, 4, 5, 6, 7, 8, 9]])
         indices = keras.ops.convert_to_numpy(x["audio_indices"])[0]
-        # The first 7 entries are the audio token positions, the rest
-        # land on padding.
-        self.assertTrue(mask[indices[:7]].all())
-        self.assertFalse(mask[indices[7:]].any())
+        self.assertTrue(mask[indices].all())
         self.assertAllEqual(x["audio_lengths"], [50])
         self.assertEqual(x["audio_features"].shape, (1, 50, 4))
 
