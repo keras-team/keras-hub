@@ -6,7 +6,6 @@ from keras_hub.src.models.preprocessor import Preprocessor
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import strip_to_ragged
 from keras_hub.src.utils.tensor_utils import strip_to_ragged_python
-from keras_hub.src.utils.tensor_utils import tf
 
 
 @keras_hub_export("keras_hub.models.CausalLMPreprocessor")
@@ -188,13 +187,6 @@ class CausalLMPreprocessor(Preprocessor):
             self.build(None)
 
         token_ids, padding_mask = x["token_ids"], x["padding_mask"]
-        # Convert concrete tensors to NumPy so torch bfloat16, requires_grad,
-        # and GPU tensors can enter TF ops; skip symbolic TF tensors which
-        # cannot be converted to NumPy while tracing.
-        if tf is not None and not tf.is_symbolic_tensor(token_ids):
-            token_ids = keras.ops.convert_to_numpy(token_ids)
-        if tf is not None and not tf.is_symbolic_tensor(padding_mask):
-            padding_mask = keras.ops.convert_to_numpy(padding_mask)
         ids_to_strip = self.tokenizer.special_token_ids
         token_ids = strip_to_ragged(token_ids, padding_mask, ids_to_strip)
         return self.tokenizer.detokenize(token_ids)
