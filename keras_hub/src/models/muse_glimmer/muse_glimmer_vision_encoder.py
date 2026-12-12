@@ -16,8 +16,8 @@ def _per_patch_coordinates(grid_thw, num_patches):
 
     The function uses `ops.searchsorted` and gather. It returns a dict
     with the keys `row`, `col`, `height`, `width`, `frame_id`,
-    `frame_start`, `image_id`, `frame_within_image` and `image_start`.
-    Each value has shape `(num_patches,)`.
+    `frame_start`, `image_id`, `frame_within_image`, `image_start` and
+    `offset_in_frame`. Each value has shape `(num_patches,)`.
     """
     if len(ops.shape(grid_thw)) == 1:
         grid_thw = ops.expand_dims(grid_thw, axis=0)
@@ -59,6 +59,7 @@ def _per_patch_coordinates(grid_thw, num_patches):
         "image_id": image_id,
         "frame_within_image": frame_within_image,
         "image_start": image_start,
+        "offset_in_frame": offset_in_frame,
     }
 
 
@@ -144,11 +145,10 @@ class MuseGlimmerVisionPatchEmbedder(keras.layers.Layer):
         The interpolation matches HuggingFace `grid_sample` behavior.
         """
         gh, gw = self.pos_emb_height, self.pos_emb_width
-        # huggingface/transformers#50847: read the position table in
-        # transposed raster order.
-        offset_in_frame = (
-            coordinates["row"] * coordinates["width"] + coordinates["col"]
-        )
+        # huggingface/transformers#50847: re-index the flat frame offset
+        # over the transposed (width, height) grid, matching HF's
+        # `grid_thw[:, [0, 2, 1]]`.
+        offset_in_frame = coordinates["offset_in_frame"]
         row = ops.floor_divide(offset_in_frame, coordinates["height"])
         col = ops.mod(offset_in_frame, coordinates["height"])
         h_per_patch = ops.cast(coordinates["width"], "float32")
@@ -641,7 +641,7 @@ def _shuffle_index_positions(coordinates, merge_size):
     """
     w_per_patch = coordinates["width"]
     frame_start = coordinates["frame_start"]
-    offset_in_frame = coordinates["row"] * w_per_patch + coordinates["col"]
+    offset_in_frame = coordinates["offset_in_frame"]
     block_size = merge_size * merge_size
     num_col_blocks = ops.floor_divide(w_per_patch, merge_size)
     stride = num_col_blocks * block_size
@@ -976,9 +976,7 @@ class MuseGlimmerVisionEncoder(keras.Model):
         full_segment_id = coordinates["frame_id"]
         frame_padded_index = None
         if max_num_frames is not None:
-            offset_in_frame = (
-                coordinates["row"] * coordinates["width"] + coordinates["col"]
-            )
+            offset_in_frame = coordinates["offset_in_frame"]
             frame_padded_index = (
                 full_segment_id * max_frame_size + offset_in_frame
             )
