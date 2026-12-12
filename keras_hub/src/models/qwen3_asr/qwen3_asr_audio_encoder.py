@@ -203,10 +203,13 @@ class Qwen3AudioEncoderTransformerLayer(keras.layers.Layer):
 
 
 class Qwen3ASRAudioEncoder(keras.layers.Layer):
-    """Qwen3 ASR Audio Encoder.
+    """Qwen3 ASR audio encoder.
 
-    `pad_to_longest_chunk` pads chunks to the longest chunk in the input,
-    not `n_window * 2`, matching Qwen3-Omni.
+    By default the input is zero-padded up to full chunks of
+    `n_window * 2` mel frames, matching Qwen3 ASR, whose feature
+    extractor pre-pads to chunk multiples. With
+    `pad_to_longest_chunk=True`, an input shorter than one chunk is
+    processed at its own width instead, suiting Qwen3-Omni.
     """
 
     def __init__(
