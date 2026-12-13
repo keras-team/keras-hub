@@ -1,5 +1,8 @@
 import os
+from unittest import mock
 
+import keras
+import numpy as np
 import pytest
 
 from keras_hub.src.models.bert.bert_tokenizer import BertTokenizer
@@ -13,6 +16,7 @@ from keras_hub.src.models.gpt2.gpt2_causal_lm_preprocessor import (
 )
 from keras_hub.src.models.gpt2.gpt2_preprocessor import GPT2Preprocessor
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class TestCausalLMPreprocessor(TestCase):
@@ -68,3 +72,94 @@ class TestCausalLMPreprocessor(TestCase):
         )
         with self.assertRaises(ValueError):
             preprocessor.export_to_transformers(export_path)
+
+    IDS = [[1, 4, 9, 5, 7, 2, 0, 0], [1, 4, 9, 0, 0, 0, 0, 0]]
+    MASK = [[1, 1, 1, 1, 1, 1, 0, 0], [1, 1, 1, 0, 0, 0, 0, 0]]
+    EXPECTED = ["the quick brown fox", "the quick"]
+
+    def _make_gemma_preprocessor(self, **kwargs):
+        proto = os.path.join(self.get_test_data_dir(), "gemma_test_vocab.spm")
+        tokenizer = GemmaTokenizer(proto=proto)
+        return CausalLMPreprocessor(
+            tokenizer=tokenizer, sequence_length=8, **kwargs
+        )
+
+    def test_generate_postprocess_int_numpy_mask(self):
+        preprocessor = self._make_gemma_preprocessor()
+        output = preprocessor.generate_postprocess(
+            {
+                "token_ids": np.array(self.IDS, dtype="int32"),
+                "padding_mask": np.array(self.MASK, dtype="int64"),
+            }
+        )
+        self.assertEqual(output, self.EXPECTED)
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_in_tf_function_and_tf_data(self):
+        preprocessor = self._make_gemma_preprocessor()
+        inputs = {
+            "token_ids": np.array(self.IDS, dtype="int32"),
+            "padding_mask": np.array(self.MASK, dtype="bool"),
+        }
+
+        with mock.patch.object(
+            preprocessor,
+            "_generate_postprocess_python",
+            side_effect=AssertionError("Python path must not run"),
+        ):
+
+            @tf.function
+            def postprocess_fn(x):
+                return preprocessor.generate_postprocess(x)
+
+            tf_fn_output = [
+                s.decode("utf-8") for s in postprocess_fn(inputs).numpy()
+            ]
+            self.assertEqual(tf_fn_output, self.EXPECTED)
+
+            ds = (
+                tf.data.Dataset.from_tensor_slices(inputs)
+                .batch(2)
+                .map(preprocessor.generate_postprocess)
+            )
+            ds_output = [s.decode("utf-8") for s in next(iter(ds)).numpy()]
+            self.assertEqual(ds_output, self.EXPECTED)
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_forced_tf_bfloat16_mask(self):
+        # The eager TF path converts inputs to NumPy first, which is what lets
+        # a torch `bfloat16` mask reach the TensorFlow ops.
+        preprocessor = self._make_gemma_preprocessor(
+            _allow_python_workflow=False
+        )
+        mask_bf16 = keras.ops.cast(
+            keras.ops.convert_to_tensor(np.array(self.MASK, dtype="float32")),
+            "bfloat16",
+        )
+        output = preprocessor.generate_postprocess(
+            {
+                "token_ids": np.array(self.IDS, dtype="int32"),
+                "padding_mask": mask_bf16,
+            }
+        )
+        self.assertEqual(output, self.EXPECTED)
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_tf_function_closure_bfloat16_mask(self):
+        # Concrete backend tensors captured by closure inside `tf.function`
+        # still need NumPy conversion on torch.
+        preprocessor = self._make_gemma_preprocessor()
+        ids = keras.ops.array(self.IDS, dtype="int32")
+        mask_bf16 = keras.ops.cast(
+            keras.ops.convert_to_tensor(np.array(self.MASK, dtype="float32")),
+            "bfloat16",
+        )
+
+        @tf.function
+        def postprocess_fn():
+            return preprocessor.generate_postprocess(
+                {"token_ids": ids, "padding_mask": mask_bf16}
+            )
+
+        tf_fn_output = [s.decode("utf-8") for s in postprocess_fn().numpy()]
+        self.assertEqual(tf_fn_output, self.EXPECTED)

@@ -1,6 +1,7 @@
 import grain
 import numpy as np
 import pytest
+from absl.testing import parameterized
 from keras import ops
 from keras import tree
 
@@ -22,6 +23,8 @@ from keras_hub.src.utils.tensor_utils import is_float_dtype
 from keras_hub.src.utils.tensor_utils import is_tensor_type
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import restore_outer_shape
+from keras_hub.src.utils.tensor_utils import strip_to_ragged
+from keras_hub.src.utils.tensor_utils import strip_to_ragged_python
 from keras_hub.src.utils.tensor_utils import target_gather
 from keras_hub.src.utils.tensor_utils import tensor_to_list
 from keras_hub.src.utils.tensor_utils import tf
@@ -660,3 +663,184 @@ class GetDecodeErrorsNameTest(TestCase):
         self.assertEqual(b"\xff\xff".decode("utf-8", errors), "XX")
         # The handler is registered once and reused.
         self.assertEqual(get_decode_errors_name("replace", 88), errors)
+
+
+class StripToRaggedPythonTest(TestCase):
+    IDS_2D = [[0, 3, 27, 18, 2, 1], [0, 3, 27, 2, 1, 1]]
+    MASK_2D = [[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0]]
+    IDS_TO_STRIP = [0, 1, 2]
+    EXPECTED_2D = [[3, 27, 18], [3, 27]]
+    IDS_1D = IDS_2D[0]
+    MASK_1D = MASK_2D[0]
+    EXPECTED_1D = [3, 27, 18]
+
+    @parameterized.named_parameters(
+        ("int32", "int32"),
+        ("int64", "int64"),
+        ("float32", "float32"),
+    )
+    def test_numpy_mask_dtypes(self, dtype):
+        ids_2d = np.array(self.IDS_2D, dtype="int32")
+        ids_1d = np.array(self.IDS_1D, dtype="int32")
+        bool_2d = strip_to_ragged_python(
+            ids_2d, np.array(self.MASK_2D, dtype="bool"), self.IDS_TO_STRIP
+        )
+        bool_1d = strip_to_ragged_python(
+            ids_1d, np.array(self.MASK_1D, dtype="bool"), self.IDS_TO_STRIP
+        )
+        self.assertEqual(bool_2d, self.EXPECTED_2D)
+        self.assertEqual(bool_1d, self.EXPECTED_1D)
+        self.assertEqual(
+            strip_to_ragged_python(
+                ids_2d, np.array(self.MASK_2D, dtype=dtype), self.IDS_TO_STRIP
+            ),
+            bool_2d,
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                ids_1d, np.array(self.MASK_1D, dtype=dtype), self.IDS_TO_STRIP
+            ),
+            bool_1d,
+        )
+
+    def test_non_binary_numpy_masks(self):
+        ids_1d = np.array(self.IDS_1D, dtype="int32")
+        self.assertEqual(
+            strip_to_ragged_python(
+                ids_1d,
+                np.array([2, -1, 3, 4, 5, 0], dtype="int32"),
+                self.IDS_TO_STRIP,
+            ),
+            self.EXPECTED_1D,
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                ids_1d,
+                np.array(
+                    [np.nan, np.inf, -np.inf, 0.5, 1.0, 0.0], dtype="float32"
+                ),
+                self.IDS_TO_STRIP,
+            ),
+            self.EXPECTED_1D,
+        )
+
+    def test_list_and_backend_tensor_masks(self):
+        self.assertEqual(
+            strip_to_ragged_python(
+                self.IDS_2D, self.MASK_2D, self.IDS_TO_STRIP
+            ),
+            self.EXPECTED_2D,
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                self.IDS_1D, self.MASK_1D, self.IDS_TO_STRIP
+            ),
+            self.EXPECTED_1D,
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                ops.array(self.IDS_2D),
+                ops.array(self.MASK_2D),
+                self.IDS_TO_STRIP,
+            ),
+            self.EXPECTED_2D,
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                ops.array(self.IDS_1D),
+                ops.array(self.MASK_1D),
+                self.IDS_TO_STRIP,
+            ),
+            self.EXPECTED_1D,
+        )
+        self.assertEqual(
+            strip_to_ragged_python(
+                np.zeros((0, 6), dtype="int32"),
+                np.zeros((0, 6), dtype="bool"),
+                self.IDS_TO_STRIP,
+            ),
+            [],
+        )
+
+    def test_invalid_rank_and_ragged_masks(self):
+        with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+            strip_to_ragged_python(
+                np.array(3, dtype="int32"),
+                np.array(True, dtype="bool"),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "rank 1 or 2"):
+            strip_to_ragged_python(
+                np.array([self.IDS_2D], dtype="int32"),
+                np.array([self.MASK_2D], dtype="bool"),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                np.array(self.IDS_1D, dtype="int32"),
+                np.array(self.MASK_2D, dtype="bool"),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                np.zeros((2, 5), dtype="int32"),
+                np.ones((2, 4), dtype="bool"),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaisesRegex(ValueError, "same shape"):
+            strip_to_ragged_python(
+                np.zeros((2, 5), dtype="int32"),
+                np.ones((2, 1), dtype="bool"),
+                self.IDS_TO_STRIP,
+            )
+        with self.assertRaises(ValueError):
+            strip_to_ragged_python(
+                self.IDS_2D, [[1, 1], [1]], self.IDS_TO_STRIP
+            )
+
+    @pytest.mark.requires_tf
+    def test_matches_strip_to_ragged_tf(self):
+        ids_2d = np.array(self.IDS_2D, dtype="int32")
+        ids_1d = np.array(self.IDS_1D, dtype="int32")
+        for dtype in ("bool", "int32", "int64", "float32"):
+            np_mask_2d = np.array(self.MASK_2D, dtype=dtype)
+            self.assertEqual(
+                strip_to_ragged_python(ids_2d, np_mask_2d, self.IDS_TO_STRIP),
+                strip_to_ragged(
+                    ids_2d, np_mask_2d, self.IDS_TO_STRIP
+                ).to_list(),
+            )
+            np_mask_1d = np.array(self.MASK_1D, dtype=dtype)
+            self.assertEqual(
+                strip_to_ragged_python(ids_1d, np_mask_1d, self.IDS_TO_STRIP),
+                strip_to_ragged(ids_1d, np_mask_1d, self.IDS_TO_STRIP)
+                .numpy()
+                .tolist(),
+            )
+
+        for non_binary_mask in (
+            np.array([2, -1, 3, 4, 5, 0], dtype="int32"),
+            np.array([np.nan, np.inf, -np.inf, 0.5, 1.0, 0.0], dtype="float32"),
+        ):
+            self.assertEqual(
+                strip_to_ragged_python(
+                    ids_1d, non_binary_mask, self.IDS_TO_STRIP
+                ),
+                strip_to_ragged(ids_1d, non_binary_mask, self.IDS_TO_STRIP)
+                .numpy()
+                .tolist(),
+            )
+
+        for m2d in (
+            self.MASK_2D,
+            ops.array(self.MASK_2D),
+            tf.constant(self.MASK_2D),
+        ):
+            self.assertEqual(
+                strip_to_ragged_python(self.IDS_2D, m2d, self.IDS_TO_STRIP),
+                strip_to_ragged(
+                    tf.constant(self.IDS_2D),
+                    tf.constant(self.MASK_2D),
+                    self.IDS_TO_STRIP,
+                ).to_list(),
+            )

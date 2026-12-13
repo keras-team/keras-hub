@@ -708,15 +708,6 @@ def compute_padding_mask(token_ids, pad_token_id):
         return token_ids != pad_token_id
 
 
-def truncate_at_token(inputs, token, mask):
-    """Truncate at first instance of `token`, ignoring `mask`."""
-    assert_tf_installed("truncate_at_token")
-    matches = (inputs == token) & (~mask)
-    end_indices = tf.cast(tf.math.argmax(matches, -1), "int32")
-    end_indices = tf.where(end_indices == 0, tf.shape(inputs)[-1], end_indices)
-    return tf.RaggedTensor.from_tensor(inputs, end_indices)
-
-
 def strip_to_ragged(token_ids, mask, ids_to_strip):
     """Remove masked and special tokens from a sequence before detokenizing."""
     assert_tf_installed("strip_to_ragged")
@@ -730,12 +721,21 @@ def strip_to_ragged_python(token_ids, mask, ids_to_strip):
     """Remove masked and special tokens using numpy and Python."""
     if keras.ops.is_tensor(token_ids):
         token_ids = keras.ops.convert_to_numpy(token_ids).astype("int32")
-    if keras.ops.is_tensor(mask):
-        mask = keras.ops.convert_to_numpy(mask).astype("bool")
     if not isinstance(token_ids, np.ndarray):
         token_ids = np.array(token_ids, dtype="int32")
-    if not isinstance(mask, np.ndarray):
-        mask = np.array(mask, dtype="bool")
+    if keras.ops.is_tensor(mask):
+        mask = keras.ops.convert_to_numpy(mask)
+    mask = np.asarray(mask, dtype="bool")
+    if token_ids.ndim not in (1, 2):
+        raise ValueError(
+            "`token_ids` must have rank 1 or 2. "
+            f"Received shape: {token_ids.shape}"
+        )
+    if mask.shape != token_ids.shape:
+        raise ValueError(
+            "`mask` must have the same shape as `token_ids`. "
+            f"Received shapes: token_ids={token_ids.shape}, mask={mask.shape}"
+        )
 
     for id in ids_to_strip:
         mask = mask & (token_ids != id)

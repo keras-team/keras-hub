@@ -19,6 +19,8 @@ concurrency:
 jobs:
   cpu_tests:
     uses: ./.github/workflows/cpu_tests.yml # zizmor: ignore[self-repository]
+  tf_free_tests:
+    uses: ./.github/workflows/tf_free_tests.yml # zizmor: ignore[self-repository]
   check_format:
     name: Check the code format
     runs-on: ubuntu-latest
