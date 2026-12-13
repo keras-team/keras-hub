@@ -1,11 +1,7 @@
 # Tensorflow with cuda support.
-# Held at 2.20.0: `tensorflow[and-cuda]==2.21.0` fails on the L4 GPU CI runner
-# with "No GPUs discovered" because its CUDA libraries do not load. Only this
-# file is affected: the other requirements files install `tensorflow-cpu`.
-# Bump it once a newer TF release detects the GPU on the runner.
-tensorflow[and-cuda]==2.20.0
+tensorflow[and-cuda]==2.22.0
 # `tensorflow-text` must match the TF minor version.
-tensorflow-text==2.20.1
+tensorflow-text==2.22.0
 
 # Torch cpu-only version.
 --extra-index-url https://download.pytorch.org/whl/cpu

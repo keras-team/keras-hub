@@ -1,6 +1,6 @@
 # Tensorflow cpu-only version.
-tensorflow-cpu==2.21.0
-tensorflow-text==2.21.1
+tensorflow-cpu==2.22.0
+tensorflow-text==2.22.0
 
 # Torch with cuda support.
 --extra-index-url https://download.pytorch.org/whl/cu126
