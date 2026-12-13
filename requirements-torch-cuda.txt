@@ -8,6 +8,6 @@ torch==2.14.1+cu126
 torchvision==0.29.1+cu126
 
 # Jax cpu-only version. Keep the same version as requirements.txt.
-jax[cpu]==0.12.0.1
+jax[cpu]==0.12.1
 
 -r requirements-common.txt

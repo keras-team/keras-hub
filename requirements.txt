@@ -10,10 +10,7 @@ torch==2.14.1
 torchvision==0.29.2
 
 # Jax.
-# Held one release back: `jax` 0.12.1 failed LiteRT export on torch with
-# `litert-torch` 0.10.0 ("failed to legalize operation 'vhlo.fma_v1'") and has
-# not been re-tested with `litert-torch` 0.11.1 yet.
-jax[cpu]==0.12.0.1
+jax[cpu]==0.12.1
 
 # LiteRT (for the model.export(format="litert") tests).
 ai-edge-litert==2.4.1
