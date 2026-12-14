@@ -255,6 +255,9 @@ from keras_hub.src.models.t5gemma2.t5gemma2_image_converter import (
 from keras_hub.src.models.tipsv2.tipsv2_image_converter import (
     TIPSv2ImageConverter as TIPSv2ImageConverter,
 )
+from keras_hub.src.models.unlimited_ocr.unlimited_ocr_image_converter import (
+    UnlimitedOCRImageConverter as UnlimitedOCRImageConverter,
+)
 from keras_hub.src.models.vgg.vgg_image_converter import (
     VGGImageConverter as VGGImageConverter,
 )
