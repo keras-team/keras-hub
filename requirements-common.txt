@@ -26,6 +26,7 @@ tensorflow-datasets==4.9.10
 safetensors==0.8.0
 pillow==13.0.0
 transformers==5.27.1
+diffusers==0.43.0
 # Transitive deps.
 numpy==2.4.6
 huggingface-hub==2.7.0
