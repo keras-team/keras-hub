@@ -136,6 +136,18 @@ class TransformersPresetLoaderTest(TestCase):
             ],
         )
 
+    def test_load_backbone_config_returning_none(self):
+        vit_config = self._tiny_vit_config()
+        preset_dir = self._write_preset(vit_config)
+        loader = TransformersPresetLoader(preset_dir, vit_config)
+        loader.converter = types.SimpleNamespace(
+            backbone_cls=convert_vit.backbone_cls,
+            convert_backbone_config=convert_vit.convert_backbone_config,
+            load_backbone_config=lambda preset, config: None,
+        )
+        backbone = loader.load_backbone(convert_vit.backbone_cls, False)
+        self.assertIsInstance(backbone, convert_vit.backbone_cls)
+
     def test_load_task_config_forwards_cls_by_arity(self):
         vit_config = self._tiny_vit_config()
         preset_dir = self._write_preset(vit_config)
