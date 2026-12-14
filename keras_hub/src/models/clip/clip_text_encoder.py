@@ -31,6 +31,9 @@ class CLIPTextEncoder(Backbone):
             keys `"sequence_output"` and `"intermediate_output"`.
         max_sequence_length: int. The maximum sequence length that this encoder
             can consume.
+        layer_norm_epsilon: float. The epsilon of the final layer
+            normalization. Defaults to `1e-6`. Checkpoints converted from
+            transformers' `CLIPTextModel` use its `layer_norm_eps`, `1e-5`.
         dtype: string or `keras.mixed_precision.DTypePolicy`. The dtype to use
             for the models computations and weights. Note that some
             computations, such as softmax and layer normalization will always
@@ -48,6 +51,7 @@ class CLIPTextEncoder(Backbone):
         intermediate_activation="quick_gelu",
         intermediate_output_index=None,
         max_sequence_length=77,
+        layer_norm_epsilon=1e-6,
         dtype=None,
         name=None,
         **kwargs,
@@ -82,7 +86,9 @@ class CLIPTextEncoder(Backbone):
             for i in range(num_layers)
         ]
         self.layer_norm = layers.LayerNormalization(
-            epsilon=1e-6, dtype=dtype, name=f"{prefix}layer_norm"
+            epsilon=layer_norm_epsilon,
+            dtype=dtype,
+            name=f"{prefix}layer_norm",
         )
 
         # === Functional Model ===
@@ -123,6 +129,7 @@ class CLIPTextEncoder(Backbone):
         self.intermediate_dim = intermediate_dim
         self.intermediate_activation = intermediate_activation
         self.intermediate_output_index = intermediate_output_index
+        self.layer_norm_epsilon = layer_norm_epsilon
 
     def get_config(self):
         config = super().get_config()
@@ -137,6 +144,7 @@ class CLIPTextEncoder(Backbone):
                 "intermediate_activation": self.intermediate_activation,
                 "intermediate_output_index": self.intermediate_output_index,
                 "max_sequence_length": self.max_sequence_length,
+                "layer_norm_epsilon": self.layer_norm_epsilon,
             }
         )
         return config

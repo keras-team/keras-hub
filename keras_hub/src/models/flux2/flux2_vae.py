@@ -2,37 +2,13 @@ import keras
 from keras import ops
 
 from keras_hub.src.models.backbone import Backbone
+from keras_hub.src.models.flux.flux_layers import patchify_latents
+from keras_hub.src.models.flux.flux_layers import unpatchify_latents
 from keras_hub.src.models.vae.vae_layers import (
     DiagonalGaussianDistributionSampler,
 )
 from keras_hub.src.models.vae.vae_layers import VAEDecoder
 from keras_hub.src.models.vae.vae_layers import VAEEncoder
-
-
-def patchify_latents(latents, patch_size=2):
-    """`(B, H, W, C) -> (B, H/p, W/p, C*p*p)` with 2D patches as channels.
-
-    The channel index is `c*p*p + dy*p + dx`. This is the channels-last
-    equivalent of `Flux2Pipeline._patchify_latents`
-    (`(B, C, H, W) -> (B, C*4, H/2, W/2)`). The channel order matters: the
-    VAE's BatchNorm statistics are stored per patchified channel.
-    """
-    shape = ops.shape(latents)
-    batch, height, width, channels = shape[0], shape[1], shape[2], shape[3]
-    p = patch_size
-    x = ops.reshape(latents, (batch, height // p, p, width // p, p, channels))
-    x = ops.transpose(x, (0, 1, 3, 5, 2, 4))
-    return ops.reshape(x, (batch, height // p, width // p, channels * p * p))
-
-
-def unpatchify_latents(latents, patch_size=2):
-    """Inverse of `patchify_latents`."""
-    shape = ops.shape(latents)
-    batch, height, width, channels = shape[0], shape[1], shape[2], shape[3]
-    p = patch_size
-    x = ops.reshape(latents, (batch, height, width, channels // (p * p), p, p))
-    x = ops.transpose(x, (0, 1, 4, 2, 5, 3))
-    return ops.reshape(x, (batch, height * p, width * p, channels // (p * p)))
 
 
 class Flux2LatentNormalization(keras.layers.Layer):

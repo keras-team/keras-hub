@@ -505,8 +505,8 @@ class ConvertFlux2PipelineTest(TestCase):
         )
 
         save_tiny_flux(preset_dir)
-        # `convert_flux` defines no `convert_tokenizer` hook.
-        with self.assertRaisesRegex(ValueError, "only load the backbone"):
+        # A transformer-only FLUX.1 repo has no tokenizers to build the task.
+        with self.assertRaisesRegex(ValueError, "no `tokenizer` component"):
             TextToImage.from_preset(preset_dir)
 
 

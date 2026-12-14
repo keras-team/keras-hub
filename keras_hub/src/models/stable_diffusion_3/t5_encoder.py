@@ -1,11 +1,36 @@
 import keras
 from keras.layers import ReversibleEmbedding
 
+from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.t5.t5_layer_norm import T5LayerNorm
 from keras_hub.src.models.t5.t5_transformer_layer import T5TransformerLayer
 
 
-class T5Encoder(keras.Model):
+class T5Encoder(Backbone):
+    """The encoder of a T5 model, as transformers' `T5EncoderModel`.
+
+    Used as the T5 text encoder of Stable Diffusion 3 and FLUX.1. The output
+    is the final, normalized hidden state of every token.
+
+    Args:
+        vocabulary_size: int. The size of the token vocabulary.
+        num_layers: int. The number of transformer layers.
+        num_heads: int. The number of attention heads.
+        hidden_dim: int. The hidden size of the transformer.
+        intermediate_dim: int. The hidden size of the feed-forward layers.
+        key_value_dim: optional int. The size of each attention head.
+            Defaults to `hidden_dim // num_heads`.
+        dropout: float. The dropout rate. Defaults to `0.1`.
+        activation: string or callable. The activation of the feed-forward
+            layers. Defaults to `"relu"`.
+        use_gated_activation: bool. Whether the feed-forward layers are
+            gated. Defaults to `True`.
+        layer_norm_epsilon: float. Defaults to `1e-6`.
+        tie_embedding_weights: bool. Defaults to `True`.
+        dtype: string or `keras.mixed_precision.DTypePolicy`. The dtype to use
+            for the model's computations and weights.
+    """
+
     def __init__(
         self,
         vocabulary_size,
@@ -93,6 +118,7 @@ class T5Encoder(keras.Model):
                 "padding_mask": encoder_padding_mask_input,
             },
             outputs=sequence_output,
+            dtype=dtype,
             **kwargs,
         )
 
@@ -108,15 +134,6 @@ class T5Encoder(keras.Model):
         self.use_gated_activation = use_gated_activation
         self.layer_norm_epsilon = layer_norm_epsilon
         self.tie_embedding_weights = tie_embedding_weights
-
-        if dtype is not None:
-            try:
-                self.dtype_policy = keras.dtype_policies.get(dtype)
-            # Before Keras 3.2, there is no `keras.dtype_policies.get`.
-            except AttributeError:
-                if isinstance(dtype, keras.DTypePolicy):
-                    dtype = dtype.name
-                self.dtype_policy = keras.DTypePolicy(dtype)
 
     def get_config(self):
         config = super().get_config()

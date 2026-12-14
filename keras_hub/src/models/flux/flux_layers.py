@@ -38,6 +38,98 @@ def standardize_latent_shape(latent_shape, input_channels):
     return latent_shape
 
 
+def patchify_latents(latents, patch_size=2):
+    """`(B, H, W, C) -> (B, H/p, W/p, C*p*p)` with 2D patches as channels.
+
+    The channel index is `c*p*p + dy*p + dx`. This is the channels-last
+    equivalent of `FluxPipeline._pack_latents` (FLUX.1, which also flattens
+    the grid into a sequence) and `Flux2Pipeline._patchify_latents`
+    (`(B, C, H, W) -> (B, C*4, H/2, W/2)`).
+    """
+    shape = ops.shape(latents)
+    batch, height, width, channels = shape[0], shape[1], shape[2], shape[3]
+    p = patch_size
+    x = ops.reshape(latents, (batch, height // p, p, width // p, p, channels))
+    x = ops.transpose(x, (0, 1, 3, 5, 2, 4))
+    return ops.reshape(x, (batch, height // p, width // p, channels * p * p))
+
+
+def unpatchify_latents(latents, patch_size=2):
+    """Inverse of `patchify_latents`."""
+    shape = ops.shape(latents)
+    batch, height, width, channels = shape[0], shape[1], shape[2], shape[3]
+    p = patch_size
+    x = ops.reshape(latents, (batch, height, width, channels // (p * p), p, p))
+    x = ops.transpose(x, (0, 1, 4, 2, 5, 3))
+    return ops.reshape(x, (batch, height * p, width * p, channels // (p * p)))
+
+
+def track_components(model, components):
+    """Make sure the weights of `components` are part of `model`'s.
+
+    The FLUX backbones attach their pipeline components (text encoders and
+    VAE) after `super().__init__()`, outside of the functional graph. Before
+    Keras 3.15, `Functional.__init__()` replaces `self._layers` with a new
+    list, so the tracker records layers set afterwards in a list that is no
+    longer `self._layers`, and their weights are not part of the model's.
+    Add the components explicitly.
+
+    Args:
+        model: The backbone the components are attached to.
+        components: A list of models, or `None` for missing components.
+    """
+    for component in components:
+        if component is not None and not any(
+            layer is component for layer in model._layers
+        ):
+            model._layers.append(component)
+
+
+def deserialize_components(config, keys):
+    """Deserialize the pipeline components of a FLUX backbone config.
+
+    `from_preset(..., dtype=...)` only sets the dtype of the backbone, so it
+    is passed on to the components. Without one (`dtype=None`, as
+    `from_preset()` passes by default), the backbone uses the default
+    policy, so the components do too. A quantized (`DTypePolicyMap`) dtype
+    is specific to each model, so it is neither passed on nor overridden.
+
+    Args:
+        config: The backbone config. It is not modified.
+        keys: The config keys of the components, e.g. `("vae",)`.
+
+    Returns:
+        A copy of `config` with each serialized component deserialized.
+    """
+    config = config.copy()
+    dtype = config.get("dtype")
+    if isinstance(dtype, dict):
+        dtype = keras.dtype_policies.get(dtype)
+    for key in keys:
+        component = config.get(key)
+        if not isinstance(component, dict):
+            continue
+        component = {**component, "config": dict(component["config"])}
+        component_dtype = component["config"].get("dtype")
+        is_policy_map = isinstance(
+            dtype, keras.dtype_policies.DTypePolicyMap
+        ) or (
+            isinstance(component_dtype, dict)
+            and "DTypePolicyMap" in component_dtype.get("class_name", "")
+        )
+        if not is_policy_map:
+            component_policy = (
+                keras.config.dtype_policy()
+                if dtype is None
+                else keras.dtype_policies.get(dtype)
+            )
+            component["config"]["dtype"] = keras.dtype_policies.serialize(
+                component_policy
+            )
+        config[key] = layers.deserialize(component)
+    return config
+
+
 class StripTextTokens(layers.Layer):
     """Drop the leading text tokens from a fused `[text, image]` sequence.
 

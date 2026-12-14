@@ -6,7 +6,9 @@ from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.flux.flux_layers import EmbedND
 from keras_hub.src.models.flux.flux_layers import StripTextTokens
+from keras_hub.src.models.flux.flux_layers import deserialize_components
 from keras_hub.src.models.flux.flux_layers import standardize_latent_shape
+from keras_hub.src.models.flux.flux_layers import track_components
 from keras_hub.src.models.flux.flux_maths import TimestepEmbedding
 from keras_hub.src.models.flux2.flux2_layers import Flux2DoubleStreamBlock
 from keras_hub.src.models.flux2.flux2_layers import Flux2LastLayer
@@ -381,15 +383,7 @@ class Flux2Backbone(Backbone):
         # backend: their weights are saved and loaded with the backbone.
         self.text_encoder = text_encoder
         self.vae = vae
-        # Before Keras 3.15, `Functional.__init__()` replaces `self._layers`
-        # with a new list, so the tracker records layers set afterwards in a
-        # list that is no longer `self._layers`, and their weights are not
-        # part of the backbone's. Add the components explicitly.
-        for component in (text_encoder, vae):
-            if component is not None and not any(
-                layer is component for layer in self._layers
-            ):
-                self._layers.append(component)
+        track_components(self, (text_encoder, vae))
 
     def get_config(self):
         config = super().get_config()
@@ -422,37 +416,7 @@ class Flux2Backbone(Backbone):
 
     @classmethod
     def from_config(cls, config):
-        config = config.copy()
-        dtype = config.get("dtype")
-        if isinstance(dtype, dict):
-            dtype = keras.dtype_policies.get(dtype)
-        for key in ("text_encoder", "vae"):
-            component = config.get(key)
-            if not isinstance(component, dict):
-                continue
-            # `from_preset(..., dtype=...)` only sets the dtype of the
-            # backbone, so pass it on to the components. Without one
-            # (`dtype=None`, as `from_preset()` passes by default), the
-            # backbone uses the default policy, so the components do too,
-            # as with `Flux2TextToImage.from_preset()`. A quantized
-            # (`DTypePolicyMap`) dtype is specific to each model, so it is
-            # neither passed on nor overridden.
-            component = {**component, "config": dict(component["config"])}
-            component_dtype = component["config"].get("dtype")
-            is_policy_map = isinstance(
-                dtype, keras.dtype_policies.DTypePolicyMap
-            ) or (
-                isinstance(component_dtype, dict)
-                and "DTypePolicyMap" in component_dtype.get("class_name", "")
-            )
-            if not is_policy_map:
-                component_policy = (
-                    keras.config.dtype_policy()
-                    if dtype is None
-                    else keras.dtype_policies.get(dtype)
-                )
-                component["config"]["dtype"] = keras.dtype_policies.serialize(
-                    component_policy
-                )
-            config[key] = layers.deserialize(component)
+        # `from_preset(..., dtype=...)` reaches the text encoder and the VAE,
+        # as with `Flux2TextToImage.from_preset()`.
+        config = deserialize_components(config, ("text_encoder", "vae"))
         return super().from_config(config)

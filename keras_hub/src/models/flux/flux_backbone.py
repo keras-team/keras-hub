@@ -1,4 +1,5 @@
 import keras
+from keras import layers
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.backbone import Backbone
@@ -8,8 +9,19 @@ from keras_hub.src.models.flux.flux_layers import LastLayer
 from keras_hub.src.models.flux.flux_layers import MLPEmbedder
 from keras_hub.src.models.flux.flux_layers import SingleStreamBlock
 from keras_hub.src.models.flux.flux_layers import StripTextTokens
+from keras_hub.src.models.flux.flux_layers import deserialize_components
 from keras_hub.src.models.flux.flux_layers import standardize_latent_shape
+from keras_hub.src.models.flux.flux_layers import track_components
 from keras_hub.src.models.flux.flux_maths import TimestepEmbedding
+
+
+def vae_downsampling_factor(vae):
+    """The image size divided by the transformer's latent grid size.
+
+    Every VAE stage but the last halves the resolution, and `FluxBackbone`
+    takes the latents packed into 2x2 patches: `16` for FLUX.1.
+    """
+    return 2 ** (len(vae.decoder_num_filters) - 1) * 2
 
 
 @keras_hub_export("keras_hub.models.FluxBackbone")
@@ -22,6 +34,13 @@ class FluxBackbone(Backbone):
     single-stream blocks combine these streams. Ported from:
     https://github.com/black-forest-labs/flux
 
+    The functional graph of this backbone is the transformer only. As for
+    `keras_hub.models.StableDiffusion3Backbone`, the other models of the
+    FLUX.1 pipeline, the CLIP-L text encoder (`clip_l`), the T5-XXL text
+    encoder (`t5`) and the `vae`, are attached to the backbone, so their
+    weights are saved, sharded and loaded with it, and
+    `from_preset(..., dtype=...)` reaches them. They are optional, and used
+    by `keras_hub.models.FluxTextToImage`; the sampler lives there.
 
     Args:
         input_channels: int. The number of input channels.
@@ -48,6 +67,27 @@ class FluxBackbone(Backbone):
             the batch axis. Defaults to `(None, 3)`.
         y_shape: tuple. The shape of the `y` input, excluding the batch axis.
             Defaults to `(768,)`.
+        image_shape: tuple. The `(height, width, 3)` shape of the images
+            that `keras_hub.models.FluxTextToImage` generates with this
+            backbone. The transformer itself accepts any number of latent
+            tokens; as for Stable Diffusion 3, this is the generated image
+            size, which `from_preset(..., image_shape=...)` overrides.
+            Defaults to `(1024, 1024, 3)`.
+        clip_l: optional `keras_hub.models.CLIPTextEncoder`. The CLIP-L text
+            encoder whose pooled output is the `y` input. Its `hidden_dim`
+            must equal `y_shape[-1]`. Required by
+            `keras_hub.models.FluxTextToImage`. Defaults to `None`.
+        t5: optional T5 encoder (`keras_hub.src.models.stable_diffusion_3.
+            t5_encoder.T5Encoder`). The T5-XXL text encoder whose hidden
+            states are the `text` input. Its `hidden_dim` must equal
+            `text_shape[-1]`. Required by `keras_hub.models.FluxTextToImage`.
+            Defaults to `None`.
+        vae: optional `keras_hub.models.VAEBackbone`. The autoencoder between
+            pixel space and the latent space. Its latent channels times `4`
+            (2x2 packing) must equal `input_channels`, and the height and
+            width of `image_shape` must be divisible by its downsampling
+            factor times 2. Required by `keras_hub.models.FluxTextToImage`.
+            Defaults to `None`.
         dtype: string or `keras.mixed_precision.DTypePolicy`. The dtype to use
             for the model's computations and weights.
 
@@ -67,7 +107,18 @@ class FluxBackbone(Backbone):
             in guidance-embedded models.
     Raises:
         ValueError: If `hidden_size` is not divisible by `num_heads`, or if
-            `sum(axes_dim)` is not equal to the positional embedding dimension.
+            `sum(axes_dim)` is not equal to the positional embedding
+            dimension, or if a pipeline component does not fit the
+            transformer.
+
+    Example:
+    ```python
+    # Load the pretrained FLUX.1 [schnell] backbone, with its text encoders
+    # and VAE, from the diffusers repo (gated: accept the license first).
+    backbone = keras_hub.models.FluxBackbone.from_preset(
+        "hf://black-forest-labs/FLUX.1-schnell"
+    )
+    ```
     """
 
     def __init__(
@@ -89,10 +140,44 @@ class FluxBackbone(Backbone):
         image_ids_shape=(None, 3),
         text_ids_shape=(None, 3),
         y_shape=(768,),
+        image_shape=(1024, 1024, 3),
+        clip_l=None,
+        t5=None,
+        vae=None,
         dtype=None,
         **kwargs,
     ):
         latent_shape = standardize_latent_shape(latent_shape, input_channels)
+        image_shape = tuple(image_shape)
+        if clip_l is not None and clip_l.hidden_dim != y_shape[-1]:
+            raise ValueError(
+                f"The backbone expects a pooled text vector of size "
+                f"{y_shape[-1]} (`y_shape[-1]`), but `clip_l` has "
+                f"`hidden_dim={clip_l.hidden_dim}`."
+            )
+        if t5 is not None and t5.hidden_dim != text_shape[-1]:
+            raise ValueError(
+                f"The backbone expects {text_shape[-1]} text features "
+                f"(`text_shape[-1]`), but `t5` has "
+                f"`hidden_dim={t5.hidden_dim}`."
+            )
+        if vae is not None:
+            # The VAE encoder predicts a mean and a log variance per channel.
+            vae_channels = vae.sample_channels // 2 * 4
+            if vae_channels != input_channels:
+                raise ValueError(
+                    f"The backbone expects {input_channels} latent channels, "
+                    f"but the VAE produces {vae_channels} once packed into "
+                    f"2x2 patches (`sample_channels // 2 * 4` = "
+                    f"{vae.sample_channels} // 2 * 4)."
+                )
+            factor = vae_downsampling_factor(vae)
+            if image_shape[0] % factor != 0 or image_shape[1] % factor != 0:
+                raise ValueError(
+                    "The height and width of `image_shape` must be divisible "
+                    f"by the VAE downsampling factor times the patch size, "
+                    f"{factor}. Received: image_shape={image_shape}"
+                )
 
         # === Layers ===
         self.positional_embedder = EmbedND(
@@ -233,8 +318,19 @@ class FluxBackbone(Backbone):
         self.axes_dim = axes_dim
         self.theta = theta
         self.use_bias = use_bias
+        self.image_shape = image_shape
+        # Not part of the functional graph, which is the transformer only.
+        # Set after `super().__init__()` so that they are tracked on every
+        # backend: their weights are saved and loaded with the backbone.
+        self.clip_l = clip_l
+        self.t5 = t5
+        self.vae = vae
+        track_components(self, (clip_l, t5, vae))
 
     def get_config(self):
+        def serialize(component):
+            return None if component is None else layers.serialize(component)
+
         config = super().get_config()
         config.update(
             {
@@ -253,26 +349,17 @@ class FluxBackbone(Backbone):
                 "image_ids_shape": self.image_ids_shape,
                 "text_ids_shape": self.text_ids_shape,
                 "y_shape": self.y_shape,
+                "image_shape": self.image_shape,
+                "clip_l": serialize(self.clip_l),
+                "t5": serialize(self.t5),
+                "vae": serialize(self.vae),
             }
         )
         return config
 
-    def encode_text_step(self, token_ids, negative_token_ids):
-        raise NotImplementedError("Not implemented yet")
-
-        def encode(token_ids):
-            raise NotImplementedError("Not implemented yet")
-
-    def encode_image_step(self, images):
-        raise NotImplementedError("Not implemented yet")
-
-    def add_noise_step(self, latents, noises, step, num_steps):
-        raise NotImplementedError("Not implemented yet")
-
-    def denoise_step(
-        self,
-    ):
-        raise NotImplementedError("Not implemented yet")
-
-    def decode_step(self, latents):
-        raise NotImplementedError("Not implemented yet")
+    @classmethod
+    def from_config(cls, config):
+        # `from_preset(..., dtype=...)` reaches the text encoders and the
+        # VAE, as with `FluxTextToImage.from_preset()`.
+        config = deserialize_components(config, ("clip_l", "t5", "vae"))
+        return super().from_config(config)
