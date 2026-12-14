@@ -1,3 +1,8 @@
+import os
+from unittest import mock
+
+import keras
+import numpy as np
 import pytest
 
 from keras_hub.src.models.bart.bart_seq_2_seq_lm_preprocessor import (
@@ -5,7 +10,9 @@ from keras_hub.src.models.bart.bart_seq_2_seq_lm_preprocessor import (
 )
 from keras_hub.src.models.bert.bert_tokenizer import BertTokenizer
 from keras_hub.src.models.seq_2_seq_lm_preprocessor import Seq2SeqLMPreprocessor
+from keras_hub.src.models.t5.t5_tokenizer import T5Tokenizer
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class TestSeq2SeqLMPreprocessor(TestCase):
@@ -42,3 +49,151 @@ class TestSeq2SeqLMPreprocessor(TestCase):
         with self.assertRaises(ValueError):
             # No loading on a non-keras model.
             BartSeq2SeqLMPreprocessor.from_preset("hf://spacy/en_core_web_sm")
+
+    INPUT_1D = {
+        "decoder_token_ids": [0, 4, 6, 8, 10, 1, 0, 0],
+        "decoder_padding_mask": [1, 1, 1, 1, 1, 1, 0, 0],
+    }
+    EXPECTED_1D = "the earth is round"
+    INPUT_2D = {
+        "decoder_token_ids": [
+            [0, 4, 6, 8, 10, 1, 0, 0],
+            [0, 4, 6, 0, 0, 0, 0, 0],
+        ],
+        "decoder_padding_mask": [
+            [1, 1, 1, 1, 1, 1, 0, 0],
+            [1, 1, 1, 0, 0, 0, 0, 0],
+        ],
+    }
+    EXPECTED_2D = ["the earth is round", "the earth"]
+
+    def _make_preprocessor(self, **kwargs):
+        tokenizer = T5Tokenizer(
+            proto=os.path.join(self.get_test_data_dir(), "t5_test_vocab.spm")
+        )
+        return Seq2SeqLMPreprocessor(
+            tokenizer=tokenizer,
+            encoder_sequence_length=8,
+            decoder_sequence_length=8,
+            **kwargs,
+        )
+
+    def test_generate_postprocess_python_inputs(self):
+        preprocessor = self._make_preprocessor()
+        # 1-D Python list.
+        out_1d = preprocessor.generate_postprocess(self.INPUT_1D)
+        self.assertEqual(out_1d, self.EXPECTED_1D)
+        self.assertIsInstance(out_1d, str)
+
+        # 2-D batched int64 NumPy mask.
+        out_np = preprocessor.generate_postprocess(
+            {
+                "decoder_token_ids": np.array(
+                    self.INPUT_2D["decoder_token_ids"], dtype="int32"
+                ),
+                "decoder_padding_mask": np.array(
+                    self.INPUT_2D["decoder_padding_mask"], dtype="int64"
+                ),
+            }
+        )
+        self.assertEqual(out_np, self.EXPECTED_2D)
+
+        # 2-D backend tensors (matching `generate()` output).
+        out_tensor = preprocessor.generate_postprocess(
+            {
+                "decoder_token_ids": keras.ops.array(
+                    self.INPUT_2D["decoder_token_ids"], dtype="int32"
+                ),
+                "decoder_padding_mask": keras.ops.array(
+                    self.INPUT_2D["decoder_padding_mask"], dtype="bool"
+                ),
+            }
+        )
+        self.assertEqual(out_tensor, self.EXPECTED_2D)
+
+        # Fully padded 1-D and 2-D rows.
+        self.assertEqual(
+            preprocessor.generate_postprocess(
+                {
+                    "decoder_token_ids": [0, 0, 0],
+                    "decoder_padding_mask": [0, 0, 0],
+                }
+            ),
+            "",
+        )
+        self.assertEqual(
+            preprocessor.generate_postprocess(
+                {
+                    "decoder_token_ids": [[0, 0], [0, 0]],
+                    "decoder_padding_mask": [[0, 0], [0, 0]],
+                }
+            ),
+            ["", ""],
+        )
+
+    def test_generate_postprocess_routes_to_python_by_default(self):
+        preprocessor = self._make_preprocessor()
+        with mock.patch.object(
+            preprocessor,
+            "_generate_postprocess_tf",
+            side_effect=AssertionError("TF path must not run"),
+        ):
+            self.assertEqual(
+                preprocessor.generate_postprocess(self.INPUT_1D),
+                self.EXPECTED_1D,
+            )
+            self.assertEqual(
+                preprocessor.generate_postprocess(self.INPUT_2D),
+                self.EXPECTED_2D,
+            )
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_routes_to_tf_when_python_disabled(self):
+        preprocessor = self._make_preprocessor(_allow_python_workflow=False)
+        with mock.patch.object(
+            preprocessor,
+            "_generate_postprocess_python",
+            side_effect=AssertionError("Python path must not run"),
+        ):
+            self.assertEqual(
+                preprocessor.generate_postprocess(self.INPUT_1D),
+                self.EXPECTED_1D,
+            )
+            self.assertEqual(
+                preprocessor.generate_postprocess(self.INPUT_2D),
+                self.EXPECTED_2D,
+            )
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_routes_to_tf_inside_tf_function(self):
+        preprocessor = self._make_preprocessor()
+        batched = {
+            "decoder_token_ids": np.array(
+                self.INPUT_2D["decoder_token_ids"], dtype="int32"
+            ),
+            "decoder_padding_mask": np.array(
+                self.INPUT_2D["decoder_padding_mask"], dtype="bool"
+            ),
+        }
+        with mock.patch.object(
+            preprocessor,
+            "_generate_postprocess_python",
+            side_effect=AssertionError("Python path must not run"),
+        ):
+
+            @tf.function
+            def postprocess_fn(x):
+                return preprocessor.generate_postprocess(x)
+
+            fn_out = [
+                s.decode("utf-8") for s in postprocess_fn(batched).numpy()
+            ]
+            self.assertEqual(fn_out, self.EXPECTED_2D)
+
+            ds = (
+                tf.data.Dataset.from_tensor_slices(batched)
+                .batch(2)
+                .map(preprocessor.generate_postprocess)
+            )
+            ds_out = [s.decode("utf-8") for s in next(iter(ds)).numpy()]
+            self.assertEqual(ds_out, self.EXPECTED_2D)
