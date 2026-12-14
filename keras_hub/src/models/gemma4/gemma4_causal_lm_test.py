@@ -201,6 +201,11 @@ class Gemma4CausalLMTest(TestCase, parameterized.TestCase):
         self.assertNotIn("final_logit_cap", causal_lm.get_config())
         self.assertEqual(backbone.get_config()["final_logit_soft_cap"], cap)
 
+        # Scale embeddings so raw logits reliably exceed `cap`, keeping the
+        # single-cap vs double-cap separation well above 0.1 across all seeds.
+        backbone.token_embedding.embeddings.assign(
+            backbone.token_embedding.embeddings * 2.0
+        )
         embeddings = ops.convert_to_numpy(backbone.token_embedding.embeddings)
 
         def capped_once(hidden_states):

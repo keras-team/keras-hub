@@ -13,6 +13,26 @@ jobs:
     uses: ./.github/workflows/cpu_tests.yml # zizmor: ignore[self-repository]
     with:
       timeout: 240
+  cpu_nightly_tests:
+    uses: ./.github/workflows/cpu_tests.yml # zizmor: ignore[self-repository]
+    with:
+      timeout: 240
+      configs: >-
+        [
+          {"backend": "torch", "version": "keras-nightly"},
+          {"backend": "tensorflow", "version": "keras-nightly"}
+        ]
+  tf_free_tests:
+    uses: ./.github/workflows/tf_free_tests.yml # zizmor: ignore[self-repository]
+    with:
+      timeout: 240
+  gpu_nightly_tests:
+    uses: ./.github/workflows/gpu_tests.yml # zizmor: ignore[self-repository]
+    with:
+      keras_version: keras-nightly
+    secrets:
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
   nightly:
     name: Build Wheel file and upload
     needs: [cpu_tests]

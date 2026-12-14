@@ -80,6 +80,69 @@ class BytePairTokenizerTest(TestCase):
         ]
         self.assertAllEqual(call_output, expected)
 
+    def test_string_output_padding(self):
+        vocab = {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġab": 4}
+        merges = ["a b", "Ġ ab"]
+        data = ["ab", "ab ab"]
+        tokenizer = BytePairTokenizer(
+            vocabulary=vocab,
+            merges=merges,
+            dtype="string",
+            sequence_length=4,
+            _allow_python_workflow=self._allow_python_workflow,
+        )
+        expected = [["ab", "", "", ""], ["ab", "Ġab", "", ""]]
+        self.assertAllEqual(tokenizer(data), expected)
+        self.assertAllEqual(tokenizer("ab"), expected[0])
+        if tf is not None:
+            dataset = tf.data.Dataset.from_tensor_slices(data).batch(2)
+            self.assertAllEqual(next(iter(dataset.map(tokenizer))), expected)
+
+    def test_int_output_empty_batch_with_sequence_length(self):
+        tokenizer = BytePairTokenizer(
+            vocabulary={"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġab": 4},
+            merges=["a b", "Ġ ab"],
+            sequence_length=4,
+            _allow_python_workflow=True,
+        )
+        python_output = tokenizer([])
+        self.assertEqual(tuple(python_output.shape), (0, 4))
+        if tf is not None:
+            tf_output = tf.function(tokenizer)(tf.constant([], dtype=tf.string))
+            self.assertEqual(tuple(tf_output.shape), tuple(python_output.shape))
+
+    def _check_padding_with_pad_token(self, dtype, expected):
+        class PadTokenizer(BytePairTokenizer):
+            def __init__(self, **kwargs):
+                self._add_special_token("<pad>", "pad_token")
+                super().__init__(**kwargs)
+
+        tokenizer = PadTokenizer(
+            vocabulary={"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġab": 4, "<pad>": 5},
+            merges=["a b", "Ġ ab"],
+            dtype=dtype,
+            sequence_length=4,
+            _allow_python_workflow=self._allow_python_workflow,
+        )
+        data = ["ab", "ab ab"]
+        self.assertAllEqual(tokenizer(data), expected)
+        self.assertAllEqual(tokenizer("ab"), expected[0])
+        if tf is not None:
+            dataset = tf.data.Dataset.from_tensor_slices(data).batch(2)
+            self.assertAllEqual(next(iter(dataset.map(tokenizer))), expected)
+
+    def test_int_output_padding_uses_pad_token_id(self):
+        self._check_padding_with_pad_token(
+            "int32", [[3, 5, 5, 5], [3, 4, 5, 5]]
+        )
+
+    def test_string_output_padding_uses_pad_token(self):
+        pad = "<pad>"
+        self._check_padding_with_pad_token(
+            "string",
+            [["ab", pad, pad, pad], ["ab", "Ġab", pad, pad]],
+        )
+
     def test_tokenize_with_special_tokens(self):
         vocab = {"sp": 0, "s": 1, "p": 2}
         merges = ["s p"]
@@ -100,6 +163,40 @@ class BytePairTokenizerTest(TestCase):
         )
         output = tokenizer("sp")
         self.assertAllEqual(output, [0])
+
+    def test_tokenize_with_many_unsplittable_tokens(self):
+        # From the eleventh token on, the internal alternates share prefixes
+        # (e.g. "ĴB" and "ĴBA"), which must not corrupt each other.
+        special_tokens = [f"<|t{i}|>" for i in range(100)]
+        vocab = {"a": 0, "b": 1, "Ġ": 2, "Ġa": 3}
+        vocab.update({token: 4 + i for i, token in enumerate(special_tokens)})
+        tokenizer = BytePairTokenizer(
+            vocabulary=vocab,
+            merges=["Ġ a"],
+            unsplittable_tokens=special_tokens,
+            _allow_python_workflow=self._allow_python_workflow,
+        )
+        inputs = ["<|t1|><|t10|>a", " a<|t99|>b<|t12|>", "<|t0|>"]
+        expected = [[5, 14, 0], [3, 103, 1, 16], [4]]
+        self.assertAllEqual(tokenizer(inputs), expected)
+
+    @pytest.mark.requires_tf
+    def test_tokenize_with_many_unsplittable_tokens_tf_data(self):
+        # Tracing under `tf.data` stays fast with many unsplittable tokens.
+        special_tokens = [f"<|t{i}|>" for i in range(100)]
+        vocab = {"a": 0, "b": 1, "Ġ": 2, "Ġa": 3}
+        vocab.update({token: 4 + i for i, token in enumerate(special_tokens)})
+        tokenizer = BytePairTokenizer(
+            vocabulary=vocab,
+            merges=["Ġ a"],
+            unsplittable_tokens=special_tokens,
+            _allow_python_workflow=self._allow_python_workflow,
+        )
+        inputs = ["<|t1|><|t10|>a", " a<|t99|>b<|t12|>", "<|t0|>"]
+        expected = [[5, 14, 0], [3, 103, 1, 16], [4]]
+        ds = tf.data.Dataset.from_tensor_slices(inputs).batch(3)
+        output = ds.map(tokenizer).get_single_element()
+        self.assertAllEqual(output, expected)
 
     def test_tokenize_with_more_than_ten_special_tokens(self):
         # The TensorFlow placeholders are `ĴA`, `ĴB`, ..., `ĴBA`, so from the

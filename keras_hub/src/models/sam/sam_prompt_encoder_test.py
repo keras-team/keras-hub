@@ -1,11 +1,14 @@
 import itertools
+from unittest import mock
 
+import keras
 import numpy as np
 from absl.testing import parameterized
 from keras import ops
 
 from keras_hub.src.models.sam.sam_prompt_encoder import SAMPromptEncoder
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
 class SAMPromptEncoderTest(TestCase):
@@ -135,3 +138,77 @@ class SAMPromptEncoderTest(TestCase):
                 (self.batch_size, 8, 8, 32),
             )
             self.assertAllClose(dense_embeddings, no_mask_embed)
+
+    def test_mask_cond_dispatch(self):
+        prompts = self.get_prompts()
+        zero_masks = ops.zeros((self.batch_size, 0, 32, 32, 1), dtype="float32")
+        no_cond = AssertionError("static masks should skip ops.cond")
+
+        with mock.patch.object(ops, "cond", side_effect=no_cond):
+            out_none = self.prompt_encoder(
+                points=prompts["points"], labels=prompts["labels"]
+            )
+            out_zero = self.prompt_encoder(
+                points=prompts["points"],
+                labels=prompts["labels"],
+                boxes=prompts["boxes"],
+                masks=zero_masks,
+            )
+            out_one = self.prompt_encoder(**prompts)
+
+        no_mask_embed = ops.broadcast_to(
+            self.prompt_encoder.no_mask_embed(ops.arange(1, dtype="int32")),
+            (self.batch_size, 8, 8, 32),
+        )
+        self.assertAllClose(out_none["prompt_dense_embeddings"], no_mask_embed)
+        self.assertAllClose(out_zero["prompt_dense_embeddings"], no_mask_embed)
+        self.assertEqual(
+            out_one["prompt_dense_embeddings"].shape,
+            (self.batch_size, 8, 8, 32),
+        )
+
+        if keras.config.backend() == "tensorflow" and tf is not None:
+            tf_cond_calls = []
+            real_cond = ops.cond
+
+            def tracking_cond(*args, **kwargs):
+                tf_cond_calls.append(True)
+                return real_cond(*args, **kwargs)
+
+            @tf.function(
+                input_signature=[
+                    tf.TensorSpec((self.batch_size, 10, 2), dtype=tf.float32),
+                    tf.TensorSpec((self.batch_size, 10), dtype=tf.int32),
+                    tf.TensorSpec((self.batch_size, 1, 2, 2), dtype=tf.float32),
+                    tf.TensorSpec(
+                        (self.batch_size, None, 32, 32, 1), dtype=tf.float32
+                    ),
+                ]
+            )
+            def traced(points, labels, boxes, masks):
+                return self.prompt_encoder(
+                    points=points, labels=labels, boxes=boxes, masks=masks
+                )
+
+            with mock.patch.object(ops, "cond", tracking_cond):
+                dyn_zero = traced(
+                    prompts["points"],
+                    prompts["labels"],
+                    prompts["boxes"],
+                    zero_masks,
+                )
+                dyn_one = traced(
+                    prompts["points"],
+                    prompts["labels"],
+                    prompts["boxes"],
+                    prompts["masks"],
+                )
+            self.assertEqual(len(tf_cond_calls), 1)
+            self.assertAllClose(
+                dyn_zero["prompt_dense_embeddings"],
+                out_zero["prompt_dense_embeddings"],
+            )
+            self.assertAllClose(
+                dyn_one["prompt_dense_embeddings"],
+                out_one["prompt_dense_embeddings"],
+            )
