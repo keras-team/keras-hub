@@ -67,6 +67,19 @@ class BleuTest(TestCase):
         # Matches `sacrebleu.corpus_bleu(..., smooth_method="none")`.
         self.assertAlmostEqual(bleu_val, 0.797, delta=1e-3)
 
+    def test_closest_reference_length_tie(self):
+        bleu = Bleu()
+        # The references have 7 and 9 tokens, both one away from the
+        # 8-token translation. The tie goes to the shorter reference.
+        y_true = [
+            ["the cat sat on the red mat", "the cat sat on the red mat today ."]
+        ]
+        y_pred = "the cat sat on the red mat ."
+
+        bleu_val = bleu(y_true, y_pred)
+        # Matches `sacrebleu.corpus_bleu(..., smooth_method="none")`.
+        self.assertAlmostEqual(bleu_val, 0.869, delta=1e-3)
+
     def test_custom_tokenizer(self):
         byte_tokenizer = ByteTokenizer()
         bleu = Bleu(tokenizer=byte_tokenizer)
