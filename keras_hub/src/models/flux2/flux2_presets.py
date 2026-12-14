@@ -15,6 +15,6 @@ presets = {
                 "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B"
             ),
         },
-        "kaggle_handle": "kaggle://keras/flux2/keras/flux2_klein_4b",
+        "kaggle_handle": "kaggle://keras/flux2/keras/flux2_klein_4b/1",
     },
 }

@@ -14,6 +14,6 @@ presets = {
             "path": "flux",
             "model_card": "https://huggingface.co/black-forest-labs/FLUX.1-schnell",
         },
-        "kaggle_handle": "kaggle://keras/flux/keras/flux1_schnell",
+        "kaggle_handle": "kaggle://keras/flux/keras/flux1_schnell/1",
     },
 }
