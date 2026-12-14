@@ -70,7 +70,6 @@ class BartSeq2SeqLMPreprocessorTest(TestCase):
             },
         )
 
-    @pytest.mark.requires_tf
     def test_generate_postprocess(self):
         preprocessor = BartSeq2SeqLMPreprocessor(**self.init_kwargs)
         input_data = {

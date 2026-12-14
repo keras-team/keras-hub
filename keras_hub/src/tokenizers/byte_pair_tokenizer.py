@@ -112,6 +112,13 @@ def remove_strings_from_inputs(tensor, string_to_remove):
     return result
 
 
+def _merge_to_rank_2(tensor):
+    """Merge the inner ragged dimensions into one, giving `(batch, None)`."""
+    while tensor.shape.rank > 2:
+        tensor = tensor.merge_dims(1, 2)
+    return tensor
+
+
 def split_strings_for_bpe(
     inputs, unsplittable_tokens=None, split_pattern_1=SPLIT_PATTERN_1
 ):
@@ -128,25 +135,33 @@ def split_strings_for_bpe(
     )
     if unsplittable_tokens:
         alts = create_alts_for_unsplittable_tokens(unsplittable_tokens)
+        # Split out every unsplittable token in one pass. Splitting once per
+        # token adds a ragged dimension each time, and graph tracing (e.g.
+        # under `tf.data.Dataset.map`) then slows down superlinearly with the
+        # number of unsplittable tokens.
+        pattern = "|".join(re.escape(token) for token in unsplittable_tokens)
+        # The inputs are rank 1, so this gives `(batch, None)`.
+        inputs = tf_text.regex_split(inputs, pattern, pattern)
+        # After the split, each unsplittable token is a whole element, so
+        # match whole elements only.
         for token, alt in zip(unsplittable_tokens, alts):
-            escaped_token = re.escape(token)
-            inputs = tf_text.regex_split(inputs, escaped_token, escaped_token)
-            inputs = tf.strings.regex_replace(inputs, escaped_token, alt)
+            inputs = tf.strings.regex_replace(
+                inputs, f"^{re.escape(token)}$", alt
+            )
     raw_tokens = tf_text.regex_split(inputs, split_pattern_1, split_pattern_1)
     # Second pass splits out the last whilespace char or "६".
     raw_tokens = tf_text.regex_split(
         raw_tokens, SPLIT_PATTERN_2, SPLIT_PATTERN_2
     )
     if unsplittable_tokens:
-        # Replace special tokens alternate with originals. Restore longer
-        # alts first; `ĴB` is a prefix of `ĴBA`.
-        for token, alt in reversed(list(zip(unsplittable_tokens, alts))):
-            escaped_alt = re.escape(alt)
+        # Replace special tokens alternate with originals. Match whole
+        # elements only: an alternate such as "ĴB" is a prefix of "ĴBA", so
+        # an unanchored match would corrupt tokens from the eleventh on.
+        for token, alt in zip(unsplittable_tokens, alts):
             raw_tokens = tf.strings.regex_replace(
-                raw_tokens, escaped_alt, token
+                raw_tokens, f"^{re.escape(alt)}$", token
             )
-    while raw_tokens.shape.rank > 2:
-        raw_tokens = raw_tokens.merge_dims(1, 2)
+    raw_tokens = _merge_to_rank_2(raw_tokens)
     return remove_strings_from_inputs(raw_tokens, "६")
 
 
@@ -695,6 +710,16 @@ class BytePairTokenizer(tokenizer.Tokenizer):
     def _split_strings_tf(self, inputs):
         return split_strings_for_bpe(inputs, self.unsplittable_tokens)
 
+    def _get_pad_value(self):
+        """The value that pads the output up to `sequence_length`.
+
+        The value is the registered pad token, or `0` and `""` if the
+        tokenizer has none.
+        """
+        if is_int_dtype(self.compute_dtype):
+            return getattr(self, "pad_token_id", 0)
+        return getattr(self, "pad_token", None) or ""
+
     @preprocessing_function
     def _tokenize_tf(self, inputs):
         self._maybe_initialized_tf()
@@ -748,7 +773,9 @@ class BytePairTokenizer(tokenizer.Tokenizer):
         if self.sequence_length:
             output_shape = tokens.shape.as_list()
             output_shape[-1] = self.sequence_length
-            tokens = tokens.to_tensor(shape=output_shape)
+            tokens = tokens.to_tensor(
+                shape=output_shape, default_value=self._get_pad_value()
+            )
 
         # Convert to a dense output if input in scalar
         if unbatched:
@@ -799,17 +826,18 @@ class BytePairTokenizer(tokenizer.Tokenizer):
                 tokens[: self.sequence_length] for tokens in batched_tokens
             ]
             # Pad sequences to `sequence_length`.
-            pad_token_id = getattr(self, "pad_token_id", 0)
+            pad_value = self._get_pad_value()
             batched_tokens = [
-                tokens + [pad_token_id] * (self.sequence_length - len(tokens))
+                tokens + [pad_value] * (self.sequence_length - len(tokens))
                 for tokens in batched_tokens
             ]
             if is_int_dtype(self.compute_dtype):
                 # Dense int outputs are arrays, so that direct calls return
                 # backend tensors and Grain pipelines return NumPy.
+                # The reshape gives an empty batch the TF path shape.
                 batched_tokens = np.array(
                     batched_tokens, dtype=self.compute_dtype
-                )
+                ).reshape(-1, self.sequence_length)
 
         if not batched:
             batched_tokens = batched_tokens[0]
