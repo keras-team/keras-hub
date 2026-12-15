@@ -2,8 +2,7 @@
 
 Usage:
     python tools/checkpoint_conversion/convert_cellgemma_checkpoints.py \
-        --preset cellgemma_e4b \
-        --save_dtype bfloat16
+        --preset cellgemma_e4b 
 """
 
 import gc
@@ -131,7 +130,10 @@ def _precompute_hf_outputs(hf_preset, prompt):
 
     with torch.no_grad():
         hf_logits = hf_model(input_ids=input_ids, use_cache=False).logits
-    hf_logits = hf_logits[0].cpu().numpy()
+    # Keep the float64 reference as float32: a full float64 copy is ~9 GB for
+    # the ~4K-token prompt, and the cast error (~1e-6 for soft-capped logits)
+    # is far below the 1e-3 tolerance.
+    hf_logits = hf_logits[0].to(torch.float32).cpu().numpy()
 
     hf_generated_text = None
     if not FLAGS.skip_generate:
@@ -176,7 +178,12 @@ def _test_token_ids(preprocessor, prompt, hf_token_ids):
     return kh_inputs
 
 
-def _test_numerics(backbone, kh_inputs, hf_logits):
+def _test_numerics(backbone, kh_inputs, hf_logits, chunk_size=256):
+    """Assert logits match HF within atol=1e-3, a chunk of positions at a time.
+
+    Full logits are `seq_len x 282240` (~4.7 GB in float32), so they are
+    projected and compared per chunk to keep only one chunk in memory.
+    """
     with torch.no_grad():
         # `generate_preprocess` returns only `token_ids` and `padding_mask`
         # for text-only models; use sequential positions like HF does.
@@ -188,13 +195,38 @@ def _test_numerics(backbone, kh_inputs, hf_logits):
                 "position_ids": ops.arange(seq_len, dtype="int32")[None, :],
             }
         )
-        kh_logits = ops.convert_to_numpy(
-            backbone.token_embedding(hidden, reverse=True)
-        )[0].astype(np.float64)
-    # `assert_allclose` fails on NaN, unlike a hand-rolled `diff > atol`.
-    np.testing.assert_allclose(kh_logits, hf_logits, atol=1e-3)
-    max_diff = float(np.max(np.abs(kh_logits - hf_logits)))
-    print(f"✓ Logits within atol=1e-3 (max abs diff {max_diff:.2e}).")
+        max_diff = 0.0
+        sum_diff = 0.0
+        first_failure = None
+        for start in range(0, seq_len, chunk_size):
+            end = min(start + chunk_size, seq_len)
+            kh_chunk = ops.convert_to_numpy(
+                backbone.token_embedding(hidden[:, start:end], reverse=True)
+            )[0].astype(np.float32)
+            hf_chunk = hf_logits[start:end]
+            abs_diff = np.abs(kh_chunk - hf_chunk)
+            # `np.maximum` propagates NaN, so NaN logits show up as `nan`.
+            max_diff = float(np.maximum(max_diff, abs_diff.max()))
+            sum_diff += float(abs_diff.sum(dtype=np.float64))
+            # Same criterion as `assert_allclose(..., atol=1e-3)`; NaN fails.
+            if first_failure is None and not np.allclose(
+                kh_chunk, hf_chunk, rtol=1e-7, atol=1e-3
+            ):
+                first_failure = (start, end, kh_chunk, hf_chunk)
+            del kh_chunk, abs_diff
+    mean_diff = sum_diff / hf_logits.size
+    print(
+        f"  Logits max abs diff {max_diff:.2e}, mean abs diff {mean_diff:.2e}"
+    )
+    if first_failure is not None:
+        start, end, kh_chunk, hf_chunk = first_failure
+        np.testing.assert_allclose(
+            kh_chunk,
+            hf_chunk,
+            atol=1e-3,
+            err_msg=f"Logits mismatch at positions {start}:{end}.",
+        )
+    print("✓ Logits within atol=1e-3.")
 
 
 def _test_generate(kh_model, prompt, num_prompt_tokens, hf_data):
