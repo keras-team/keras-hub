@@ -66,10 +66,17 @@ class TIPSv2TokenizerTest(TestCase):
         )
         self.assertFalse(tokenizer.get_config()["lowercase"])
 
+    def test_pad_token_registered(self):
+        tokenizer = TIPSv2Tokenizer(**self.init_kwargs)
+        self.assertEqual(tokenizer.pad_token, "<pad>")
+        self.assertEqual(tokenizer.pad_token_id, 0)
+        self.assertIn("<pad>", tokenizer.special_tokens)
+
     def test_errors_missing_special_tokens(self):
-        # This vocabulary uses `[UNK]` instead of `<unk>`.
+        # This vocabulary lacks both `<unk>` and `<pad>`; `Tokenizer` stores
+        # special tokens in a set, so either may be reported first.
         with self.assertRaisesRegex(
-            ValueError, "Cannot find special token `'<unk>'`"
+            ValueError, r"Cannot find special token `'(<unk>|<pad>)'`"
         ):
             TIPSv2Tokenizer(
                 # Generated using create_deberta_v3_test_proto.py

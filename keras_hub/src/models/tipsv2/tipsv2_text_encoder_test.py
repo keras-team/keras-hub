@@ -1,5 +1,7 @@
 """Tests for TIPSv2 Text Encoder."""
 
+import os
+
 import numpy as np
 import pytest
 from absl.testing import parameterized
@@ -123,6 +125,23 @@ class TIPSv2TextEncoderTest(TestCase):
         restored = TIPSv2TextEncoder.from_config(config)
         out = ops.convert_to_numpy(restored(self.input_data))
         self.assertEqual(out.shape, (2, self.hidden_dim))
+
+    def test_from_preset_different_max_sequence_length(self):
+        encoder = TIPSv2TextEncoder(**self.init_kwargs)
+        self.assertEqual(len(encoder.non_trainable_weights), 0)
+
+        preset_dir = os.path.join(self.get_temp_dir(), "tipsv2_text_preset")
+        encoder.save_to_preset(preset_dir)
+        reloaded = TIPSv2TextEncoder.from_preset(
+            preset_dir, max_sequence_length=32
+        )
+        long_inputs = {
+            "token_ids": np.ones((1, 24), dtype="int32"),
+            "padding_mask": np.ones((1, 24), dtype="int32"),
+        }
+        out = ops.convert_to_numpy(reloaded(long_inputs))
+        self.assertEqual(out.shape, (1, self.hidden_dim))
+        self.assertTrue(np.all(np.isfinite(out)))
 
     @pytest.mark.large
     def test_saved_model(self):

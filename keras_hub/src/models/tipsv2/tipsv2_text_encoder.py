@@ -109,11 +109,7 @@ class TIPSv2TextEncoder(Backbone):
         # Token embedding + scaling.
         x = self.token_embedding(token_id_input)
         if scale_sqrt_depth:
-            x = layers.Rescaling(
-                scale=embedding_dim**0.5,
-                dtype=dtype,
-                name="embedding_scale",
-            )(x)
+            x = x * (embedding_dim**0.5)
 
         # Add sinusoidal positional embeddings.
         pos_emb = self.pos_embedding(x)

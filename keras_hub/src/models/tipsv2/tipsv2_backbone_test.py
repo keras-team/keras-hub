@@ -1,5 +1,8 @@
 """Tests for TIPSv2 backbone."""
 
+import os
+
+import keras
 import numpy as np
 import pytest
 from keras import ops
@@ -24,7 +27,7 @@ class TIPSv2BackboneTest(TestCase):
             hidden_dim=self.hidden_dim,
             num_layers=2,
             num_heads=4,
-            mlp_ratio=2.0,
+            intermediate_dim=64,
             init_values=1.0,
             num_register_tokens=1,
             ffn_layer="mlp",
@@ -122,6 +125,38 @@ class TIPSv2BackboneTest(TestCase):
             (self.image_size, self.image_size, 3),
         )
 
+    def test_direct_init_rejects_image_shape(self):
+        with self.assertRaisesRegex(ValueError, "image_shape"):
+            TIPSv2Backbone(**self.init_kwargs, image_shape=(14, 14, 3))
+
+    def test_from_preset_propagates_dtype(self):
+        backbone = TIPSv2Backbone(**self.init_kwargs)
+        preset_dir = os.path.join(self.get_temp_dir(), "tipsv2_dtype_preset")
+        backbone.save_to_preset(preset_dir)
+
+        for policy, expected_compute in (
+            ("bfloat16", "bfloat16"),
+            ("mixed_float16", "float16"),
+        ):
+            with self.subTest(policy=policy):
+                reloaded = TIPSv2Backbone.from_preset(preset_dir, dtype=policy)
+                self.assertEqual(
+                    reloaded.vision_encoder.dtype_policy.name, policy
+                )
+                self.assertEqual(
+                    reloaded.text_encoder.dtype_policy.name, policy
+                )
+                outputs = reloaded(self.input_data)
+                for key in (
+                    "vision_cls_embedding",
+                    "vision_patch_embeddings",
+                    "text_embedding",
+                ):
+                    self.assertEqual(
+                        keras.backend.standardize_dtype(outputs[key].dtype),
+                        expected_compute,
+                    )
+
     def test_swiglu_variant(self):
         """Test with SwiGLU FFN (used by g/14 variant)."""
         vision_encoder = TIPSv2VisionEncoder(
@@ -129,7 +164,7 @@ class TIPSv2BackboneTest(TestCase):
             hidden_dim=self.hidden_dim,
             num_layers=2,
             num_heads=4,
-            mlp_ratio=2.0,
+            intermediate_dim=64,
             init_values=1.0,
             num_register_tokens=1,
             ffn_layer="swiglu",

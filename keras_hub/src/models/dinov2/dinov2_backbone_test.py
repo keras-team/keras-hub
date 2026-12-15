@@ -147,6 +147,40 @@ class DINOV2BackboneTest(TestCase):
                     rtol=1e-6,
                 )
 
+    def test_position_embedding_sub_epsilon_nudge_no_overwrite(self):
+        # At g/14 scale (448 -> 224), a 1-ulp float32 perturbation sums above
+        # epsilon(); using ops.max keeps the update check scale-invariant and
+        # avoids overwriting position_embeddings on save or overflowing fp16.
+        for dtype in ("float32", "float16"):
+            with self.subTest(dtype=dtype):
+                emb = DINOV2Embedding(
+                    hidden_dim=1536,
+                    patch_size=14,
+                    image_shape=(224, 224),
+                    num_register_tokens=1,
+                    use_mask_token=False,
+                    position_embedding_shape=(448, 448),
+                    antialias_in_interpolation=True,
+                    interpolation_mode="bilinear",
+                    dtype=dtype,
+                )
+                emb.build((1, 224, 224, 3))
+                if dtype == "float32":
+                    interp = ops.convert_to_numpy(
+                        emb.interpolated_position_embeddings
+                    )
+                    nudged = np.nextafter(interp, np.float32(np.inf)).astype(
+                        "float32"
+                    )
+                    emb.interpolated_position_embeddings.assign(nudged)
+                before = ops.convert_to_numpy(emb.position_embeddings).copy()
+                self.assertFalse(
+                    bool(emb._is_interpolated_position_embeddings_updated())
+                )
+                emb.save_own_variables({})
+                after = ops.convert_to_numpy(emb.position_embeddings)
+                self.assertAllClose(after, before, atol=0.0, rtol=0.0)
+
     @pytest.mark.kaggle_key_required
     @pytest.mark.extra_large
     def test_smallest_preset(self):

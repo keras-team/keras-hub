@@ -10,6 +10,9 @@ from keras_hub.src.models.tipsv2.tipsv2_image_converter import (
     TIPSv2ImageConverter,
 )
 from keras_hub.src.models.tipsv2.tipsv2_tokenizer import TIPSv2Tokenizer
+from keras_hub.src.utils.tensor_utils import (
+    convert_preprocessing_outputs_python,
+)
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 
 
@@ -71,20 +74,21 @@ class TIPSv2Preprocessor(Preprocessor):
         # Defer packer creation to `build()` so that we can be sure tokenizer
         # assets have loaded when restoring a saved model.
         self.packer = StartEndPacker(
-            pad_value=0,
+            pad_value=self.tokenizer.pad_token_id,
             sequence_length=self.sequence_length,
             return_padding_mask=True,
         )
         self.built = True
 
-    @preprocessing_function
-    def call(
+    def _call_python(
         self,
         x,
         y=None,
         sample_weight=None,
         sequence_length=None,
     ):
+        if not self.built:
+            self.build(None)
         if not isinstance(x, dict) or not (
             set(x) and set(x) <= {"prompts", "images"}
         ):
@@ -108,7 +112,42 @@ class TIPSv2Preprocessor(Preprocessor):
             if self.image_converter:
                 images = self.image_converter(images)
             outputs["images"] = images
-        return keras.utils.pack_x_y_sample_weight(outputs, y, sample_weight)
+        return convert_preprocessing_outputs_python(
+            keras.utils.pack_x_y_sample_weight(outputs, y, sample_weight)
+        )
+
+    @preprocessing_function
+    def _call_tf(
+        self,
+        x,
+        y=None,
+        sample_weight=None,
+        sequence_length=None,
+    ):
+        return self._call_python(
+            x, y=y, sample_weight=sample_weight, sequence_length=sequence_length
+        )
+
+    def call(
+        self,
+        x,
+        y=None,
+        sample_weight=None,
+        sequence_length=None,
+    ):
+        if self._use_tf_workflow():
+            return self._call_tf(
+                x,
+                y=y,
+                sample_weight=sample_weight,
+                sequence_length=sequence_length,
+            )
+        return self._call_python(
+            x,
+            y=y,
+            sample_weight=sample_weight,
+            sequence_length=sequence_length,
+        )
 
     def get_config(self):
         config = super().get_config()

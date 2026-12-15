@@ -1,188 +1,19 @@
-"""Tests for TIPSv2 layers."""
+"""Tests for TIPSv2 text encoder layers."""
 
 import math
 
+import keras
 import numpy as np
 from keras import ops
 
-from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2LayerScale
-from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2MLP
 from keras_hub.src.models.tipsv2.tipsv2_layers import (
     TIPSv2SinusoidalPositionEmbedding,
 )
-from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2SwiGLU
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2TextAttention
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2TextBlock
 from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2TextMLP
-from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2VisionAttention
-from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2VisionBlock
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
-
-
-class TIPSv2LayerScaleTest(TestCase):
-    def test_output_shape(self):
-        layer = TIPSv2LayerScale(dim=32, init_values=1.0)
-        x = np.random.rand(2, 4, 32).astype("float32")
-        out = layer(x)
-        self.assertEqual(out.shape, (2, 4, 32))
-
-    def test_init_values(self):
-        layer = TIPSv2LayerScale(dim=16, init_values=0.5)
-        layer.build((2, 4, 16))
-        gamma = np.array(layer.gamma)
-        np.testing.assert_allclose(gamma, np.full(16, 0.5), atol=1e-6)
-
-    def test_scaling_effect(self):
-        layer = TIPSv2LayerScale(dim=8, init_values=2.0)
-        x = np.ones((1, 3, 8), dtype="float32")
-        out = ops.convert_to_numpy(layer(x))
-        np.testing.assert_allclose(out, np.full((1, 3, 8), 2.0), atol=1e-6)
-
-    def test_get_config(self):
-        layer = TIPSv2LayerScale(dim=32, init_values=1e-5)
-        config = layer.get_config()
-        self.assertEqual(config["dim"], 32)
-        self.assertEqual(config["init_values"], 1e-5)
-
-
-class TIPSv2VisionAttentionTest(TestCase):
-    def test_output_shape(self):
-        layer = TIPSv2VisionAttention(dim=32, num_heads=4)
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = layer(x)
-        self.assertEqual(out.shape, (2, 5, 32))
-
-    def test_single_head(self):
-        layer = TIPSv2VisionAttention(dim=16, num_heads=1)
-        x = np.random.rand(1, 8, 16).astype("float32")
-        out = layer(x)
-        self.assertEqual(out.shape, (1, 8, 16))
-
-    def test_finite_outputs(self):
-        layer = TIPSv2VisionAttention(dim=32, num_heads=4)
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = ops.convert_to_numpy(layer(x))
-        self.assertTrue(np.all(np.isfinite(out)))
-
-    def test_get_config(self):
-        layer = TIPSv2VisionAttention(
-            dim=64, num_heads=8, qkv_bias=False, proj_bias=False
-        )
-        config = layer.get_config()
-        self.assertEqual(config["dim"], 64)
-        self.assertEqual(config["num_heads"], 8)
-        self.assertFalse(config["qkv_bias"])
-        self.assertFalse(config["proj_bias"])
-
-
-class TIPSv2MLPTest(TestCase):
-    def test_output_shape(self):
-        layer = TIPSv2MLP(hidden_features=64)
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = layer(x)
-        # Output dim defaults to input dim (32).
-        self.assertEqual(out.shape, (2, 5, 32))
-
-    def test_custom_output_features(self):
-        layer = TIPSv2MLP(hidden_features=64, out_features=16)
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = layer(x)
-        self.assertEqual(out.shape, (2, 5, 16))
-
-    def test_get_config(self):
-        layer = TIPSv2MLP(hidden_features=128, out_features=64, drop=0.1)
-        config = layer.get_config()
-        self.assertEqual(config["hidden_features"], 128)
-        self.assertEqual(config["out_features"], 64)
-        self.assertEqual(config["drop"], 0.1)
-
-
-class TIPSv2SwiGLUTest(TestCase):
-    def test_output_shape(self):
-        layer = TIPSv2SwiGLU(hidden_features=64)
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = layer(x)
-        # Output dim defaults to input dim (32).
-        self.assertEqual(out.shape, (2, 5, 32))
-
-    def test_custom_output_features(self):
-        layer = TIPSv2SwiGLU(hidden_features=128, out_features=16)
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = layer(x)
-        self.assertEqual(out.shape, (2, 5, 16))
-
-    def test_hidden_rounding(self):
-        """Verify hidden_features gets rounded to multiple of 8."""
-        layer = TIPSv2SwiGLU(hidden_features=100)
-        layer.build((1, 5, 32))
-        # int(100 * 2/3) = 66, rounded to nearest 8 = 72.
-        self.assertEqual(layer._hidden_features_actual, 72)
-
-    def test_get_config(self):
-        layer = TIPSv2SwiGLU(hidden_features=256)
-        config = layer.get_config()
-        self.assertEqual(config["hidden_features"], 256)
-
-
-class TIPSv2VisionBlockTest(TestCase):
-    def test_output_shape_mlp(self):
-        block = TIPSv2VisionBlock(
-            dim=32, num_heads=4, mlp_ratio=2.0, init_values=1.0, ffn_layer="mlp"
-        )
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = block(x)
-        self.assertEqual(out.shape, (2, 5, 32))
-
-    def test_output_shape_swiglu(self):
-        block = TIPSv2VisionBlock(
-            dim=32,
-            num_heads=4,
-            mlp_ratio=2.0,
-            init_values=1.0,
-            ffn_layer="swiglu",
-        )
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = block(x)
-        self.assertEqual(out.shape, (2, 5, 32))
-
-    def test_no_layer_scale(self):
-        """Block without LayerScale (init_values=None)."""
-        block = TIPSv2VisionBlock(
-            dim=32, num_heads=4, mlp_ratio=2.0, init_values=None
-        )
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = block(x)
-        self.assertEqual(out.shape, (2, 5, 32))
-        self.assertIsNone(block.ls1)
-        self.assertIsNone(block.ls2)
-
-    def test_residual_connection(self):
-        """Output should differ from input (non-trivial computation)."""
-        block = TIPSv2VisionBlock(
-            dim=32, num_heads=4, mlp_ratio=2.0, init_values=1.0
-        )
-        x = np.random.rand(2, 5, 32).astype("float32")
-        out = ops.convert_to_numpy(block(x))
-        # Residual ensures output should not be zero.
-        self.assertFalse(np.allclose(out, 0.0))
-
-    def test_get_config(self):
-        block = TIPSv2VisionBlock(
-            dim=64,
-            num_heads=8,
-            mlp_ratio=4.0,
-            qkv_bias=False,
-            init_values=0.1,
-            ffn_layer="swiglu",
-        )
-        config = block.get_config()
-        self.assertEqual(config["dim"], 64)
-        self.assertEqual(config["num_heads"], 8)
-        self.assertEqual(config["mlp_ratio"], 4.0)
-        self.assertFalse(config["qkv_bias"])
-        self.assertEqual(config["init_values"], 0.1)
-        self.assertEqual(config["ffn_layer"], "swiglu")
 
 
 class TIPSv2SinusoidalPositionEmbeddingTest(TestCase):
@@ -207,6 +38,18 @@ class TIPSv2SinusoidalPositionEmbeddingTest(TestCase):
                 out[0], self._closed_form(5, dim), atol=1e-5, rtol=0
             )
 
+    def test_no_weights_and_arbitrary_length(self):
+        for dim in (6, 7):
+            layer = TIPSv2SinusoidalPositionEmbedding(
+                max_sequence_length=8, embedding_dim=dim
+            )
+            out = ops.convert_to_numpy(layer(np.zeros((2, 12, dim), "float32")))
+            self.assertEqual(len(layer.weights), 0)
+            self.assertEqual(out.shape, (2, 12, dim))
+            self.assertAllClose(
+                out[0], self._closed_form(12, dim), atol=1e-5, rtol=0
+            )
+
 
 class TIPSv2TextAttentionTest(TestCase):
     def test_output_shape(self):
@@ -217,6 +60,45 @@ class TIPSv2TextAttentionTest(TestCase):
         )
         out = layer(x, mask)
         self.assertEqual(out.shape, (2, 6, 32))
+
+    def test_contract_and_fp16_stability(self):
+        # 1. Two-arg build, compute_output_shape, and compute_output_spec.
+        layer = TIPSv2TextAttention(d_model=8, num_heads=2)
+        layer.build(x_shape=(2, 4, 8), mask_shape=(2, 4))
+        self.assertEqual(
+            layer.compute_output_shape((2, 4, 8), (2, 4)), (2, 4, 8)
+        )
+        spec = layer.compute_output_spec(
+            keras.KerasTensor((2, 4, 16)), keras.KerasTensor((2, 4))
+        )
+        self.assertEqual(tuple(spec.shape), (2, 4, 8))
+
+        # 2. Non-divisible d_model / num_heads raises ValueError in __init__.
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            TIPSv2TextAttention(d_model=30, num_heads=4)
+
+        # 3. Input feature dim != d_model projects to d_model.
+        proj_layer = TIPSv2TextAttention(d_model=8, num_heads=2)
+        out = proj_layer(
+            np.ones((2, 4, 16), "float32"), np.ones((2, 4), "float32")
+        )
+        self.assertEqual(tuple(out.shape), (2, 4, 8))
+
+        # 4. Pre-scaling q avoids fp16 overflow when q @ k^T > 65504.
+        fp16_layer = TIPSv2TextAttention(
+            d_model=8, num_heads=1, dtype="mixed_float16"
+        )
+        x = np.ones((1, 4, 8), "float32")
+        mask = np.ones((1, 4), "float32")
+        fp16_layer(x, mask)
+        for v in fp16_layer.weights:
+            leaf = v.path.split("/")[-1]
+            if leaf == "kernel":
+                v.assign(np.full(v.shape, 12.0, "float32"))
+            elif leaf == "bias":
+                v.assign(np.zeros(v.shape, "float32"))
+        fp16_out = ops.convert_to_numpy(fp16_layer(x, mask))
+        self.assertTrue(np.all(np.isfinite(fp16_out)))
 
     def test_masking_effect(self):
         """Padding positions should produce near-zero output."""

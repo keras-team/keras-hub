@@ -8,6 +8,7 @@ import pytest
 from keras import ops
 
 from keras_hub.src.models.dinov2.dinov2_layers import DINOV2Embedding
+from keras_hub.src.models.dinov2.dinov2_layers import DINOV2Layer
 from keras_hub.src.models.tipsv2.tipsv2_vision_encoder import (
     TIPSv2VisionEncoder,
 )
@@ -27,7 +28,7 @@ class TIPSv2VisionEncoderTest(TestCase):
             "hidden_dim": self.hidden_dim,
             "num_layers": 2,
             "num_heads": 4,
-            "mlp_ratio": 2.0,
+            "intermediate_dim": 64,
             "init_values": 1.0,
             "num_register_tokens": self.num_register_tokens,
             "ffn_layer": "mlp",
@@ -101,7 +102,7 @@ class TIPSv2VisionEncoderTest(TestCase):
         self.assertEqual(config["hidden_dim"], self.hidden_dim)
         self.assertEqual(config["num_layers"], 2)
         self.assertEqual(config["num_heads"], 4)
-        self.assertEqual(config["mlp_ratio"], 2.0)
+        self.assertEqual(config["intermediate_dim"], 64)
         self.assertEqual(config["init_values"], 1.0)
         self.assertEqual(
             config["num_register_tokens"], self.num_register_tokens
@@ -111,11 +112,47 @@ class TIPSv2VisionEncoderTest(TestCase):
             config["image_shape"],
             (self.image_size, self.image_size, 3),
         )
+        self.assertEqual(config["data_format"], encoder.data_format)
 
         # Roundtrip.
         restored = TIPSv2VisionEncoder.from_config(config)
         outputs = restored(self.input_data)
         self.assertEqual(outputs["cls_token"].shape, (2, 1, self.hidden_dim))
+
+    def test_uses_dinov2_layers_and_requires_intermediate_dim(self):
+        encoder = TIPSv2VisionEncoder(**self.init_kwargs)
+        for block in encoder.vision_blocks:
+            self.assertIsInstance(block, DINOV2Layer)
+
+        kwargs_without_inter = dict(self.init_kwargs)
+        kwargs_without_inter.pop("intermediate_dim")
+        with self.assertRaises(TypeError):
+            TIPSv2VisionEncoder(**kwargs_without_inter)
+
+        fp16_encoder = TIPSv2VisionEncoder(
+            **{**self.init_kwargs, "num_layers": 1, "num_heads": 1},
+            dtype="mixed_float16",
+        )
+        out = fp16_encoder(self.input_data)
+        for key in ("cls_token", "register_tokens", "patch_tokens"):
+            self.assertTrue(np.all(np.isfinite(ops.convert_to_numpy(out[key]))))
+
+    def test_channels_first_config_roundtrip(self):
+        encoder = TIPSv2VisionEncoder(
+            **{
+                **self.init_kwargs,
+                "image_shape": (3, self.image_size, self.image_size),
+                "data_format": "channels_first",
+            }
+        )
+        config = encoder.get_config()
+        self.assertEqual(config["data_format"], "channels_first")
+        restored = TIPSv2VisionEncoder.from_config(config)
+        self.assertEqual(restored.data_format, "channels_first")
+        self.assertEqual(
+            tuple(restored.image_shape),
+            (3, self.image_size, self.image_size),
+        )
 
     @pytest.mark.large
     def test_position_embedding_interpolation(self):

@@ -1,3 +1,4 @@
+import json
 import os
 
 import numpy as np
@@ -25,11 +26,25 @@ class TIPSv2PreprocessorTest(TestCase):
                 self.get_test_data_dir(), "siglip_test_vocab.spm"
             ),
         )
-        # Built the way `hf://` loading builds it.
-        self.image_converter = TIPSv2ImageConverter(
-            **convert_tipsv2.load_image_converter_config(
-                None, {"vision_config": {"image_size": 28}}
+        # Built the way `hf://` loading builds it, from processor_config.json.
+        proc_dir = os.path.join(self.get_temp_dir(), "hf_proc_cfg")
+        os.makedirs(proc_dir, exist_ok=True)
+        with open(os.path.join(proc_dir, "processor_config.json"), "w") as f:
+            json.dump(
+                {
+                    "image_processor": {
+                        "do_resize": True,
+                        "do_rescale": True,
+                        "do_normalize": False,
+                        "resample": 2,
+                        "rescale_factor": 1.0 / 255.0,
+                        "size": {"height": 28, "width": 28},
+                    }
+                },
+                f,
             )
+        self.image_converter = TIPSv2ImageConverter(
+            **convert_tipsv2.load_image_converter_config(proc_dir, {})
         )
         self.init_kwargs = {
             "tokenizer": self.tokenizer,
@@ -68,15 +83,14 @@ class TIPSv2PreprocessorTest(TestCase):
         self.assertAllEqual(outputs["token_ids"], [[4, 9, 5, 7, 0]])
         self.assertAllEqual(outputs["padding_mask"], [[1, 1, 1, 1, 0]])
 
-    def test_from_preset_loads_image_converter(self):
-        # Mirrors the conversion tool, which saves the backbone, tokenizer
-        # and image converter but no preprocessor config.
-        backbone = TIPSv2Backbone(
+    def _tiny_backbone(self):
+        return TIPSv2Backbone(
             vision_encoder=TIPSv2VisionEncoder(
                 patch_size=14,
                 hidden_dim=8,
                 num_layers=1,
                 num_heads=2,
+                intermediate_dim=16,
                 image_shape=(28, 28, 3),
             ),
             text_encoder=TIPSv2TextEncoder(
@@ -89,6 +103,11 @@ class TIPSv2PreprocessorTest(TestCase):
                 max_sequence_length=8,
             ),
         )
+
+    def test_from_preset_loads_image_converter(self):
+        # Mirrors the conversion tool, which saves the backbone, tokenizer
+        # and image converter but no preprocessor config.
+        backbone = self._tiny_backbone()
         preset_dir = os.path.join(self.get_temp_dir(), "tipsv2_preset")
         backbone.save_to_preset(preset_dir)
         self.tokenizer.save_to_preset(preset_dir)
@@ -130,6 +149,25 @@ class TIPSv2PreprocessorTest(TestCase):
         )
         outputs = preprocessor({"images": self.input_data["images"]})
         self.assertAllClose(outputs["images"], self.input_data["images"])
+
+    def test_python_workflow_converts_images_and_y(self):
+        preprocessor = TIPSv2Preprocessor(
+            tokenizer=self.tokenizer,
+            image_converter=None,
+            sequence_length=8,
+        )
+        images = (
+            np.random.default_rng(0).random((1, 28, 28, 3)).astype("float32")
+        )
+        x_out, y_out = preprocessor._call_python(
+            {"prompts": ["the quick brown fox"], "images": images},
+            y=np.array([1]),
+        )
+        self.assertTrue(ops.is_tensor(x_out["images"]))
+        self.assertTrue(ops.is_tensor(x_out["token_ids"]))
+        self.assertTrue(ops.is_tensor(y_out))
+        backbone_out = self._tiny_backbone()(x_out)
+        self.assertEqual(backbone_out["vision_cls_embedding"].shape, (1, 8))
 
     def test_rejects_non_dict(self):
         preprocessor = TIPSv2Preprocessor(**self.init_kwargs)

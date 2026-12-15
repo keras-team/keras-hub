@@ -384,7 +384,7 @@ class DINOV2Embedding(layers.Layer):
                 interpolation=self.interpolation_mode,
             )
         )
-        diff = ops.sum(
+        diff = ops.max(
             ops.abs(
                 ops.subtract(
                     original_interpolated_position_embeddings,

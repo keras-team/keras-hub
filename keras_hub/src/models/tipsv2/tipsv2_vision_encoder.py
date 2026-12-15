@@ -10,7 +10,7 @@ from keras import layers
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.dinov2.dinov2_layers import DINOV2Embedding
-from keras_hub.src.models.tipsv2.tipsv2_layers import TIPSv2VisionBlock
+from keras_hub.src.models.dinov2.dinov2_layers import DINOV2Layer
 from keras_hub.src.utils.keras_utils import standardize_data_format
 
 
@@ -35,8 +35,7 @@ class TIPSv2VisionEncoder(Backbone):
         hidden_dim: int. Transformer hidden dimension.
         num_layers: int. Number of transformer blocks.
         num_heads: int. Number of attention heads.
-        mlp_ratio: float. Ratio of MLP hidden dim to hidden_dim.
-            Defaults to `4.0`.
+        intermediate_dim: int. Hidden dimension of the FFN intermediate layer.
         init_values: float. LayerScale init value. Defaults to `1.0`.
         num_register_tokens: int. Number of register tokens.
             Defaults to `1`.
@@ -66,6 +65,7 @@ class TIPSv2VisionEncoder(Backbone):
         hidden_dim=768,
         num_layers=12,
         num_heads=12,
+        intermediate_dim=3072,
         image_shape=(448, 448, 3),
     )
     images = np.random.rand(1, 448, 448, 3).astype("float32")
@@ -79,7 +79,7 @@ class TIPSv2VisionEncoder(Backbone):
         hidden_dim,
         num_layers,
         num_heads,
-        mlp_ratio=4.0,
+        intermediate_dim,
         init_values=1.0,
         num_register_tokens=1,
         ffn_layer="mlp",
@@ -91,6 +91,11 @@ class TIPSv2VisionEncoder(Backbone):
         dtype=None,
         **kwargs,
     ):
+        if ffn_layer not in ("mlp", "swiglu"):
+            raise ValueError(
+                '`ffn_layer` must be "mlp" or "swiglu". '
+                f"Received: ffn_layer={ffn_layer!r}"
+            )
         data_format = standardize_data_format(data_format)
         image_shape = tuple(image_shape)
         if position_embedding_shape is None:
@@ -139,12 +144,12 @@ class TIPSv2VisionEncoder(Backbone):
         )
         self.vision_blocks = []
         for i in range(num_layers):
-            block = TIPSv2VisionBlock(
-                dim=hidden_dim,
+            block = DINOV2Layer(
+                hidden_dim=hidden_dim,
                 num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                init_values=init_values,
-                ffn_layer=ffn_layer,
+                intermediate_dim=intermediate_dim,
+                layer_scale_init_value=init_values,
+                use_swiglu_ffn=(ffn_layer == "swiglu"),
                 dtype=dtype,
                 name=f"block_{i}",
             )
@@ -189,7 +194,7 @@ class TIPSv2VisionEncoder(Backbone):
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
         self.num_heads = num_heads
-        self.mlp_ratio = mlp_ratio
+        self.intermediate_dim = intermediate_dim
         self.init_values = init_values
         self.num_register_tokens = num_register_tokens
         self.ffn_layer = ffn_layer
@@ -197,6 +202,7 @@ class TIPSv2VisionEncoder(Backbone):
         self.position_embedding_shape = position_embedding_shape
         self.antialias_in_interpolation = antialias_in_interpolation
         self.interpolation_mode = interpolation_mode
+        self.data_format = data_format
 
     def get_config(self):
         config = super().get_config()
@@ -206,7 +212,7 @@ class TIPSv2VisionEncoder(Backbone):
                 "hidden_dim": self.hidden_dim,
                 "num_layers": self.num_layers,
                 "num_heads": self.num_heads,
-                "mlp_ratio": self.mlp_ratio,
+                "intermediate_dim": self.intermediate_dim,
                 "init_values": self.init_values,
                 "num_register_tokens": self.num_register_tokens,
                 "ffn_layer": self.ffn_layer,
@@ -214,6 +220,7 @@ class TIPSv2VisionEncoder(Backbone):
                 "position_embedding_shape": self.position_embedding_shape,
                 "antialias_in_interpolation": self.antialias_in_interpolation,
                 "interpolation_mode": self.interpolation_mode,
+                "data_format": self.data_format,
             }
         )
         return config

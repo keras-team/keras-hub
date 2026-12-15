@@ -49,6 +49,7 @@ class TIPSv2Tokenizer(SentencePieceTokenizer):
 
     def __init__(self, proto, lowercase=True, **kwargs):
         self._add_special_token("<unk>", "unknown_token")
+        self._add_special_token("<pad>", "pad_token")
         super().__init__(proto=proto, **kwargs)
         self.lowercase = lowercase
 

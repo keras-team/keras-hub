@@ -42,6 +42,7 @@ class TIPSv2Backbone(Backbone):
         hidden_dim=768,
         num_layers=12,
         num_heads=12,
+        intermediate_dim=3072,
         image_shape=(448, 448, 3),
     )
     text_encoder = keras_hub.models.TIPSv2TextEncoder(
@@ -80,6 +81,12 @@ class TIPSv2Backbone(Backbone):
         dtype=None,
         **kwargs,
     ):
+        if "image_shape" in kwargs:
+            raise ValueError(
+                "`TIPSv2Backbone` does not accept `image_shape` directly; "
+                "pass `image_shape` to `TIPSv2VisionEncoder` or "
+                "`TIPSv2Backbone.from_preset(..., image_shape=...)`."
+            )
         # === Layers ===
         self.vision_encoder = vision_encoder
         self.text_encoder = text_encoder
@@ -178,13 +185,11 @@ class TIPSv2Backbone(Backbone):
         if image_shape is not None:
             config["vision_encoder"]["config"]["image_shape"] = image_shape
 
-        # Propagate dtype to submodels if needed.
+        # Propagate top-level dtype unconditionally to both sub-encoders.
         if "dtype" in config and config["dtype"] is not None:
             dtype_config = config["dtype"]
-            if "dtype" not in config["vision_encoder"]["config"]:
-                config["vision_encoder"]["config"]["dtype"] = dtype_config
-            if "dtype" not in config["text_encoder"]["config"]:
-                config["text_encoder"]["config"]["dtype"] = dtype_config
+            config["vision_encoder"]["config"]["dtype"] = dtype_config
+            config["text_encoder"]["config"]["dtype"] = dtype_config
 
         config["vision_encoder"] = layers.deserialize(
             config["vision_encoder"], custom_objects=custom_objects
