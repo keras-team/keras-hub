@@ -96,7 +96,7 @@ backbone_presets = {
             "params": 8918026240,
             "path": "mistral3",
         },
-        "kaggle_handle": "kaggle://keras/ministral3/keras/ministral_3_8b_instruct_2512_en/1",
+        "kaggle_handle": "kaggle://keras/ministral3/keras/ministral_3_8b_instruct_2512_en/2",
     },
     "ministral_3_8b_reasoning_2512_en": {
         "metadata": {
@@ -118,7 +118,7 @@ backbone_presets = {
             "params": 13945031680,
             "path": "mistral3",
         },
-        "kaggle_handle": "kaggle://keras/ministral3/keras/ministral_3_14b_base_2512_en/1",
+        "kaggle_handle": "kaggle://keras/ministral3/keras/ministral_3_14b_base_2512_en/2",
     },
     "ministral_3_14b_instruct_2512_en": {
         "metadata": {
