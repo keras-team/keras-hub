@@ -237,9 +237,14 @@ class ConvertFluxPresetTest(TestCase):
     @pytest.mark.large
     def test_tiny_flux_pipe(self):
         # A public, tiny FLUX.1 diffusers repo. FLUX.1 [schnell] itself is
-        # gated on the Hub.
+        # gated on the Hub. Its text encoders and VAE are not FLUX.1-shaped
+        # (8 T5 relative attention buckets, 1 VAE GroupNorm group), so only
+        # the transformer is loaded.
         backbone = FluxBackbone.from_preset(
-            "hf://hf-internal-testing/tiny-flux-pipe"
+            "hf://hf-internal-testing/tiny-flux-pipe",
+            clip_l=None,
+            t5=None,
+            vae=None,
         )
         self.assertIsInstance(backbone, FluxBackbone)
         self.assertEqual(backbone.depth, 1)

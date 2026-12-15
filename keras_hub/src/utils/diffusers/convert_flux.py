@@ -10,18 +10,34 @@ such as `hf://black-forest-labs/FLUX.1-schnell`, through
 - `text_encoder_2/` (`T5EncoderModel`): the T5-XXL text encoder, a
   `T5Encoder`.
 - `vae/` (`AutoencoderKL`): the autoencoder, a `VAEBackbone`.
+- `scheduler/` (`FlowMatchEulerDiscreteScheduler`): the time shift of the
+  sampling schedule.
+- `tokenizer/` (`CLIPTokenizer`) and `tokenizer_2/` (`T5TokenizerFast`):
+  the `FluxTextToImagePreprocessor`.
 
-The porting helpers here are shared with FLUX.2 (`convert_flux2.py`).
+The `load_components` hook loads the pipeline components that
+`FluxBackbone` holds, and `convert_preprocessor` loads the preprocessor of
+`FluxTextToImage`. The porting helpers here are shared with FLUX.2
+(`convert_flux2.py`).
 """
 
 import collections
 
 import numpy as np
 
+from keras_hub.src.models.clip.clip_preprocessor import CLIPPreprocessor
+from keras_hub.src.models.clip.clip_text_encoder import CLIPTextEncoder
+from keras_hub.src.models.clip.clip_tokenizer import CLIPTokenizer
 from keras_hub.src.models.flux.flux_backbone import FluxBackbone
+from keras_hub.src.models.stable_diffusion_3.t5_encoder import T5Encoder
+from keras_hub.src.models.t5.t5_preprocessor import T5Preprocessor
+from keras_hub.src.models.t5.t5_tokenizer import T5Tokenizer
+from keras_hub.src.models.vae.vae_backbone import VAEBackbone
 from keras_hub.src.utils.keras_utils import gelu_approximate
 from keras_hub.src.utils.preset_utils import SAFETENSOR_FILE
+from keras_hub.src.utils.preset_utils import check_file_exists
 from keras_hub.src.utils.preset_utils import get_file
+from keras_hub.src.utils.preset_utils import load_json
 
 try:
     import safetensors
@@ -29,6 +45,13 @@ except ImportError:
     safetensors = None
 
 backbone_cls = FluxBackbone
+# The pipeline component classes `load_components` loads.
+CLIP_TEXT_ENCODER = "CLIPTextModel"
+T5_TEXT_ENCODER = "T5EncoderModel"
+VAE = "AutoencoderKL"
+SCHEDULER = "FlowMatchEulerDiscreteScheduler"
+# The components `FluxTextToImagePreprocessor` is built from.
+tokenizer_components = ("tokenizer", "tokenizer_2")
 
 
 def checkpoint_keys(loader):
@@ -393,7 +416,15 @@ def convert_weights(backbone, loader):
         loader, backbone.final_layer.adaLN_modulation, "norm_out.linear"
     )
     port_dense(loader, backbone.final_layer.linear, "proj_out")
-    loader.check_complete(backbone)
+    # The text encoders and the VAE load from their own folders.
+    loader.check_complete(
+        backbone,
+        exclude=[
+            model
+            for model in (backbone.clip_l, backbone.t5, backbone.vae)
+            if model is not None
+        ],
+    )
 
 
 # === CLIP-L text encoder (`CLIPTextModel`) ===
@@ -675,3 +706,200 @@ def convert_vae_weights(vae, loader):
     port_vae_encoder(loader, vae.encoder)
     port_vae_decoder(loader, vae.decoder)
     loader.check_complete(vae)
+
+
+# === Scheduler (`FlowMatchEulerDiscreteScheduler`) ===
+
+# The `FluxFlowMatchScheduler` defaults, which `FluxBackbone` does not
+# store.
+SCHEDULER_DEFAULTS = {
+    "num_train_timesteps": 1000,
+    "base_shift": 0.5,
+    "max_shift": 1.15,
+    "base_image_seq_len": 256,
+    "max_image_seq_len": 4096,
+}
+
+
+def convert_scheduler_config(hf_scheduler_config):
+    """Convert a `FlowMatchEulerDiscreteScheduler` config to `FluxBackbone`
+    kwargs."""
+    for key, expected in SCHEDULER_DEFAULTS.items():
+        value = hf_scheduler_config.get(key, expected)
+        if value != expected:
+            raise ValueError(
+                f"`FluxTextToImage` only supports `{key}={expected}` in the "
+                f"scheduler config. Received: {key}={value}"
+            )
+    for key in (
+        "use_karras_sigmas",
+        "use_exponential_sigmas",
+        "use_beta_sigmas",
+        "invert_sigmas",
+        "stochastic_sampling",
+    ):
+        if hf_scheduler_config.get(key):
+            raise ValueError(
+                f"`FluxTextToImage` does not support `{key}=True` in the "
+                "scheduler config."
+            )
+    if hf_scheduler_config.get("shift_terminal") is not None:
+        raise ValueError(
+            "`FluxTextToImage` does not support `shift_terminal` in the "
+            "scheduler config."
+        )
+    time_shift_type = hf_scheduler_config.get("time_shift_type", "exponential")
+    if time_shift_type != "exponential":
+        raise ValueError(
+            "`FluxTextToImage` only supports `time_shift_type='exponential'`. "
+            f"Received: time_shift_type={time_shift_type!r}"
+        )
+    return {
+        "shift": hf_scheduler_config.get("shift", 1.0),
+        "use_dynamic_shifting": hf_scheduler_config.get(
+            "use_dynamic_shifting", False
+        ),
+    }
+
+
+# === Pipeline (`FluxPipeline`) ===
+
+
+def _load_clip_l(loader, load_weights, dtype):
+    """Build the CLIP-L text encoder from the `text_encoder/` folder."""
+    hf_config = loader.load_component_config("text_encoder", CLIP_TEXT_ENCODER)
+    clip_l = CLIPTextEncoder(
+        **convert_clip_text_config(hf_config), dtype=dtype, name="clip_l"
+    )
+    if load_weights:
+        loader.load_component_weights(
+            "text_encoder", clip_l, convert_clip_text_weights
+        )
+    return clip_l
+
+
+def _load_t5(loader, load_weights, dtype):
+    """Build the T5-XXL text encoder from the `text_encoder_2/` folder."""
+    hf_config = loader.load_component_config("text_encoder_2", T5_TEXT_ENCODER)
+    t5 = T5Encoder(**convert_t5_config(hf_config), dtype=dtype, name="t5")
+    if load_weights:
+        loader.load_component_weights("text_encoder_2", t5, convert_t5_weights)
+    return t5
+
+
+def _load_vae(loader, load_weights, dtype):
+    """Build the VAE from the `vae/` folder."""
+    hf_config = loader.load_component_config("vae", VAE)
+    vae = VAEBackbone(**convert_vae_config(hf_config), dtype=dtype, name="vae")
+    if load_weights:
+        loader.load_component_weights("vae", vae, convert_vae_weights)
+    return vae
+
+
+def load_components(loader, load_weights, **kwargs):
+    """Load the `FluxBackbone` kwargs that do not come from the transformer.
+
+    Called by `DiffusersPresetLoader.load_backbone`. The text encoders, the
+    VAE and the scheduler config are read from their folders of the
+    diffusers repo when its `model_index.json` lists them, unless they are
+    passed to `from_preset()`. A repo without them gives a transformer-only
+    backbone.
+
+    Args:
+        loader: The `DiffusersPresetLoader` of the repo.
+        load_weights: Whether to load the weights of the components.
+        **kwargs: The kwargs passed to `from_preset()`.
+    """
+    dtype = kwargs.get("dtype")
+    components = {}
+    if loader.has_component("scheduler"):
+        hf_config = loader.load_component_config(
+            "scheduler", SCHEDULER, config_file="scheduler_config.json"
+        )
+        components.update(convert_scheduler_config(hf_config))
+    for name, folder, load in (
+        ("clip_l", "text_encoder", _load_clip_l),
+        ("t5", "text_encoder_2", _load_t5),
+        ("vae", "vae", _load_vae),
+    ):
+        if name not in kwargs and loader.has_component(folder):
+            components[name] = load(loader, load_weights, dtype)
+    return components
+
+
+def convert_preprocessor(cls, loader, **kwargs):
+    """Build a `FluxTextToImagePreprocessor` from the tokenizer folders.
+
+    Called by `DiffusersPresetLoader.load_preprocessor`. The CLIP tokenizer
+    is read from `tokenizer/vocab.json` and `tokenizer/merges.txt`, and the
+    T5 tokenizer from `tokenizer_2/spiece.model`. The T5 sequence length
+    defaults to `512` for guidance-distilled transformers (FLUX.1 [dev]) and
+    `256` otherwise (FLUX.1 [schnell]), as recommended for each model, and
+    can be set with `sequence_length`.
+
+    Args:
+        cls: The preprocessor class, `FluxTextToImagePreprocessor`.
+        loader: The `DiffusersPresetLoader` of the repo.
+        **kwargs: The kwargs passed to the preprocessor's `from_preset()`.
+    """
+    preset = loader.preset
+    for name in tokenizer_components:
+        if not loader.has_component(name):
+            raise ValueError(
+                f"Loading a `{cls.__name__}` needs the `{name}` of the "
+                f"diffusers pipeline `{loader.pipeline_class}`, but its "
+                f"`model_index.json` has no `{name}` component."
+            )
+    clip_l_preprocessor = CLIPPreprocessor(
+        _load_clip_tokenizer(preset),
+        sequence_length=_clip_sequence_length(preset),
+        name="clip_l_preprocessor",
+    )
+    proto = "tokenizer_2/spiece.model"
+    if not check_file_exists(preset, proto):
+        raise ValueError(
+            "KerasHub builds the T5 tokenizer from its SentencePiece model, "
+            f"but preset `{preset}` has no `{proto}`."
+        )
+    t5_tokenizer = T5Tokenizer(proto=get_file(preset, proto))
+    default_length = (
+        512 if loader.transformer_config.get("guidance_embeds") else 256
+    )
+    t5_preprocessor = T5Preprocessor(
+        t5_tokenizer,
+        sequence_length=kwargs.pop("sequence_length", default_length),
+        name="t5_preprocessor",
+    )
+    return cls(
+        clip_l_preprocessor=clip_l_preprocessor,
+        t5_preprocessor=t5_preprocessor,
+        **kwargs,
+    )
+
+
+def _load_clip_tokenizer(preset):
+    vocabulary = load_json(preset, "tokenizer/vocab.json")
+    with open(get_file(preset, "tokenizer/merges.txt"), encoding="utf-8") as f:
+        # `CLIPTokenizer` skips the `#version` header.
+        merges = [line.rstrip("\n") for line in f if line.strip()]
+    pad_with_end_token = True
+    if check_file_exists(preset, "tokenizer/tokenizer_config.json"):
+        tokenizer_config = load_json(preset, "tokenizer/tokenizer_config.json")
+        pad_token = tokenizer_config.get("pad_token", "<|endoftext|>")
+        if isinstance(pad_token, dict):
+            pad_token = pad_token.get("content")
+        # `CLIPTokenizer` pads with the end token or with id `0`.
+        pad_with_end_token = pad_token == "<|endoftext|>"
+    return CLIPTokenizer(
+        vocabulary=vocabulary,
+        merges=merges,
+        pad_with_end_token=pad_with_end_token,
+        name="clip_l_tokenizer",
+    )
+
+
+def _clip_sequence_length(preset):
+    if check_file_exists(preset, "text_encoder/config.json"):
+        hf_config = load_json(preset, "text_encoder/config.json")
+        return hf_config.get("max_position_embeddings", 77)
+    return 77

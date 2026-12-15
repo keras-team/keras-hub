@@ -2,6 +2,7 @@
 
 from keras_hub.src.utils.diffusers import convert_flux
 from keras_hub.src.utils.diffusers import convert_flux2
+from keras_hub.src.utils.preset_utils import PREPROCESSOR_CONFIG_FILE
 from keras_hub.src.utils.preset_utils import PresetLoader
 from keras_hub.src.utils.preset_utils import check_file_exists
 from keras_hub.src.utils.preset_utils import load_json
@@ -78,7 +79,15 @@ class DiffusersPresetLoader(PresetLoader):
       `load_component_weights()`, and the `from_preset()` kwargs, which take
       precedence over what it returns.
     - `convert_tokenizer(cls, preset, **kwargs)`, if defined, loads the
-      tokenizer. Without it, only the backbone can be loaded.
+      tokenizer, from which the preprocessor is built.
+    - `convert_preprocessor(cls, loader, **kwargs)`, if defined, loads the
+      preprocessor instead, for pipelines with several tokenizers (e.g. the
+      CLIP and T5 tokenizers of FLUX.1). `tokenizer_components`, if
+      defined, lists the components the preprocessor needs (`("tokenizer",)`
+      by default).
+
+    Without `convert_tokenizer` and `convert_preprocessor`, only the backbone
+    can be loaded.
     """
 
     def __init__(self, preset, config):
@@ -144,7 +153,8 @@ class DiffusersPresetLoader(PresetLoader):
             )
 
     def _check_converter_has(self, hook, cls):
-        if not hasattr(self.converter, hook):
+        hooks = (hook,) if isinstance(hook, str) else hook
+        if not any(hasattr(self.converter, name) for name in hooks):
             raise ValueError(
                 "KerasHub can only load the backbone "
                 f"(`{self.converter.backbone_cls.__name__}`) of the diffusers "
@@ -152,7 +162,9 @@ class DiffusersPresetLoader(PresetLoader):
                 "from it is not supported yet."
             )
 
-    def load_component_config(self, name, expected_class):
+    def load_component_config(
+        self, name, expected_class, config_file="config.json"
+    ):
         """Load the config of a pipeline component.
 
         Args:
@@ -160,9 +172,12 @@ class DiffusersPresetLoader(PresetLoader):
                 also the name of its folder, e.g. `"vae"`.
             expected_class: The class `model_index.json` must list for the
                 component, e.g. `"AutoencoderKLFlux2"`.
+            config_file: The name of the config file in the folder, e.g.
+                `"scheduler_config.json"` for a scheduler. Defaults to
+                `"config.json"`.
         """
         self._check_component(name, expected_class)
-        return load_json(self.preset, f"{name}/config.json")
+        return load_json(self.preset, f"{name}/{config_file}")
 
     def load_component_weights(self, name, model, convert_weights):
         """Load the weights of a pipeline component into a Keras model.
@@ -197,21 +212,30 @@ class DiffusersPresetLoader(PresetLoader):
     def load_task(self, cls, load_weights, load_task_weights, **kwargs):
         # A task needs at least the tokenizer, so fail before the backbone
         # is loaded (and its weights downloaded) if it cannot be built.
-        self._check_converter_has("convert_tokenizer", cls)
-        if (
-            "preprocessor" not in kwargs
-            and cls.preprocessor_cls is not None
-            and not self.has_component("tokenizer")
-        ):
-            raise ValueError(
-                f"Loading a `{cls.__name__}` needs the `tokenizer` of the "
-                f"diffusers pipeline `{self.pipeline_class}`, but its "
-                "`model_index.json` has no `tokenizer` component. Pass a "
-                "`preprocessor` to `from_preset()`, or load the backbone "
-                "only. Received: "
-                f"tokenizer={self.config.get('tokenizer')!r}"
-            )
+        self._check_converter_has(
+            ("convert_tokenizer", "convert_preprocessor"), cls
+        )
+        if "preprocessor" not in kwargs and cls.preprocessor_cls is not None:
+            for name in getattr(
+                self.converter, "tokenizer_components", ("tokenizer",)
+            ):
+                if self.has_component(name):
+                    continue
+                raise ValueError(
+                    f"Loading a `{cls.__name__}` needs the `{name}` of the "
+                    f"diffusers pipeline `{self.pipeline_class}`, but its "
+                    f"`model_index.json` has no `{name}` component. Pass a "
+                    "`preprocessor` to `from_preset()`, or load the backbone "
+                    f"only. Received: {name}={self.config.get(name)!r}"
+                )
         return super().load_task(cls, load_weights, load_task_weights, **kwargs)
+
+    def load_preprocessor(
+        self, cls, config_file=PREPROCESSOR_CONFIG_FILE, **kwargs
+    ):
+        if hasattr(self.converter, "convert_preprocessor"):
+            return self.converter.convert_preprocessor(cls, self, **kwargs)
+        return super().load_preprocessor(cls, config_file=config_file, **kwargs)
 
     def load_tokenizer(self, cls, config_file=None, **kwargs):
         self._check_converter_has("convert_tokenizer", cls)
