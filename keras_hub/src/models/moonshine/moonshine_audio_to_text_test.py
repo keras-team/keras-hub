@@ -123,14 +123,11 @@ class MoonshineAudioToTextTest(TestCase):
             self.assertAllEqual(inputs["text"], output)
 
     def test_generate_compilation(self):
-        seq_2_seq_lm = MoonshineAudioToText(**self.init_kwargs)
-        seq_2_seq_lm.generate({"audio": keras.random.normal((1, 16000, 1))})
-        first_fn = seq_2_seq_lm.generate_function
-        seq_2_seq_lm.generate({"audio": keras.random.normal((1, 16000, 1))})
-        second_fn = seq_2_seq_lm.generate_function
-        self.assertEqual(first_fn, second_fn)
-        seq_2_seq_lm.compile(sampler="greedy")
-        self.assertIsNone(seq_2_seq_lm.generate_function)
+        self.run_generate_compilation_test(
+            cls=MoonshineAudioToText,
+            init_kwargs=self.init_kwargs,
+            prompt={"audio": keras.random.normal((1, 16000, 1))},
+        )
 
     def test_beam_search(self):
         seq_2_seq_lm = MoonshineAudioToText(**self.init_kwargs)
