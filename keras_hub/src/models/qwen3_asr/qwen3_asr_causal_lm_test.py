@@ -213,20 +213,14 @@ class Qwen3ASRCausalLMTest(TestCase):
             self.assertEqual(output, expected_output)
 
     def test_generate_compilation(self):
-        causal_lm = Qwen3ASRCausalLM(**self.init_kwargs)
-        inputs = {
-            "prompts": " airplane",
-            "audio": np.zeros((16000,), dtype="float32"),
-        }
-
-        causal_lm.generate(inputs)
-        first_fn = causal_lm.generate_function
-        causal_lm.generate(inputs)
-        second_fn = causal_lm.generate_function
-        self.assertEqual(first_fn, second_fn)
-
-        causal_lm.compile(sampler="greedy")
-        self.assertIsNone(causal_lm.generate_function)
+        self.run_generate_compilation_test(
+            cls=Qwen3ASRCausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt={
+                "prompts": " airplane",
+                "audio": np.zeros((16000,), dtype="float32"),
+            },
+        )
 
     @pytest.mark.large
     def test_from_preset_round_trip(self):
