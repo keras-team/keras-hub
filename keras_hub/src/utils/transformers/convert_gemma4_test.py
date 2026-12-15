@@ -62,22 +62,35 @@ def _tiny_text_config():
     }
 
 
-def _tiny_tokenizer_dict(include_video=False):
+# Id the converter used to inject `<|video|>` at when it was missing.
+_LEGACY_VIDEO_TOKEN_ID = 258884
+
+
+def _tiny_tokenizer_dict(video_token_in=(), gene_token_id=None):
+    """A minimal Gemma4-style `tokenizer.json` dict.
+
+    Args:
+        video_token_in: Where to put `<|video|>`: any of `"vocab"` (the
+            `model.vocab` map) and `"added_tokens"`.
+        gene_token_id: If set, pad the vocab with filler tokens so the
+            added gene-symbol token `OXSM` gets this id.
+    """
     tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "▁", "a", "b"]
-    if include_video:
-        tokens.append("<|video|>")
     tokens += [f"<0x{i:02X}>" for i in range(256)]
+    if gene_token_id is not None:
+        tokens += [f"<filler_{i}>" for i in range(gene_token_id - len(tokens))]
     tokens.append("OXSM")
     vocab = {tok: i for i, tok in enumerate(tokens)}
     added = [
         {"id": vocab[t], "content": t, "special": True}
         for t in ("<pad>", "<eos>", "<bos>", "<unk>")
     ]
-    if include_video:
-        added.append(
-            {"id": vocab["<|video|>"], "content": "<|video|>", "special": True}
-        )
     added.append({"id": vocab["OXSM"], "content": "OXSM", "special": False})
+    video_id = len(vocab)
+    if "vocab" in video_token_in:
+        vocab["<|video|>"] = video_id
+    if "added_tokens" in video_token_in:
+        added.append({"id": video_id, "content": "<|video|>", "special": True})
     return {
         "model": {"vocab": vocab, "merges": []},
         "added_tokens": added,
@@ -266,6 +279,31 @@ class ConvertGemma4Test(TestCase):
             self.assertEqual(kwargs["global_head_dim"], 32)
             self.assertEqual(kwargs["num_global_key_value_heads"], expected)
 
+    def test_convert_backbone_config_per_layer_config_sliding_layers(self):
+        # A `sliding_attention` entry equal to the top-level values is
+        # accepted and does not change the global attention settings.
+        cfg = _tiny_text_config()
+        cfg["per_layer_config"] = {
+            "00": {"head_dim": 8, "num_key_value_heads": 2},
+            "01": {"head_dim": 32},
+            "03": {"head_dim": 32},
+        }
+        kwargs = convert_backbone_config(cfg)
+        self.assertEqual(kwargs["head_dim"], 8)
+        self.assertEqual(kwargs["global_head_dim"], 32)
+        self.assertIsNone(kwargs["num_global_key_value_heads"])
+
+    def test_convert_backbone_config_per_layer_config_no_full_attention(self):
+        # No `full_attention` layer: there is no global override to read,
+        # even if legacy keys are present.
+        cfg = _tiny_text_config()
+        cfg["layer_types"] = ["sliding_attention"] * 4
+        cfg["global_head_dim"] = 16
+        cfg["per_layer_config"] = {}
+        kwargs = convert_backbone_config(cfg)
+        self.assertIsNone(kwargs["global_head_dim"])
+        self.assertIsNone(kwargs["num_global_key_value_heads"])
+
     def test_convert_backbone_config_cellgemma_e4b(self):
         # Attention fields of `google/cellgemma-e4b/config.json`, saved with
         # transformers 5.18 in the `per_layer_config` schema.
@@ -351,9 +389,23 @@ class ConvertGemma4Test(TestCase):
             with self.assertRaisesRegex(ValueError, "attention_k_eq_v"):
                 convert_backbone_config(kv_cfg)
 
+        # Overrides on a `sliding_attention` layer that differ from the
+        # top-level value cannot be represented by `Gemma4Backbone`.
+        for override in ({"head_dim": 32}, {"num_key_value_heads": 1}):
+            sliding_cfg = _tiny_text_config()
+            sliding_cfg["attention_k_eq_v"] = True
+            sliding_cfg["per_layer_config"] = {"00": override}
+            with self.assertRaisesRegex(ValueError, "sliding_attention"):
+                convert_backbone_config(sliding_cfg)
+
     def test_convert_tokenizer_without_video_token_preserves_ids(self):
-        tokenizer_dict = _tiny_tokenizer_dict(include_video=False)
+        # Put the gene token above the legacy `<|video|>` id, as in
+        # CellGemma, so injecting `<|video|>` would shift its id.
+        tokenizer_dict = _tiny_tokenizer_dict(
+            gene_token_id=_LEGACY_VIDEO_TOKEN_ID + 6
+        )
         vocab = tokenizer_dict["model"]["vocab"]
+        self.assertGreater(vocab["OXSM"], _LEGACY_VIDEO_TOKEN_ID)
         proto_bytes = _build_sentencepiece_proto(tokenizer_dict)
         proto = sp_pb2.ModelProto()
         proto.ParseFromString(proto_bytes)
@@ -367,10 +419,25 @@ class ConvertGemma4Test(TestCase):
         self.assertEqual(tokenizer.video_placeholder_id, -1)
         self.assertEqual([int(t) for t in tokenizer("OXSM")], [vocab["OXSM"]])
 
-    def test_convert_tokenizer_with_video_token_sets_has_video_tokens(self):
-        tokenizer_dict = _tiny_tokenizer_dict(include_video=True)
+    def test_convert_tokenizer_video_token_in_vocab_only(self):
+        tokenizer_dict = _tiny_tokenizer_dict(video_token_in=("vocab",))
         vocab = tokenizer_dict["model"]["vocab"]
+        added = {t["content"] for t in tokenizer_dict["added_tokens"]}
+        self.assertNotIn("<|video|>", added)
         preset = self._write_preset(tokenizer_config=tokenizer_dict)
         tokenizer = convert_tokenizer(Gemma4Tokenizer, preset)
         self.assertTrue(tokenizer.has_video_tokens)
         self.assertEqual(tokenizer.video_placeholder_id, vocab["<|video|>"])
+
+    def test_convert_tokenizer_video_token_in_added_tokens_only(self):
+        tokenizer_dict = _tiny_tokenizer_dict(video_token_in=("added_tokens",))
+        self.assertNotIn("<|video|>", tokenizer_dict["model"]["vocab"])
+        video_id = next(
+            t["id"]
+            for t in tokenizer_dict["added_tokens"]
+            if t["content"] == "<|video|>"
+        )
+        preset = self._write_preset(tokenizer_config=tokenizer_dict)
+        tokenizer = convert_tokenizer(Gemma4Tokenizer, preset)
+        self.assertTrue(tokenizer.has_video_tokens)
+        self.assertEqual(tokenizer.video_placeholder_id, video_id)

@@ -4,6 +4,7 @@ import numpy as np
 
 from keras_hub.src.models.gemma4.gemma4_audio_encoder import Gemma4AudioEncoder
 from keras_hub.src.models.gemma4.gemma4_backbone import Gemma4Backbone
+from keras_hub.src.models.gemma4.gemma4_tokenizer import AUDIO_PLACEHOLDER_TOKEN
 from keras_hub.src.models.gemma4.gemma4_tokenizer import IMAGE_PLACEHOLDER_TOKEN
 from keras_hub.src.models.gemma4.gemma4_tokenizer import VIDEO_PLACEHOLDER_TOKEN
 from keras_hub.src.models.gemma4.gemma4_vision_encoder import (
@@ -195,6 +196,37 @@ def _read_global_attention_override(text_cfg, key, per_layer_key, default=None):
     return val
 
 
+def _validate_non_global_layer_overrides(text_cfg, defaults):
+    """Reject `per_layer_config` overrides on non-`full_attention` layers.
+
+    `Gemma4Backbone` only supports a separate `head_dim` and KV-head count on
+    `full_attention` layers; every other layer uses the top-level values. A
+    `per_layer_config` entry that asks a `sliding_attention` layer for a
+    different value cannot be represented, so raise instead of silently
+    ignoring it. `defaults` maps each checked key to the default the caller
+    uses when the top-level key is omitted.
+    """
+    per_layer_config = text_cfg.get("per_layer_config")
+    if not per_layer_config:
+        return
+    layer_types = text_cfg.get("layer_types") or []
+    for idx_str, override in per_layer_config.items():
+        idx = int(idx_str)
+        if idx < len(layer_types) and layer_types[idx] == "full_attention":
+            continue
+        for key, default in defaults.items():
+            value = (override or {}).get(key)
+            base = text_cfg.get(key, default)
+            if value is not None and value != base:
+                kind = layer_types[idx] if idx < len(layer_types) else "unknown"
+                raise ValueError(
+                    f"per_layer_config overrides {key!r} on layer {idx} "
+                    f"({kind!r}) to {value}, but the top-level value is "
+                    f"{base}. Gemma4Backbone only supports per-layer "
+                    "overrides on full_attention layers."
+                )
+
+
 def convert_backbone_config(transformers_config):
     """Map a Transformers config dict → Gemma4Backbone keyword arguments."""
     model_type = transformers_config.get("model_type", "gemma4")
@@ -287,6 +319,10 @@ def convert_backbone_config(transformers_config):
         text_cfg, "global_head_dim", "head_dim"
     )
     num_key_value_heads = text_cfg.get("num_key_value_heads", 1)
+    _validate_non_global_layer_overrides(
+        text_cfg,
+        {"head_dim": None, "num_key_value_heads": num_key_value_heads},
+    )
     # Compare per-layer overrides against the same resolved top-level value
     # that the backbone receives, even when the top-level key is omitted.
     num_global_key_value_heads = _read_global_attention_override(
@@ -979,7 +1015,10 @@ def convert_tokenizer(cls, preset, **kwargs):
         IMAGE_PLACEHOLDER_TOKEN in vocab
         or IMAGE_PLACEHOLDER_TOKEN in added_contents
     )
-    has_audio_tokens = "<|audio|>" in vocab or "<|audio|>" in added_contents
+    has_audio_tokens = (
+        AUDIO_PLACEHOLDER_TOKEN in vocab
+        or AUDIO_PLACEHOLDER_TOKEN in added_contents
+    )
     has_video_tokens = (
         VIDEO_PLACEHOLDER_TOKEN in vocab
         or VIDEO_PLACEHOLDER_TOKEN in added_contents
