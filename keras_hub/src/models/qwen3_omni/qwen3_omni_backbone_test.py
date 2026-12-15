@@ -1,3 +1,4 @@
+import keras
 import numpy as np
 import pytest
 from keras import ops
@@ -10,6 +11,9 @@ from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_backbone import (
     Qwen3OmniBackbone,
+)
+from keras_hub.src.models.qwen3_omni.qwen3_omni_decoder import (
+    Qwen3OmniTransformerDecoder,
 )
 from keras_hub.src.models.qwen3_vl.qwen3_vl_vision_encoder import (
     Qwen3VLVisionEncoder,
@@ -105,6 +109,15 @@ class Qwen3OmniBackboneTest(TestCase):
         }
         self.assertAllClose(model(default_inputs), explicit)
 
+    def test_empty_batch(self):
+        model = Qwen3OmniBackbone(**self.init_kwargs)
+        output = model({k: v[:0] for k, v in self.input_data.items()})
+        self.assertEqual(tuple(output.shape), (0, 5, 16))
+
+    def test_padding_mask_input_is_int32(self):
+        model = Qwen3OmniBackbone(**self.init_kwargs)
+        self.assertEqual(model.input["padding_mask"].dtype, "int32")
+
     def test_position_ids_change_output(self):
         model = Qwen3OmniBackbone(**self.init_kwargs)
         # Default weights are small enough to make attention near uniform.
@@ -130,17 +143,61 @@ class Qwen3OmniBackboneTest(TestCase):
         for loss in model.losses:
             self.assertGreater(loss, 0.0, "Auxiliary loss should be positive")
 
+    def test_sparse_experts_use_decoder_activation(self):
+        decoder = Qwen3OmniTransformerDecoder(
+            intermediate_dim=32,
+            num_query_heads=4,
+            num_key_value_heads=2,
+            moe_intermediate_dim=16,
+            head_dim=8,
+            num_experts=4,
+            top_k=2,
+            mrope_section=[2, 1, 1],
+            activation="gelu",
+        )
+        decoder.build((None, None, 16))
+        self.assertEqual(
+            keras.activations.serialize(
+                decoder.sparse_moe.expert_bank.activation
+            ),
+            "gelu",
+        )
+
     def test_sparse_layer_layout_matches_hf_indexing(self):
         # HF marks layer `i` sparse when `(i + 1) % decoder_sparse_step == 0`;
         # the converter ports expert weights with that same indexing, so the
         # backbone architecture must agree or weights land in dense layers.
         kwargs = dict(self.init_kwargs)
-        kwargs["num_hidden_layers"] = 4
+        kwargs["num_layers"] = 4
         kwargs["decoder_sparse_step"] = 2
         model = Qwen3OmniBackbone(**kwargs)
         sparse = [layer.is_sparse_mlp for layer in model.transformer_layers]
         # layers 1 and 3 (zero-based) are sparse, 0 and 2 are dense.
         self.assertEqual(sparse, [False, True, False, True])
+        # The forward pass exercises the dense FFN of layers 0 and 2.
+        output = model(self.input_data)
+        self.assertEqual(ops.shape(output), (2, 5, 16))
+
+    def test_mlp_only_layers_stay_dense(self):
+        # Every layer is sparse at the default sparse step of one, except
+        # the layers listed in `mlp_only_layers`.
+        model = Qwen3OmniBackbone(
+            **dict(self.init_kwargs, mlp_only_layers=[1, 2])
+        )
+        sparse = [layer.is_sparse_mlp for layer in model.transformer_layers]
+        self.assertEqual(sparse, [True, False, False, True])
+        self.assertTrue(hasattr(model.transformer_layers[0], "sparse_moe"))
+        self.assertTrue(hasattr(model.transformer_layers[1], "dense_mlp"))
+        self.assertTrue(hasattr(model.transformer_layers[2], "dense_mlp"))
+        output = model(self.input_data)
+        self.assertEqual(ops.shape(output), (2, 5, 16))
+
+    def test_dropout_forward(self):
+        model = Qwen3OmniBackbone(**dict(self.init_kwargs, dropout=0.5))
+        self.assertAllClose(model(self.input_data), model(self.input_data))
+        first = ops.convert_to_numpy(model(self.input_data, training=True))
+        second = ops.convert_to_numpy(model(self.input_data, training=True))
+        self.assertGreater(np.abs(first - second).max(), 1e-6)
 
     def test_tie_word_embeddings(self):
         untied = Qwen3OmniBackbone(**self.init_kwargs)
@@ -207,9 +264,79 @@ class Qwen3OmniMultimodalBackboneTest(TestCase):
             expected_output_shape=(1, 10, 16),
             variable_length_data=[self._inputs(n) for n in (8, 9)],
             # The media towers are built outside the policy under test.
+            # `test_mixed_bfloat16_forward` covers mixed precision.
             run_mixed_precision_check=False,
             run_quantization_check=False,
         )
+
+    def test_functional_symbolic_text_inputs(self):
+        backbone = Qwen3OmniBackbone(**self.init_kwargs)
+        data = {
+            "token_ids": np.arange(10, dtype="int32").reshape(2, 5),
+            "padding_mask": np.ones((2, 5), dtype="int32"),
+        }
+        # Unknown and known sequence lengths, with an unknown batch size.
+        for seq_len in (None, 5):
+            inputs = {
+                "token_ids": keras.Input((seq_len,), dtype="int32"),
+                "padding_mask": keras.Input((seq_len,), dtype="int32"),
+            }
+            model = keras.Model(inputs, backbone(inputs))
+            self.assertEqual(model.output.shape, (None, seq_len, 16))
+            self.assertAllClose(model(data), backbone(data))
+
+    def test_mixed_bfloat16_forward(self):
+        previous = keras.mixed_precision.global_policy()
+        keras.mixed_precision.set_global_policy("mixed_bfloat16")
+        try:
+            # The vision tower runs in float32 by default, whatever the
+            # global policy, or in the dtype it is given.
+            for vision_dtype, vision_compute_dtype in [
+                (None, "float32"),
+                ("mixed_bfloat16", "bfloat16"),
+            ]:
+                config = self.vision_encoder.get_config()
+                config["dtype"] = vision_dtype
+                vision_encoder = Qwen3VLVisionEncoder.from_config(config)
+                for layer in (
+                    vision_encoder,
+                    vision_encoder.get_layer("blocks_0"),
+                ):
+                    self.assertEqual(layer.compute_dtype, vision_compute_dtype)
+                backbone = Qwen3OmniBackbone(
+                    **dict(self.init_kwargs, vision_encoder=vision_encoder)
+                )
+                self.assertEqual(backbone.compute_dtype, "bfloat16")
+                output = backbone(self.input_data)
+                self.assertDTypeEqual(output, "bfloat16")
+                output = ops.convert_to_numpy(ops.cast(output, "float32"))
+                self.assertTrue(np.all(np.isfinite(output)))
+        finally:
+            keras.mixed_precision.set_global_policy(previous)
+
+    def test_single_frame_pixels_match_repeated_frames(self):
+        model = Qwen3OmniBackbone(**self.init_kwargs)
+        still = dict(self.input_data)
+        still["pixel_values"] = self.input_data["pixel_values"][:, :, :1]
+        repeated = dict(self.input_data)
+        repeated["pixel_values"] = np.repeat(still["pixel_values"], 2, axis=2)
+        # A still frame sums the patch kernel over time before the matmul.
+        self.assertAllClose(model(still), model(repeated), atol=_atol())
+
+    def test_bfloat16_preset_reloads_in_float32(self):
+        vision_encoder = Qwen3VLVisionEncoder(
+            **self.vision_encoder.get_config() | {"dtype": "bfloat16"}
+        )
+        model = Qwen3OmniBackbone(
+            **dict(self.init_kwargs, vision_encoder=vision_encoder),
+            dtype="bfloat16",
+        )
+        preset_dir = self.get_temp_dir()
+        model.save_to_preset(preset_dir)
+        revived = Qwen3OmniBackbone.from_preset(preset_dir, dtype="float32")
+        self.assertEqual(revived.dtype_policy.name, "float32")
+        self.assertEqual(revived.vision_encoder.dtype_policy.name, "float32")
+        self.assertEqual(revived.audio_encoder.dtype_policy.name, "float32")
 
     def test_audio_inputs_keep_output_shape(self):
         model = Qwen3OmniBackbone(**self.init_kwargs)
@@ -223,6 +350,31 @@ class Qwen3OmniMultimodalBackboneTest(TestCase):
         )
         output = model({k: self.input_data[k] for k in keys})
         self.assertEqual(ops.shape(output), (1, 10, 16))
+        # Causal attention keeps the positions before audio tokens
+        # identical to the text-only call; the audio tokens and
+        # the positions attending to them move.
+        text_output = model({k: self.input_data[k] for k in keys[:3]})
+        self.assertAllClose(output[:, :6], text_output[:, :6], atol=_atol())
+        difference = np.abs(
+            ops.convert_to_numpy(output[:, 6:])
+            - ops.convert_to_numpy(text_output[:, 6:])
+        )
+        self.assertGreater(difference.max(), 1e-6)
+
+    def test_vision_inputs_keep_output_shape(self):
+        model = Qwen3OmniBackbone(**self.init_kwargs)
+        keys = (
+            "token_ids",
+            "padding_mask",
+            "position_ids",
+            "pixel_values",
+            "image_grid_thw",
+            "vision_indices",
+        )
+        output = model({k: self.input_data[k] for k in keys})
+        self.assertEqual(ops.shape(output), (1, 10, 16))
+        output = ops.convert_to_numpy(output)
+        self.assertTrue(np.all(np.isfinite(output)))
 
     def test_vision_and_audio_inputs_keep_output_shape(self):
         model = Qwen3OmniBackbone(**self.init_kwargs)

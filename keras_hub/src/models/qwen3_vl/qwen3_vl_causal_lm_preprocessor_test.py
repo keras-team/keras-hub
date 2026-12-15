@@ -792,7 +792,9 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
         return processor, Qwen3VLModel(config)
 
     def assert_matches_hf(self, prompts, images, videos, video_fps):
-        processor, model = self.build_hf_reference()
+        if not hasattr(self, "_hf_reference"):
+            self._hf_reference = self.build_hf_reference()
+        processor, model = self._hf_reference
         # HF takes pre-sampled frames together with their source indices.
         sampled, metadata = [], []
         for per_sample, fps_list in zip(videos, video_fps):
@@ -890,73 +892,75 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
     @pytest.mark.skipif(
         torch is None, reason="Requires torch, torchvision and transformers."
     )
-    def test_matches_hf_image(self):
-        self.assert_matches_hf([IMAGE_PROMPT], [[self.image]], [None], [None])
-
-    @pytest.mark.skipif(
-        torch is None
-        or transformers is None
-        or version.parse(transformers.__version__) < version.parse("5.25.0"),
-        reason="Requires torch, torchvision and transformers>=5.25.0.",
-    )
-    def test_matches_hf_wrapped_video_marker(self):
-        # The chat template wraps the marker in vision start and end tokens.
-        self.assert_matches_hf([VIDEO_PROMPT], [None], [[self.video]], [[2.0]])
-
-    @pytest.mark.skipif(
-        torch is None, reason="Requires torch, torchvision and transformers."
-    )
-    def test_matches_hf_video_with_several_chunks(self):
-        # 12 frames at 6 fps keep 4 frames, which is two temporal chunks.
-        video = np.repeat(self.video, 2, axis=0)
-        hf, x = self.assert_matches_hf(
-            [BARE_VIDEO_PROMPT], [None], [[video]], [[6.0]]
-        )
-        self.assertAllEqual(hf["video_grid_thw"].numpy(), [[2, 4, 4]])
-        self.assertAllEqual(x["image_grid_thw"], [[[2, 4, 4]]])
-
-    @pytest.mark.skipif(
-        torch is None, reason="Requires torch, torchvision and transformers."
-    )
-    def test_matches_hf_odd_frame_count(self):
-        # 10 frames at 4 fps sample 5 frames at 2 fps. They are padded to 6,
-        # and the last chunk repeats the last index in its timestamp.
-        video = np.concatenate([self.video, self.video])[:10]
-        indices = self.video_converter.sample_frame_indices(len(video), 4.0)
-        self.assertLen(indices, 5)
-        hf, x = self.assert_matches_hf(
-            [BARE_VIDEO_PROMPT], [None], [[video]], [[4.0]]
-        )
-        self.assertAllEqual(hf["video_grid_thw"].numpy(), [[3, 4, 4]])
-
-    @pytest.mark.skipif(
-        torch is None, reason="Requires torch, torchvision and transformers."
-    )
-    def test_matches_hf_resized_images(self):
+    def test_matches_hf(self):
         rng = np.random.RandomState(1)
-        for shape in (
-            (8, 12, 3),  # Not square.
-            # Fewer than `min_pixels`, so upscaled. A leading 3 would read as
-            # channels first in HF.
-            (2, 3, 3),
-            (40, 40, 3),  # More than `max_pixels`, so downscaled.
-        ):
-            image = rng.randint(0, 255, shape).astype("uint8")
-            self.assert_matches_hf([IMAGE_PROMPT], [[image]], [None], [None])
 
-    @pytest.mark.skipif(
-        torch is None, reason="Requires torch, torchvision and transformers."
-    )
-    def test_matches_hf_mixed_batch(self):
-        video = np.repeat(self.video, 2, axis=0)
-        prompts = [
-            IMAGE_PROMPT + " " + BARE_VIDEO_PROMPT + " " + IMAGE_PROMPT,
-            "air at",
-            BARE_VIDEO_PROMPT,
-        ]
-        self.assert_matches_hf(
-            prompts,
-            [[self.image, self.image[::-1].copy()], None, []],
-            [[video], None, [self.video]],
-            [[6.0], None, [6.0]],
-        )
+        def resized(shape):
+            return rng.randint(0, 255, shape).astype("uint8")
+
+        long_video = np.repeat(self.video, 2, axis=0)
+        cases = {
+            "image": ([IMAGE_PROMPT], [[self.image]], [None], [None]),
+            # Not square.
+            "nonsquare_image": (
+                [IMAGE_PROMPT],
+                [[resized((8, 12, 3))]],
+                [None],
+                [None],
+            ),
+            # Below `min_pixels`, so upscaled.
+            "upscaled_image": (
+                [IMAGE_PROMPT],
+                [[resized((2, 3, 3))]],
+                [None],
+                [None],
+            ),
+            # Above `max_pixels`, so downscaled.
+            "downscaled_image": (
+                [IMAGE_PROMPT],
+                [[resized((40, 40, 3))]],
+                [None],
+                [None],
+            ),
+            "mixed_batch": (
+                [
+                    IMAGE_PROMPT + " " + BARE_VIDEO_PROMPT + " " + IMAGE_PROMPT,
+                    "air at",
+                    BARE_VIDEO_PROMPT,
+                ],
+                [[self.image, self.image[::-1].copy()], None, []],
+                [[long_video], None, [self.video]],
+                [[6.0], None, [6.0]],
+            ),
+        }
+        if transformers is not None and version.parse(
+            transformers.__version__
+        ) >= version.parse("5.25.0"):
+            # The chat template wraps the marker in vision tokens.
+            cases["wrapped_video_marker"] = (
+                [VIDEO_PROMPT],
+                [None],
+                [[self.video]],
+                [[2.0]],
+            )
+        for name, args in cases.items():
+            with self.subTest(case=name):
+                self.assert_matches_hf(*args)
+
+        with self.subTest(case="video_with_several_chunks"):
+            # 12 frames at 6 fps keep 4 frames, which is two temporal chunks.
+            hf, x = self.assert_matches_hf(
+                [BARE_VIDEO_PROMPT], [None], [[long_video]], [[6.0]]
+            )
+            self.assertAllEqual(hf["video_grid_thw"].numpy(), [[2, 4, 4]])
+            self.assertAllEqual(x["image_grid_thw"], [[[2, 4, 4]]])
+
+        with self.subTest(case="odd_frame_count"):
+            # 10 frames at 4 fps sample 5 frames, padded to 6.
+            video = np.concatenate([self.video, self.video])[:10]
+            indices = self.video_converter.sample_frame_indices(len(video), 4.0)
+            self.assertLen(indices, 5)
+            hf, x = self.assert_matches_hf(
+                [BARE_VIDEO_PROMPT], [None], [[video]], [[4.0]]
+            )
+            self.assertAllEqual(hf["video_grid_thw"].numpy(), [[3, 4, 4]])

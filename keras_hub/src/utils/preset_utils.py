@@ -951,6 +951,9 @@ class KerasPresetSaver:
         # converter uses internally, or the default one every video
         # converter builds) are restored through their parent's config.
         covered = set()
+        direct_layer_ids = {
+            id(layer) for layer in getattr(preprocessor, "_layers", ())
+        }
         for layer in preprocessor._flatten_layers(include_self=False):
             if id(layer) in covered:
                 continue
@@ -959,6 +962,7 @@ class KerasPresetSaver:
                 covered.update(
                     id(nested)
                     for nested in layer._flatten_layers(include_self=False)
+                    if id(nested) not in direct_layer_ids
                 )
 
     def _recursive_pop(self, config, key):

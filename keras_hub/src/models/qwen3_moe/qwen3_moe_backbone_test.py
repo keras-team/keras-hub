@@ -1,7 +1,15 @@
+import keras
+import numpy as np
 import pytest
 from keras import ops
 
 from keras_hub.src.models.qwen3_moe.qwen3_moe_backbone import Qwen3MoeBackbone
+from keras_hub.src.models.qwen3_moe.qwen3_moe_decoder import (
+    Qwen3MoeTransformerDecoder,
+)
+from keras_hub.src.models.qwen3_moe.qwen3_moe_decoder import (
+    compute_load_balancing_loss,
+)
 from keras_hub.src.tests.test_case import TestCase
 
 
@@ -39,8 +47,6 @@ class Qwen3MoeBackboneTest(TestCase):
         # HF computes the router softmax in float32 even in bf16 models:
         # bf16 rounding of the router probabilities otherwise flips the
         # discrete expert selection and diverges the whole mixture.
-        import keras
-
         kwargs = dict(self.init_kwargs)
         kwargs["dtype"] = "bfloat16"
         backbone = Qwen3MoeBackbone(**kwargs)
@@ -56,6 +62,80 @@ class Qwen3MoeBackboneTest(TestCase):
             backbone(self.input_data)
         finally:
             keras.ops.softmax = original
+        self.assertTrue(len(seen) > 0)
+        self.assertEqual(set(seen), {"float32"})
+
+    def test_load_balancing_loss_uses_float32(self):
+        rng = np.random.RandomState(0)
+        logits = ops.convert_to_tensor(
+            rng.normal(size=(8, 4)).astype("float32")
+        )
+        logits = ops.cast(logits, "bfloat16")
+        loss = compute_load_balancing_loss(logits, 4, 2)
+        expected = compute_load_balancing_loss(
+            ops.cast(logits, "float32"), 4, 2
+        )
+        self.assertAllClose(loss, expected, atol=0.0, rtol=0.0)
+
+    def test_decoder_wires_config_to_sublayers(self):
+        decoder = Qwen3MoeTransformerDecoder(
+            intermediate_dim=32,
+            num_query_heads=4,
+            num_key_value_heads=2,
+            moe_intermediate_dim=16,
+            num_experts=4,
+            top_k=2,
+            norm_top_k_prob=True,
+            is_sparse_mlp=True,
+            head_dim=4,
+            activation="gelu",
+            layer_norm_epsilon=1e-3,
+        )
+        decoder.build((None, None, 16))
+        self.assertEqual(
+            keras.activations.serialize(decoder.mlp.expert_bank.activation),
+            "gelu",
+        )
+        self.assertEqual(decoder._self_attention_layer.layer_norm_epsilon, 1e-3)
+
+        dense = Qwen3MoeTransformerDecoder(
+            intermediate_dim=32,
+            num_query_heads=4,
+            num_key_value_heads=2,
+            moe_intermediate_dim=16,
+            num_experts=4,
+            top_k=2,
+            norm_top_k_prob=True,
+            is_sparse_mlp=False,
+            head_dim=4,
+            activation="gelu",
+            kernel_initializer="zeros",
+        )
+        dense.build((None, None, 16))
+        self.assertEqual(dense.mlp.activation_fn, "gelu")
+        self.assertIsInstance(
+            dense.mlp.kernel_initializer, keras.initializers.Zeros
+        )
+
+    def test_expert_activation_uses_float32(self):
+        # torch computes the activation in float32 internally even for bf16
+        # inputs, so the experts cast like the dense mlp does.
+        kwargs = dict(self.init_kwargs)
+        kwargs["dtype"] = "bfloat16"
+        backbone = Qwen3MoeBackbone(**kwargs)
+        seen = []
+        for layer in backbone._flatten_layers(include_self=False):
+            expert_bank = getattr(layer, "expert_bank", None)
+            if expert_bank is None:
+                continue
+            activation = expert_bank.activation
+
+            def spy(x, activation=activation):
+                seen.append(keras.backend.standardize_dtype(x.dtype))
+                return activation(x)
+
+            expert_bank.activation = spy
+        backbone(self.input_data)
         self.assertTrue(len(seen) > 0)
         self.assertEqual(set(seen), {"float32"})
 

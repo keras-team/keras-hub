@@ -1,4 +1,4 @@
-import contextlib
+import copy
 import json
 import os
 from unittest import mock
@@ -9,21 +9,28 @@ import pytest
 
 from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.causal_lm import CausalLM
+from keras_hub.src.models.qwen3_omni.qwen3_omni_audio_converter import (
+    Qwen3OmniAudioConverter,
+)
 from keras_hub.src.models.qwen3_omni.qwen3_omni_backbone import (
     Qwen3OmniBackbone,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_causal_lm import (
     Qwen3OmniCausalLM,
 )
+from keras_hub.src.models.qwen3_omni.qwen3_omni_image_converter import (
+    Qwen3OmniImageConverter,
+)
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.tests.test_utils import full_precision_matmul
 from keras_hub.src.tokenizers.byte_pair_tokenizer import bytes_to_unicode
-from keras_hub.src.utils.tensor_utils import tf
 from keras_hub.src.utils.transformers import convert_qwen3_omni
 from keras_hub.src.utils.transformers.safetensor_utils import SafetensorLoader
 
 try:
     import torch
     from safetensors import safe_open
+    from safetensors.numpy import save_file
     from transformers import Qwen3OmniMoeConfig
     from transformers import Qwen3OmniMoeForConditionalGeneration
     from transformers import Qwen3OmniMoeProcessor
@@ -53,36 +60,6 @@ IMAGE_MARKER = "<|vision_start|><|image_pad|><|vision_end|>"
 VIDEO_MARKER = "<|vision_start|><|video_pad|><|vision_end|>"
 AUDIO_MARKER = "<|audio_start|><|audio_pad|><|audio_end|>"
 VIDEO_FPS = 2.0
-
-
-@contextlib.contextmanager
-def _full_precision_matmul():
-    """Disable reduced-precision matmuls for numerical parity checks."""
-    backend = keras.config.backend()
-    if backend == "jax":
-        import jax
-
-        with jax.default_matmul_precision("highest"):
-            yield
-    elif backend == "tensorflow":
-        enabled = tf.config.experimental.tensor_float_32_execution_enabled()
-        tf.config.experimental.enable_tensor_float_32_execution(False)
-        try:
-            yield
-        finally:
-            tf.config.experimental.enable_tensor_float_32_execution(enabled)
-    elif backend == "torch":
-        matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
-        cudnn_tf32 = torch.backends.cudnn.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        try:
-            yield
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
-            torch.backends.cudnn.allow_tf32 = cudnn_tf32
-    else:
-        yield
 
 
 def _tokenizer_assets():
@@ -367,9 +344,9 @@ class TestQwen3OmniConverter(TestCase):
             for key, value in preprocessed.items()
             if key in input_names
         }
-        with _full_precision_matmul():
-            hidden = causal_lm.backbone(feed)
-            logits = causal_lm.backbone.token_embedding(hidden, reverse=True)
+        with full_precision_matmul():
+            # the functional model output is the reverse-embedding logits.
+            logits = causal_lm(feed)
         token_ids = keras.ops.convert_to_numpy(preprocessed["token_ids"])[0]
         padding_mask = keras.ops.convert_to_numpy(preprocessed["padding_mask"])[
             0
@@ -497,25 +474,132 @@ class TestQwen3OmniConverter(TestCase):
         self.assertEqual(keras_config["top_k"], 2)
         self.assertEqual(keras_config["rope_max_wavelength"], 1000000.0)
         self.assertEqual(keras_config["mrope_section"], (4, 2, 2))
+        self.assertEqual(keras_config["dropout"], 0.0)
         vision_encoder = keras_config["vision_encoder"]
         self.assertEqual(vision_encoder.depth, 27)
         self.assertEqual(
             list(vision_encoder.deepstack_visual_indexes), [8, 16, 24]
         )
+        self.assertEqual(vision_encoder.num_position_embeddings, 2304)
         audio_encoder = keras_config["audio_encoder"]
         self.assertEqual(audio_encoder.num_mel_bins, 128)
         self.assertEqual(audio_encoder.num_layers, 2)
-        self.assertEqual(keras_config["audio_projector"].output_dim, 64)
+        self.assertEqual(audio_encoder.dropout, 0.0)
+        self.assertEqual(audio_encoder.max_position_embeddings, 13)
+        self.assertTrue(audio_encoder.pad_to_longest_chunk)
+        audio_projector = keras_config["audio_projector"]
+        self.assertEqual(audio_projector.output_dim, 64)
+        self.assertEqual(
+            keras.activations.serialize(audio_projector.activation), "gelu"
+        )
 
         preprocessor_config = convert_qwen3_omni.load_preprocessor_config(
             preset, config
         )
         self.assertEqual(preprocessor_config["position_id_per_seconds"], 13.0)
 
-        # `num_experts` is a strict read, not an optional config value.
-        del config["thinker_config"]["text_config"]["num_experts"]
-        with self.assertRaises(KeyError):
-            convert_qwen3_omni.convert_backbone_config(config)
+        # These are strict `config[key]` reads, not optional config values.
+        for section, key in [
+            ("text_config", "num_experts"),
+            ("text_config", "head_dim"),
+            ("text_config", "attention_dropout"),
+            ("text_config", "tie_word_embeddings"),
+            # The legacy layout has no `rope_parameters`, so the rope
+            # config is a strict read of `rope_scaling`.
+            ("text_config", "rope_scaling"),
+            ("audio_config", "num_mel_bins"),
+            ("audio_config", "activation_function"),
+            ("vision_config", "depth"),
+        ]:
+            with self.subTest(section=section, key=key):
+                broken = copy.deepcopy(config)
+                del broken["thinker_config"][section][key]
+                with self.assertRaises(KeyError):
+                    convert_qwen3_omni.convert_backbone_config(broken)
+
+    def _write_fake_checkpoint(self, name, keys_by_file):
+        """Write tiny fake safetensors files, indexed when sharded."""
+        preset = os.path.join(self.get_temp_dir(), name)
+        os.makedirs(preset)
+        for fname, keys in keys_by_file.items():
+            tensors = {key: np.zeros((2, 2), dtype="float32") for key in keys}
+            save_file(tensors, os.path.join(preset, fname))
+        if len(keys_by_file) > 1:
+            weight_map = {
+                key: fname
+                for fname, keys in keys_by_file.items()
+                for key in keys
+            }
+            index_path = os.path.join(preset, "model.safetensors.index.json")
+            with open(index_path, "w") as index_file:
+                json.dump({"weight_map": weight_map}, index_file)
+        return preset
+
+    def _fake_checkpoints(self, stem, keys):
+        """The same keys as a single-file and a sharded checkpoint."""
+        mid = (len(keys) + 1) // 2
+        return {
+            "single": self._write_fake_checkpoint(
+                f"{stem}_single", {"model.safetensors": keys}
+            ),
+            "sharded": self._write_fake_checkpoint(
+                f"{stem}_sharded",
+                {
+                    "model-00001-of-00002.safetensors": keys[:mid],
+                    "model-00002-of-00002.safetensors": keys[mid:],
+                },
+            ),
+        }
+
+    def _audit(self, loader, ported):
+        # porting opens the checkpoint files, which caches their keys.
+        for key in ported:
+            loader.get_tensor(key)
+        convert_qwen3_omni._audit_weights(None, loader, ported)
+
+    @requires_torch
+    def test_audit_weights_passes_when_all_keys_ported(self):
+        keys = ["model.embed_tokens.weight", "model.norm.weight"]
+        for layout, preset in self._fake_checkpoints("ported", keys).items():
+            with self.subTest(layout=layout):
+                with SafetensorLoader(preset) as loader:
+                    self._audit(loader, set(keys))
+
+    @requires_torch
+    def test_audit_weights_resolves_thinker_prefix(self):
+        # Released checkpoints store every thinker key with a `thinker.`
+        # prefix; the ported keys are written without it.
+        keys = [
+            "thinker.model.embed_tokens.weight",
+            "thinker.model.norm.weight",
+        ]
+        ported = {"model.embed_tokens.weight", "model.norm.weight"}
+        for layout, preset in self._fake_checkpoints("prefix", keys).items():
+            with self.subTest(layout=layout):
+                with SafetensorLoader(preset) as loader:
+                    self._audit(loader, ported)
+
+    @requires_torch
+    def test_audit_weights_skips_talker_mtp_code2wav(self):
+        keys = [
+            "model.embed_tokens.weight",
+            "talker.model.embed_tokens.weight",
+            "mtp.model.layers.0.weight",
+            "code2wav.conv1.weight",
+        ]
+        for layout, preset in self._fake_checkpoints("skips", keys).items():
+            with self.subTest(layout=layout):
+                with SafetensorLoader(preset) as loader:
+                    self._audit(loader, {"model.embed_tokens.weight"})
+
+    @requires_torch
+    def test_audit_weights_fails_on_unported_key(self):
+        keys = ["model.embed_tokens.weight", "model.norm.weight"]
+        for layout, preset in self._fake_checkpoints("unported", keys).items():
+            with self.subTest(layout=layout):
+                with SafetensorLoader(preset) as loader:
+                    with self.assertRaisesRegex(ValueError, "model.norm"):
+                        self._audit(loader, {"model.embed_tokens.weight"})
 
     @requires_torch
     def test_causal_lm_logits_match_hf_with_media(self):
@@ -523,6 +607,15 @@ class TestQwen3OmniConverter(TestCase):
         causal_lm = self._load_causal_lm_with_weight_audit(preset)
         self.assertIsInstance(causal_lm, Qwen3OmniCausalLM)
         self.assertIsInstance(causal_lm.backbone, Qwen3OmniBackbone)
+        preprocessor = causal_lm.preprocessor
+        self.assertIsInstance(
+            preprocessor.image_converter, Qwen3OmniImageConverter
+        )
+        self.assertIsInstance(
+            preprocessor.audio_converter, Qwen3OmniAudioConverter
+        )
+        # HF has no minimum clip length, unlike the ASR converter.
+        self.assertEqual(preprocessor.audio_converter.min_length, 0)
 
         for name, case in _media_cases().items():
             with self.subTest(case=name):
@@ -543,16 +636,21 @@ class TestQwen3OmniConverter(TestCase):
                 self.assertEqual(hf_logits.shape, valid_logits.shape)
                 self.assertAllClose(valid_logits, hf_logits, atol=1e-3, rtol=0)
 
-    @pytest.mark.extra_large
+    @requires_torch
+    @pytest.mark.large
     def test_convert_preset(self):
-        model = Qwen3OmniCausalLM.from_preset(
-            "hf://Qwen/Qwen3-Omni-30B-A3B-Thinking"
-        )
-        prompt = "What is Keras?"
+        preset = self._save_tiny()
+        model = Qwen3OmniCausalLM.from_preset(preset)
+        self.assertIsInstance(model, Qwen3OmniCausalLM)
+        self.assertIsInstance(model.backbone, Qwen3OmniBackbone)
+        prompt = "<|im_start|>user\n airplane at airport<|im_end|>\n"
         output = model.generate([prompt], max_length=15)
-        self.assertIsNotNone(output)
+        self.assertLen(output, 1)
+        self.assertIsInstance(output[0], str)
+        # the special tokens are stripped, the prompt text stays.
+        self.assertTrue(output[0].startswith("user\n airplane at airport"))
 
-    @pytest.mark.extra_large
+    @pytest.mark.large
     def test_class_detection(self):
         preset_name = "hf://Qwen/Qwen3-Omni-30B-A3B-Thinking"
         model = CausalLM.from_preset(

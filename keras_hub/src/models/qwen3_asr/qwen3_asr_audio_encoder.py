@@ -22,6 +22,13 @@ def compute_sinusoidal_positional_embedding(
     return pos_emb
 
 
+def _cnn_output_length(length):
+    """Length after the three kernel-3 stride-2 convolutions, padding 1."""
+    for _ in range(3):
+        length = (length + 2 - 3) // 2 + 1
+    return length
+
+
 class Qwen3AudioEncoderTransformerLayer(keras.layers.Layer):
     def __init__(
         self,
@@ -236,9 +243,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
                 f"n_window_infer={n_window_infer}, n_window={n_window}."
             )
         self.chunk_len = n_window * 2
-        time_steps = self.chunk_len
-        for _ in range(3):
-            time_steps = (time_steps + 2 - 3) // 2 + 1
+        time_steps = _cnn_output_length(self.chunk_len)
         if time_steps > max_position_embeddings:
             raise ValueError(
                 f"Post-CNN chunk length ({time_steps}) exceeds "
@@ -318,9 +323,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
 
     def build(self, input_features_shape=None, input_features_mask_shape=None):
         freq_bins = self.num_mel_bins
-        # Exact PyTorch padding: (I + 2*1 - 3)//2 + 1
-        for _ in range(3):
-            freq_bins = (freq_bins + 2 - 3) // 2 + 1
+        freq_bins = _cnn_output_length(freq_bins)
         conv_out_dim = self.downsample_hidden_size * freq_bins
 
         self.conv2d1.build((None, None, None, 1))
@@ -333,13 +336,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
         self.built = True
 
     def _post_cnn_length(self, lengths):
-        for _ in range(3):
-            lengths = ops.where(
-                lengths > 0,
-                (lengths + 2 - 3) // 2 + 1,
-                ops.zeros_like(lengths),
-            )
-        return lengths
+        return _cnn_output_length(lengths)
 
     def call(self, input_features, input_features_mask):
         # input_features: (B, T, F)
@@ -354,12 +351,11 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
         T = ops.shape(x)[1]
         chunk_len = self.chunk_len
         static_T = input_features.shape[1]
-        if (
-            self.pad_to_longest_chunk
-            and static_T is not None
-            and static_T < self.chunk_len
-        ):
-            chunk_len = static_T
+        if self.pad_to_longest_chunk:
+            if static_T is None and T is not None:
+                chunk_len = ops.minimum(T, chunk_len)
+            elif static_T is not None and static_T < self.chunk_len:
+                chunk_len = static_T
 
         pad_len = (chunk_len - (T % chunk_len)) % chunk_len
         x = ops.pad(x, [[0, 0], [0, pad_len], [0, 0]])
@@ -386,7 +382,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
         conv_out = self.conv2d3(conv_out)
 
         freq_bins = conv_out.shape[1]
-        time_steps = conv_out.shape[2]
+        time_steps = ops.shape(conv_out)[2]
         conv_channels = conv_out.shape[3]
 
         # Permute to (B*num_chunks, T_after_cnn, C, F) ->
@@ -477,14 +473,14 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
 
     def compute_output_spec(self, input_features, input_features_mask):
         T = input_features.shape[1]
-        if T is not None:
+        if T == 0:
+            output_len = 0
+        elif T is not None:
             chunk_len = self.chunk_len
             if self.pad_to_longest_chunk and T < self.chunk_len:
                 chunk_len = T
             num_chunks = (T + chunk_len - 1) // chunk_len
-            rows = chunk_len
-            for _ in range(3):
-                rows = (rows + 2 - 3) // 2 + 1
+            rows = _cnn_output_length(chunk_len)
             output_len = num_chunks * rows
         else:
             output_len = None

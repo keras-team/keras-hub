@@ -28,9 +28,9 @@ def compute_load_balancing_loss(
     Returns:
         Scalar tensor representing the auxiliary loss.
     """
-    # Compute routing probabilities
+    # compute routing probabilities in float32, as in the router itself.
     routing_weights = ops.softmax(
-        router_logits, axis=-1
+        ops.cast(router_logits, "float32"), axis=-1
     )  # Shape: (batch_size * seq_len, num_experts)
 
     # Get top-k experts
@@ -242,7 +242,11 @@ class Qwen3MoeExperts(keras.layers.Layer):
             "th,ehm->etm", hidden_states, self._expert_feedforward_gate_dense
         )
         gate, up = ops.split(gate_up, 2, axis=-1)
-        hidden = up * self.activation(gate)
+        # torch computes the activation in float32 internally
+        gate = ops.cast(gate, "float32")
+        gate = self.activation(gate)
+        gate = ops.cast(gate, self.compute_dtype)
+        hidden = up * gate
         out = ops.einsum(
             "eti,eih->eth", hidden, self._expert_feedforward_output_dense
         )
@@ -265,6 +269,8 @@ class Qwen3SparseMoeBlock(keras.layers.Layer):
         top_k (int): The number of experts to route each token to.
         norm_top_k_prob (bool): If True, normalize the probabilities of the
             top-k experts.
+        activation (str, optional): The activation function to use within
+            each expert. Defaults to "silu".
         kernel_initializer (str, optional): The initializer for kernel weights.
             Defaults to "glorot_uniform".
         layer_norm_epsilon (float, optional): Epsilon for layer normalization.
@@ -280,6 +286,7 @@ class Qwen3SparseMoeBlock(keras.layers.Layer):
         num_experts,
         top_k,
         norm_top_k_prob,
+        activation="silu",
         kernel_initializer="glorot_uniform",
         layer_norm_epsilon=1e-6,
         router_aux_loss_coefficient=0.01,
@@ -291,6 +298,7 @@ class Qwen3SparseMoeBlock(keras.layers.Layer):
         self.num_experts = num_experts
         self.top_k = top_k
         self.norm_top_k_prob = norm_top_k_prob
+        self.activation = activation
         self.kernel_initializer = kernel_initializer
         self.layer_norm_epsilon = layer_norm_epsilon
         self.router_aux_loss_coefficient = router_aux_loss_coefficient
@@ -314,6 +322,7 @@ class Qwen3SparseMoeBlock(keras.layers.Layer):
             num_experts=self.num_experts,
             hidden_dim=self.hidden_dim,
             intermediate_dim=self.intermediate_dim,
+            activation_fn=self.activation,
             kernel_initializer=self.kernel_initializer,
             name="experts",
             dtype=self.dtype_policy,
@@ -455,6 +464,7 @@ class Qwen3MoeTransformerDecoder(keras.layers.Layer):
             rope_scaling_factor=self.rope_scaling_factor,
             kernel_initializer=clone_initializer(self.kernel_initializer),
             dropout=self.dropout,
+            layer_norm_epsilon=self.layer_norm_epsilon,
             sliding_window_size=self.sliding_window_size,
             dtype=self.dtype_policy,
             name="self_attention",
@@ -482,6 +492,7 @@ class Qwen3MoeTransformerDecoder(keras.layers.Layer):
                 num_experts=self.num_experts,
                 top_k=self.top_k,
                 norm_top_k_prob=self.norm_top_k_prob,
+                activation=keras.activations.serialize(self.activation),
                 router_aux_loss_coefficient=self.router_aux_loss_coefficient,
                 kernel_initializer=self.kernel_initializer,
                 dtype=self.dtype_policy,
@@ -491,6 +502,8 @@ class Qwen3MoeTransformerDecoder(keras.layers.Layer):
             self.mlp = Qwen3MoeMLP(
                 intermediate_dim=self.intermediate_dim,
                 hidden_dim=self.hidden_dim,
+                activation_fn=keras.activations.serialize(self.activation),
+                kernel_initializer=self.kernel_initializer,
                 dtype=self.dtype_policy,
             )
             self.mlp.build(decoder_sequence_shape)

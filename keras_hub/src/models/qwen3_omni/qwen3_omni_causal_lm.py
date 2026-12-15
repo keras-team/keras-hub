@@ -1,3 +1,5 @@
+from keras import ops
+
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.qwen3_omni.qwen3_omni_backbone import (
     Qwen3OmniBackbone,
@@ -6,6 +8,7 @@ from keras_hub.src.models.qwen3_omni.qwen3_omni_causal_lm_preprocessor import (
     Qwen3OmniCausalLMPreprocessor,
 )
 from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm import Qwen3VLCausalLM
+from keras_hub.src.models.qwen3_vl.qwen3_vl_layers import flat_vision_indices
 
 
 @keras_hub_export("keras_hub.models.Qwen3OmniCausalLM")
@@ -89,13 +92,7 @@ class Qwen3OmniCausalLM(Qwen3VLCausalLM):
         of every clip are contiguous in the same order `audio_indices`
         enumerates them per sample.
         """
-        (
-            img_embeddings,
-            deepstack_features,
-            vision_indices,
-            _,
-            _,
-        ) = super()._media_features(inputs)
+        media = super()._media_features(inputs)
         audio_indices = inputs.get("audio_indices", None)
         audio_features = inputs.get("audio_features", None)
         audio_embeddings = None
@@ -111,10 +108,49 @@ class Qwen3OmniCausalLM(Qwen3VLCausalLM):
             )
             hidden = self.backbone.audio_encoder(audio_features, mask)
             audio_embeddings = self.backbone.audio_projector(hidden)
-        return (
-            img_embeddings,
-            deepstack_features,
-            vision_indices,
-            audio_embeddings,
-            audio_indices,
-        )
+        media["audio_embeddings"] = audio_embeddings
+        media["audio_indices"] = audio_indices
+        return media
+
+    def _embed_score_inputs(self, inputs, media):
+        """`Qwen3VLCausalLM._embed_score_inputs` with the audio scatter."""
+        x, deepstack_features = super()._embed_score_inputs(inputs, media)
+        audio_embeddings = media["audio_embeddings"]
+        audio_indices = media["audio_indices"]
+        if audio_embeddings is not None:
+            x = self.backbone.interleave_audio(
+                image_embeddings=audio_embeddings,
+                text_embeddings=x,
+                vision_indices=audio_indices,
+            )
+        return x, deepstack_features
+
+    def _embed_prompt(self, token_ids, media):
+        """`Qwen3VLCausalLM._embed_prompt` with the audio scatter."""
+        x, updates = super()._embed_prompt(token_ids, media)
+        if media["audio_embeddings"] is not None:
+            x = self.backbone.interleave_audio(
+                image_embeddings=media["audio_embeddings"],
+                text_embeddings=x,
+                vision_indices=media["audio_indices"],
+            )
+        return x, updates
+
+    def _media_rows(self, media, max_length):
+        """`Qwen3VLCausalLM._media_rows` with the audio rows added."""
+        media_rows, deepstack_rows = super()._media_rows(media, max_length)
+        audio_embeddings = media["audio_embeddings"]
+        audio_indices = media["audio_indices"]
+        # Audio rows have no DeepStack features, so their updates stay zero.
+        if audio_embeddings is not None:
+            media_rows = media_rows + [
+                (
+                    flat_vision_indices(audio_indices, max_length)[None, :],
+                    ops.reshape(
+                        audio_embeddings,
+                        (-1, ops.shape(audio_embeddings)[-1]),
+                    ),
+                    False,
+                )
+            ]
+        return media_rows, deepstack_rows

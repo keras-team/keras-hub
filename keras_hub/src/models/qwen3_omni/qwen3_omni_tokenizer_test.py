@@ -2,6 +2,7 @@ from keras_hub.src.models.qwen3_omni.qwen3_omni_tokenizer import (
     Qwen3OmniTokenizer,
 )
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import strip_to_ragged_python
 
 
 class Qwen3OmniTokenizerTest(TestCase):
@@ -26,6 +27,9 @@ class Qwen3OmniTokenizerTest(TestCase):
             "<|audio_start|>",
             "<|audio_end|>",
             "<|audio_pad|>",
+            "<think>",
+            "<|box_start|>",
+            "<tts_pad>",
         ]
         self.vocab = dict([(token, i) for i, token in enumerate(self.vocab)])
         self.init_kwargs = {"vocabulary": self.vocab, "merges": self.merges}
@@ -39,6 +43,7 @@ class Qwen3OmniTokenizerTest(TestCase):
             cls=Qwen3OmniTokenizer,
             init_kwargs=self.init_kwargs,
             input_data=self.input_data,
+            expected_output=[[31, 2, 14, 24, 23, 16, 32], [23, 14, 23, 16]],
         )
 
     def test_special_token_ids(self):
@@ -60,6 +65,68 @@ class Qwen3OmniTokenizerTest(TestCase):
             self.assertEqual(
                 getattr(tokenizer, f"{name}_id"), self.vocab[token]
             )
+
+    def test_extra_special_tokens_are_stripped(self):
+        tokenizer = Qwen3OmniTokenizer(**self.init_kwargs)
+        # `<|box_start|>` is in the vocabulary, `<|box_end|>` is not.
+        self.assertIn(self.vocab["<|box_start|>"], tokenizer.special_token_ids)
+        self.assertIn(self.vocab["<tts_pad>"], tokenizer.special_token_ids)
+        self.assertNotIn(self.vocab["<think>"], tokenizer.special_token_ids)
+        # Generation strips `special_token_ids` before detokenizing: the
+        # extra special tokens go, `<think>` stays.
+        token_ids = [
+            self.vocab["plane"],
+            self.vocab["<|box_start|>"],
+            self.vocab["<tts_pad>"],
+            self.vocab["<think>"],
+            self.vocab["<|im_end|>"],
+        ]
+        stripped = strip_to_ragged_python(
+            token_ids, [True] * len(token_ids), tokenizer.special_token_ids
+        )
+        self.assertEqual(tokenizer.detokenize(stripped), "plane<think>")
+
+    def test_detokenize_ragged_batch_strips_special_tokens(self):
+        tokenizer = Qwen3OmniTokenizer(**self.init_kwargs)
+        # The generation postprocess strips padding and special tokens,
+        # then detokenizes the ragged batch that remains.
+        token_ids = [
+            [
+                self.vocab["plane"],
+                self.vocab["<|box_start|>"],
+                self.vocab["<think>"],
+                self.vocab["<|endoftext|>"],
+            ],
+            [
+                self.vocab["Ġair"],
+                self.vocab["plane"],
+                self.vocab["<|im_end|>"],
+                self.vocab["<|endoftext|>"],
+            ],
+        ]
+        padding_mask = [
+            [True, True, True, False],
+            [True, True, True, False],
+        ]
+        stripped = strip_to_ragged_python(
+            token_ids, padding_mask, tokenizer.special_token_ids
+        )
+        self.assertEqual(
+            tokenizer.detokenize(stripped), ["plane<think>", " airplane"]
+        )
+
+    def test_no_start_token(self):
+        tokenizer = Qwen3OmniTokenizer(**self.init_kwargs)
+        self.assertIsNone(tokenizer.start_token)
+        self.assertIsNone(tokenizer.start_token_id)
+        # Nothing is prepended.
+        self.assertAllEqual(
+            tokenizer(" airplane"), [self.vocab["Ġair"], self.vocab["plane"]]
+        )
+
+    def test_errors_missing_special_tokens(self):
+        with self.assertRaises(ValueError):
+            Qwen3OmniTokenizer(vocabulary=["a"], merges=["Ġ a"])
 
     def test_placeholder_tokens_are_atomic(self):
         # Vision / audio placeholders must survive tokenization intact:

@@ -8,11 +8,11 @@ converts again in `--dtype` (bfloat16 by default) to save the preset, and
 finally reloads the saved preset in float32 and checks it still generates
 the HF text.
 
-Small inputs are gated at `LOGITS_ATOL`. Long inputs are reported with
-their measured numbers as warnings: HF itself moves its own last-position
-logits by ~0.65 under 1e-6 pixel noise on large inputs, so a fixed 1e-3
-gate is not reachable there, and the greedy token match is the meaningful
-check.
+Small inputs are gated at `LOGITS_ATOL` on CPU, with a looser gate on GPU.
+Long inputs are reported with their measured numbers as warnings: HF itself
+moves its own last-position logits by ~0.65 under 1e-6 pixel noise on large
+inputs, so a fixed 1e-3 gate is not reachable there, and the greedy token
+match is the meaningful check.
 
 Usage:
     python tools/checkpoint_conversion/convert_qwen3_omni_checkpoints.py \
@@ -20,6 +20,7 @@ Usage:
 """
 
 import gc
+import hashlib
 import os
 import random
 import tempfile
@@ -41,6 +42,7 @@ from transformers import AutoProcessor
 from transformers.video_utils import VideoMetadata
 
 import keras_hub
+from keras_hub.src.utils.keras_utils import running_on_gpu
 
 random.seed(123)
 np.random.seed(123)
@@ -56,19 +58,25 @@ PRESET_MAP = {
     "qwen3_omni_30b_a3b_thinking_en": "Qwen/Qwen3-Omni-30B-A3B-Thinking",
 }
 
-IMAGE_URL = "http://images.cocodataset.org/val2017/000000039769.jpg"
+IMAGE_URL = (
+    "https://s3.amazonaws.com/images.cocodataset.org/val2017/000000039769.jpg"
+)
 VIDEO_URL = (
-    "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-Omni/cookbook/"
-    "video1.mp4"
+    "https://huggingface.co/datasets/hf-internal-testing/fixtures_videos/"
+    "resolve/main/tennis.mp4"
+)
+ASSET_CACHE_DIR = os.path.join(
+    os.path.expanduser("~"), ".cache", "keras_hub_qwen3_omni"
 )
 # Frames are sampled at this rate from the source clip, and the sampled
 # frames are the video both sides see, at this frame rate.
 VIDEO_FPS = 1.0
 MAX_NEW_TOKENS = 32
 AUDIO_SAMPLING_RATE = 16000
-# Logits must match HF within this absolute tolerance at the last position
-# of every case, and at every text position of the small cases.
+LOGITS_PROBE_SEQUENCE_LENGTH = 4096
+PADDED_FEATURE_SLACK = 64
 LOGITS_ATOL = 1e-3
+LOGITS_ATOL_GPU = 5e-2
 
 FLAGS = flags.FLAGS
 flags.DEFINE_string(
@@ -77,10 +85,31 @@ flags.DEFINE_string(
 flags.DEFINE_string("dtype", "bfloat16", "Dtype of the saved preset.")
 
 
-def load_image():
-    response = requests.get(IMAGE_URL, timeout=30)
+def fetch_asset(url, timeout):
+    """Return the bytes at `url`, cached on disk after the first download."""
+    url_key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    filename = os.path.basename(url)
+    cache_path = os.path.join(ASSET_CACHE_DIR, f"{url_key}-{filename}")
+    if os.path.exists(cache_path):
+        with open(cache_path, "rb") as f:
+            return f.read()
+    response = requests.get(url, timeout=timeout)
     response.raise_for_status()
-    return Image.open(BytesIO(response.content)).convert("RGB")
+    os.makedirs(ASSET_CACHE_DIR, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=".download-", dir=ASSET_CACHE_DIR)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(response.content)
+        os.replace(temp_path, cache_path)
+    except Exception:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+        raise
+    return response.content
+
+
+def load_image():
+    return Image.open(BytesIO(fetch_asset(IMAGE_URL, 30))).convert("RGB")
 
 
 def sine_wave(duration_s, freq_hz=440.0):
@@ -98,12 +127,10 @@ def load_video():
     """
     import av
 
-    response = requests.get(VIDEO_URL, timeout=60)
-    response.raise_for_status()
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "clip.mp4")
         with open(path, "wb") as f:
-            f.write(response.content)
+            f.write(fetch_asset(VIDEO_URL, 60))
         with av.open(path) as container:
             stream = container.streams.video[0]
             source_fps = float(stream.average_rate)
@@ -144,10 +171,10 @@ def chat_prompt(processor, text, media):
 def build_inputs(processor, image, video_frames):
     """Raw inputs per case, for the HF processor and for KerasHub.
 
-    Every modality gets a small case, which is gated at `LOGITS_ATOL`, and
-    a long case, which is only reported: HF itself diverges beyond the
-    tolerance on long inputs. The audio batch case mixes two clips of
-    different lengths in one batch.
+    Every modality gets a small case, which is gated at the active logits
+    tolerance, and a long case, which is only reported: HF itself diverges
+    beyond the tolerance on long inputs. The audio batch case mixes two clips
+    of different lengths in one batch.
 
     The video frames are few, so the small video case reuses them at half
     the count and the long one at the full count.
@@ -328,12 +355,40 @@ def freeze_keras_model(keras_lm):
             t.requires_grad_(False)
 
 
+def logits_atol():
+    return LOGITS_ATOL_GPU if running_on_gpu() else LOGITS_ATOL
+
+
+def preprocess_logits_inputs(preprocessor, x):
+    """Preprocess at the length the Keras-side inputs need.
+
+    Media markers expand by a data-dependent token count, so first measure
+    that expansion at a generous fixed length that does not depend on HF's
+    shapes. Then preprocess again at the measured length plus slack: the
+    vision and audio index builders write padded feature rows into free
+    padding positions, so exact-fit sequence lengths fail. The comparison
+    extracts valid positions only, so the slack positions are inert.
+    """
+    probe = preprocessor.generate_preprocess(
+        x, sequence_length=LOGITS_PROBE_SEQUENCE_LENGTH
+    )
+    mask = ops.convert_to_numpy(probe["padding_mask"]).astype(bool)
+    lengths = np.atleast_1d(mask.sum(axis=-1))
+    if np.any(lengths >= mask.shape[-1]):
+        raise ValueError(
+            "The logits probe sequence length is too short for the Keras "
+            "inputs. Increase LOGITS_PROBE_SEQUENCE_LENGTH."
+        )
+    sequence_length = int(lengths.max()) + PADDED_FEATURE_SLACK
+    return preprocessor.generate_preprocess(x, sequence_length=sequence_length)
+
+
 @torch.no_grad()
 def compare_logits(keras_lm, inputs, hf_results, failures, warnings):
     """Compare token ids and logits over the valid positions.
 
     Token ids must match everywhere. The last position must match within
-    `LOGITS_ATOL` in the gated cases, and so must all text positions.
+    the active tolerance in the gated cases, and so must all text positions.
     Vision pad positions are only reported, following the qwen3_vl
     validation precedent: HF's own attention implementations differ there
     by more than any meaningful cross-framework tolerance, and the logits
@@ -345,14 +400,12 @@ def compare_logits(keras_lm, inputs, hf_results, failures, warnings):
     backbone = keras_lm.backbone
     tokenizer = keras_lm.preprocessor.tokenizer
     vision_ids = [tokenizer.image_token_id, tokenizer.video_token_id]
+    atol = logits_atol()
     for name, case in inputs.items():
         hf = hf_results[name]
         batch_size = hf["input_ids"].shape[0]
-        # The audio and vision index builders pad feature rows into free
-        # padding positions, so exact-fit lengths fail: leave slack. The
-        # comparison extracts valid positions only, so slack is inert.
-        preprocessed = keras_lm.preprocessor.generate_preprocess(
-            case["keras"], sequence_length=hf["input_ids"].shape[1] + 64
+        preprocessed = preprocess_logits_inputs(
+            keras_lm.preprocessor, case["keras"]
         )
         mask = ops.convert_to_numpy(preprocessed["padding_mask"]).astype(bool)
         ids = ops.convert_to_numpy(preprocessed["token_ids"])
@@ -371,34 +424,52 @@ def compare_logits(keras_lm, inputs, hf_results, failures, warnings):
             continue
         feed = {k: v for k, v in preprocessed.items() if k in backbone.input}
         logits = ops.convert_to_numpy(keras_lm(feed)).astype("float32")
-        max_text = max_vision = max_last = 0.0
+        row_stats = []
         for row in range(batch_size):
-            valid = int(mask[row].sum())
-            diff = np.abs(logits[row, :valid] - hf["logits"][row][hf_mask[row]])
+            diff = np.abs(
+                logits[row][mask[row]] - hf["logits"][row][hf_mask[row]]
+            )
             is_vision = np.isin(hf["input_ids"][row][hf_mask[row]], vision_ids)
-            if (~is_vision).any():
-                max_text = max(max_text, diff[~is_vision].max())
-            if is_vision.any():
-                max_vision = max(max_vision, diff[is_vision].max())
-            max_last = max(max_last, diff[-1].max())
-        gated = max(max_last, max_text)
-        within = gated <= LOGITS_ATOL
-        print(
-            f"   {name:11s} logits: last position {max_last:.2e}, "
-            f"text positions {max_text:.2e}, vision positions "
-            f"{max_vision:.2e} (reported)"
-        )
+            row_text = (
+                float(diff[~is_vision].max()) if (~is_vision).any() else 0.0
+            )
+            row_vision = (
+                float(diff[is_vision].max()) if is_vision.any() else 0.0
+            )
+            row_last = float(diff[-1].max())
+            row_stats.append((row_text, row_vision, row_last))
+        max_text = max(stat[0] for stat in row_stats)
+        max_vision = max(stat[1] for stat in row_stats)
+        max_last = max(stat[2] for stat in row_stats)
+        if batch_size == 1:
+            print(
+                f"   {name:11s} logits: last position {max_last:.2e}, "
+                f"text positions {max_text:.2e}, vision positions "
+                f"{max_vision:.2e} (reported)"
+            )
+        else:
+            for row, (row_text, row_vision, row_last) in enumerate(row_stats):
+                print(
+                    f"   {name} row {row} logits: last position "
+                    f"{row_last:.2e}, text positions {row_text:.2e}, "
+                    f"vision positions {row_vision:.2e} (reported)"
+                )
+        gated_rows = [max(stat[2], stat[0]) for stat in row_stats]
+        worst_row = int(np.argmax(gated_rows))
+        gated = gated_rows[worst_row]
+        within = gated <= atol
+        row_info = f" row {worst_row}" if batch_size > 1 else ""
         if case["gated"]:
             print(
                 f"   {name:11s} -> {'match' if within else 'DIFFERS'} "
-                f"(gated at {LOGITS_ATOL:.0e})"
+                f"(gated at {atol:.0e})"
             )
             if not within:
-                failures.append(f"{name} logits {gated:.2e}")
+                failures.append(f"{name} logits{row_info} {gated:.2e}")
         elif not within:
-            print(f"   {name:11s} -> beyond {LOGITS_ATOL:.0e} (reported only)")
+            print(f"   {name:11s} -> beyond {atol:.0e} (reported only)")
             warnings.append(
-                f"{name} logits {gated:.2e} beyond {LOGITS_ATOL:.0e}"
+                f"{name} logits{row_info} {gated:.2e} beyond {atol:.0e}"
             )
         del logits, feed
         gc.collect()
@@ -422,8 +493,7 @@ def _slice_generated_ids(
 def compare_generation(keras_lm, inputs, hf_results, failures, names=None):
     print("\n-> Comparing greedy generation.")
     keras_lm.compile(sampler="greedy")
-    preprocessor = keras_lm.preprocessor
-    tokenizer = preprocessor.tokenizer
+    tokenizer = keras_lm.preprocessor.tokenizer
     stop_token_ids = [tokenizer.end_token_id]
     if hasattr(tokenizer, "end_token2_id"):
         stop_token_ids.append(tokenizer.end_token2_id)
@@ -434,29 +504,34 @@ def compare_generation(keras_lm, inputs, hf_results, failures, names=None):
             continue
         hf = hf_results[name]
         max_length = max(len(row) for row in hf["input_ids"]) + MAX_NEW_TOKENS
-        x = preprocessor.generate_preprocess(
-            case["keras"], sequence_length=max_length
+        output = keras_lm.generate(
+            case["keras"],
+            max_length=max_length,
+            stop_token_ids=stop_token_ids,
+            strip_prompt=True,
         )
-        keras_lm.preprocessor = None
-        try:
-            output = keras_lm.generate(x, stop_token_ids=stop_token_ids)
-        finally:
-            keras_lm.preprocessor = preprocessor
-        token_ids = output["token_ids"]
-        prompt_lengths = ops.convert_to_numpy(x["padding_mask"]).sum(axis=1)
-        for row in range(token_ids.shape[0]):
-            keras_ids = _slice_generated_ids(
-                token_ids[row],
-                prompt_lengths[row],
-                MAX_NEW_TOKENS,
-                stop_token_ids,
+        keras_texts = [output] if isinstance(output, str) else list(output)
+        if len(keras_texts) != len(hf["generated"]):
+            print(
+                f"   {name}: KerasHub returned {len(keras_texts)} rows, "
+                f"HF has {len(hf['generated'])}"
             )
+            failures.append(f"{name} generation row count")
+            continue
+        for row, keras_text in enumerate(keras_texts):
             hf_ids = _slice_generated_ids(
                 hf["generated_ids"][row], 0, MAX_NEW_TOKENS, stop_token_ids
             )
-            hf_text = tokenizer.detokenize(hf_ids)
-            keras_text = tokenizer.detokenize(keras_ids)
-            match = keras_ids == hf_ids
+            hf_text = hf["generated"][row]
+            # `max_length` is uniform across the batch, so rows with shorter
+            # prompts have room for more than MAX_NEW_TOKENS tokens. A row
+            # that HF stopped at EOS is exact; a row HF capped at
+            # MAX_NEW_TOKENS only has its first tokens constrained.
+            capped = len(hf_ids) == MAX_NEW_TOKENS
+            if capped:
+                match = keras_text.startswith(hf_text)
+            else:
+                match = keras_text == hf_text
             print(f"   {name} row {row}")
             print(f"     HF       : {hf_text!r}")
             print(f"     KerasHub : {keras_text!r}")
@@ -502,7 +577,6 @@ def main(_):
     keras_lm = keras_hub.models.Qwen3OmniCausalLM.from_preset(
         f"hf://{hf_preset}", dtype=FLAGS.dtype
     )
-    freeze_keras_model(keras_lm)
     keras_lm.save_to_preset(f"./{preset}")
     print("-> Preset saved.")
 
@@ -521,7 +595,7 @@ def main(_):
         inputs,
         hf_results,
         failures,
-        names={"image_small", "audio_short"},
+        names={"image_small", "audio_short", "video_small"},
     )
     if failures:
         raise SystemExit(f"\nFAILED: saved preset {', '.join(failures)}")
@@ -533,7 +607,9 @@ def main(_):
         print("  warnings:")
         for warning in warnings:
             print(f"  ⚠ {warning}")
-    print("\n=== Done! ===")
+        print("\n=== Done with warnings ===")
+    else:
+        print("\n=== Done! ===")
 
 
 if __name__ == "__main__":

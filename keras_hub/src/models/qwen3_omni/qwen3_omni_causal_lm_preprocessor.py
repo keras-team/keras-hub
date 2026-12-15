@@ -8,6 +8,9 @@ from keras import ops
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.causal_lm_preprocessor import CausalLMPreprocessor
+from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
+    _cnn_output_length,
+)
 from keras_hub.src.models.qwen3_asr.qwen3_asr_causal_lm_preprocessor import (
     _is_1d_audio_list,
 )
@@ -60,13 +63,8 @@ def _get_feat_extract_output_length(input_length, chunk_len):
     is downsampled by three stride-2 convolutions.
     """
 
-    def post_cnn(length):
-        for _ in range(3):
-            length = (length - 1) // 2 + 1 if length > 0 else 0
-        return length
-
     chunks, rest = divmod(int(input_length), chunk_len)
-    return chunks * post_cnn(chunk_len) + post_cnn(rest)
+    return chunks * _cnn_output_length(chunk_len) + _cnn_output_length(rest)
 
 
 def _text_position_ids(padding_mask):
@@ -233,14 +231,19 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
         sequence_length: int. The length of the packed inputs. Defaults to
             `1024`, matching the other vision-language preprocessors.
             Large images and videos can need more tokens than that; pass a
-            larger value per call when they do not fit.
+            larger value per call when they do not fit. Media feature rows
+            that do not correspond to tokens scatter into padding positions,
+            so a prompt whose media exactly fills `sequence_length` can still
+            fail. Leave at least one token of padding slack for media prompts.
         add_start_token: bool. Whether to prepend the tokenizer start
             token. Defaults to `False`.
         add_end_token: bool. Whether to append the tokenizer end token
             when calling the layer for training. Defaults to `True`.
         default_video_fps: float. Frame rate assumed for a video that
-            comes without `"video_fps"`. Defaults to `24.0`, the HF
+            comes without `"video_fps"`. Defaults to `1.0`, the HF
             fallback.
+        position_id_per_seconds: float. Number of temporal M-RoPE position
+            ids per second of video media. Defaults to `13.0`.
 
     Call arguments:
         x: A string, a list of strings, or a dict with these keys:
@@ -737,9 +740,9 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
         chunk_len = self._chunk_len if self.audio_converter else 100
         max_clips = max([len(s["audio"]) for s in samples] + [0])
         max_frames = max([a[1] for s in samples for a in s["audio"]] + [0])
-        chunk_rows = min(chunk_len, max_frames) if max_frames else 0
-        for _ in range(3):
-            chunk_rows = (chunk_rows - 1) // 2 + 1 if chunk_rows else 0
+        chunk_rows = (
+            _cnn_output_length(min(chunk_len, max_frames)) if max_frames else 0
+        )
         chunks_per_clip = -(-max_frames // chunk_len) if max_frames else 0
         rows_per_clip = chunks_per_clip * chunk_rows
         if not training and all(
@@ -915,7 +918,8 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
                 if not free:
                     raise ValueError(
                         f"Sample {b} has no padding position left for the "
-                        "padded vision features. Increase `sequence_length`."
+                        "padded vision features. Increase `sequence_length`; "
+                        "media that fits exactly still needs padding slack."
                     )
                 indices[b] += [free[i % len(free)] for i in range(missing)]
         return indices
@@ -970,7 +974,8 @@ class Qwen3OmniCausalLMPreprocessor(CausalLMPreprocessor):
                         raise ValueError(
                             f"Sample {b} has no padding position left for "
                             "the padded audio features. Increase "
-                            "`sequence_length`."
+                            "`sequence_length`; media that fits exactly "
+                            "still needs padding slack."
                         )
                     for _ in range(padding):
                         sample_indices.append(free[free_idx % len(free)])

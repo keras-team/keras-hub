@@ -1,9 +1,21 @@
+import re
+
 import grain
 import keras
 import numpy as np
+import pytest
 
+from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
+    Qwen3ASRAudioEncoder,
+)
+from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
+    Qwen3ASRMultiModalProjector,
+)
 from keras_hub.src.models.qwen3_omni.qwen3_omni_audio_converter import (
     Qwen3OmniAudioConverter,
+)
+from keras_hub.src.models.qwen3_omni.qwen3_omni_backbone import (
+    Qwen3OmniBackbone,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_causal_lm_preprocessor import (
     Qwen3OmniCausalLMPreprocessor,
@@ -17,9 +29,32 @@ from keras_hub.src.models.qwen3_omni.qwen3_omni_tokenizer import (
 from keras_hub.src.models.qwen3_omni.qwen3_omni_video_converter import (
     Qwen3OmniVideoConverter,
 )
+from keras_hub.src.models.qwen3_vl.qwen3_vl_vision_encoder import (
+    Qwen3VLVisionEncoder,
+)
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tests.test_case import assert_grain_safe_types
 from keras_hub.src.tokenizers.byte_pair_tokenizer import bytes_to_unicode
+
+try:
+    import torch
+    import torchvision  # noqa: F401
+    import transformers
+    from tokenizers import Tokenizer
+    from tokenizers import decoders
+    from tokenizers import models
+    from tokenizers import pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+    from transformers import Qwen2VLImageProcessor
+    from transformers import Qwen2VLVideoProcessor
+    from transformers import Qwen3OmniMoeProcessor
+    from transformers import WhisperFeatureExtractor
+    from transformers.models.qwen3_omni_moe import Qwen3OmniMoeThinkerConfig
+    from transformers.models.qwen3_omni_moe import Qwen3OmniMoeThinkerModel
+    from transformers.video_utils import VideoMetadata
+except ImportError:
+    torch = None
+    transformers = None
 
 SPECIAL_TOKENS = [
     "<|endoftext|>",
@@ -406,6 +441,16 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         self.assertAllEqual(x["audio_lengths"], [30])
         self.assertEqual(x["audio_features"].shape, (1, 30, 4))
 
+    def test_exact_fit_audio_needs_padding_slack(self):
+        # 20800 samples are 130 mel frames: 17 audio tokens but 26 encoder
+        # rows, so exact-fit packing leaves no positions for padding rows.
+        audio = np.ones((20800,), dtype="float32") * 0.5
+        inputs = {"prompts": ["<|audio_pad|>"], "audio": [[audio]]}
+        with self.assertRaisesRegex(ValueError, "padding slack"):
+            self.preprocessor.generate_preprocess(inputs, sequence_length=17)
+        x = self.preprocessor.generate_preprocess(inputs, sequence_length=18)
+        self.assertEqual(x["token_ids"].shape, (1, 18))
+
     def test_audio_1d_python_list_is_single_waveform(self):
         as_list = self.preprocessor.generate_preprocess(
             {"prompts": [AUDIO_PROMPT], "audio": [[0.5] * 16000]}
@@ -724,11 +769,10 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
             self.audio_converter(self.audio),
         )
 
+    @pytest.mark.requires_tf
     def test_batched_tf_data_mapping_with_audio(self):
         from keras_hub.src.utils.tensor_utils import tf
 
-        if tf is None:
-            self.skipTest("tensorflow is not installed")
         sample = {"prompts": [AUDIO_PROMPT], "audio": [[self.audio]]}
         expected = self.preprocessor.generate_preprocess(sample)
         tensors = {
@@ -741,6 +785,7 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
                 self.assertEqual(
                     tuple(batch[key].shape), tuple(expected[key].shape)
                 )
+                self.assertAllClose(batch[key], expected[key])
 
     def test_save_to_preset_writes_correct_converter_classes(self):
         # The video converter nests image converters internally. Saving must
@@ -791,8 +836,498 @@ class Qwen3OmniCausalLMPreprocessorTest(TestCase):
         self.assertNotIn("pixel_values", x)
         self.assertNotIn("vision_indices", x)
         self.assertIn("audio_indices", x)
+        audio_id = self.tok("<|audio_pad|>")
+        token_ids = keras.ops.convert_to_numpy(x["token_ids"])[0]
+        self.assertEqual(int((token_ids == audio_id).sum()), 13)
+        self.assertAllEqual(
+            x["audio_indices"], [[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]]
+        )
+        self.assertAllEqual(x["audio_lengths"], [100])
+        self.assertEqual(x["audio_features"].shape, (1, 100, 4))
+        features = keras.ops.convert_to_numpy(self.audio_converter(self.audio))
+        self.assertAllClose(
+            keras.ops.convert_to_numpy(x["audio_features"])[0],
+            features,
+            atol=1e-6,
+            rtol=0,
+        )
+        positions = keras.ops.convert_to_numpy(x["position_ids"])[0]
+        self.assertAllEqual(positions[:18], [[i] * 3 for i in range(18)])
         x, y, sample_weight = keras.utils.unpack_x_y_sample_weight(
             preprocessor(sample)
         )
         self.assertNotIn("pixel_values", x)
         self.assertIn("audio_indices", x)
+        self.assertEqual(x["token_ids"].shape, (1, 64))
+        self.assertEqual(y.shape, (1, 64))
+        self.assertEqual(sample_weight.shape, (1, 64))
+        self.assertAllEqual(
+            x["audio_indices"], [[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]]
+        )
+
+    def test_generate_postprocess(self):
+        x = self.preprocessor.generate_preprocess(["airplane at airport"])
+        output = self.preprocessor.generate_postprocess(x)
+        self.assertEqual(output[0], "airplane at airport")
+
+    def test_audio_clip_must_be_rank_1(self):
+        # A 2D clip inside the per-sample list.
+        clip = np.ones((2, 1600), dtype="float32")
+        with self.assertRaisesRegex(ValueError, "rank 1 waveforms"):
+            self.preprocessor.generate_preprocess(
+                {"prompts": [AUDIO_PROMPT], "audio": [[clip]]}
+            )
+        # A 3D array iterates into 2D clips.
+        array = np.ones((2, 3, 1600), dtype="float32")
+        with self.assertRaisesRegex(ValueError, "rank 1 waveforms"):
+            self.preprocessor.generate_preprocess(
+                {"prompts": [AUDIO_PROMPT], "audio": [array]}
+            )
+
+    def test_audio_clip_longer_than_one_chunk(self):
+        audio = np.ones((20800,), dtype="float32") * 0.5
+        x = self.preprocessor.generate_preprocess(
+            {"prompts": [AUDIO_PROMPT], "audio": [[audio]]}
+        )
+        audio_id = self.tok("<|audio_pad|>")
+        token_ids = keras.ops.convert_to_numpy(x["token_ids"])[0]
+        self.assertEqual(int((token_ids == audio_id).sum()), 17)
+        self.assertAllEqual(
+            x["audio_indices"],
+            [
+                [
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    11,
+                    12,
+                    13,
+                    14,
+                    15,
+                    16,
+                    17,
+                    18,
+                    19,
+                    22,
+                    23,
+                    24,
+                    25,
+                    26,
+                    27,
+                    28,
+                    29,
+                    30,
+                ]
+            ],
+        )
+        mask = keras.ops.convert_to_numpy(x["padding_mask"])[0]
+        indices = keras.ops.convert_to_numpy(x["audio_indices"])[0]
+        self.assertTrue(mask[indices[:17]].all())
+        self.assertFalse(mask[indices[17:]].any())
+        self.assertAllEqual(x["audio_lengths"], [130])
+        self.assertEqual(x["audio_features"].shape, (1, 130, 4))
+
+    def test_audio_batch_of_clips_with_different_lengths(self):
+        short = np.ones((8000,), dtype="float32") * 0.5
+        x = self.preprocessor.generate_preprocess(
+            {
+                "prompts": [AUDIO_PROMPT, AUDIO_PROMPT],
+                "audio": [[self.audio], [short]],
+            }
+        )
+        audio_id = self.tok("<|audio_pad|>")
+        token_ids = keras.ops.convert_to_numpy(x["token_ids"])
+        self.assertEqual(int((token_ids[0] == audio_id).sum()), 13)
+        self.assertEqual(int((token_ids[1] == audio_id).sum()), 7)
+        self.assertAllEqual(x["audio_lengths"], [100, 50])
+        self.assertEqual(x["audio_features"].shape, (2, 100, 4))
+        self.assertFalse(
+            keras.ops.convert_to_numpy(x["audio_features"])[1, 50:].any()
+        )
+        self.assertAllEqual(
+            x["audio_indices"],
+            [
+                [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                [3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17],
+            ],
+        )
+        mask = keras.ops.convert_to_numpy(x["padding_mask"])[1]
+        indices = keras.ops.convert_to_numpy(x["audio_indices"])[1]
+        self.assertTrue(mask[indices[:7]].all())
+        self.assertFalse(mask[indices[7:]].any())
+
+    @pytest.mark.requires_tf
+    def test_text_path_in_tf_data(self):
+        from keras_hub.src.utils.tensor_utils import tf
+
+        ds = tf.data.Dataset.from_tensor_slices(["air at", "air"]).batch(2)
+        x = next(iter(ds.map(self.preprocessor.generate_preprocess)))
+        self.assertEqual(x["position_ids"].shape, (2, 64, 3))
+        length = len(self.tokenizer("air at"))
+        self.assertAllEqual(x["position_ids"][0, :length, 0], range(length))
+        ds = tf.data.Dataset.from_tensor_slices({"prompts": ["air at", "air"]})
+        x, y, sw = next(iter(ds.batch(2).map(self.preprocessor)))
+        self.assertEqual(x["position_ids"].shape, (2, 64, 3))
+        self.assertEqual(y.shape, (2, 64))
+
+    @pytest.mark.requires_tf
+    def test_media_path_in_tf_data(self):
+        from keras_hub.src.utils.tensor_utils import tf
+
+        cases = [
+            ("images", IMAGE_PROMPT, self.image, {}),
+            ("videos", VIDEO_PROMPT, self.video, {"video_fps": 4.0}),
+        ]
+        for key, prompt, media, extra in cases:
+            sample = {"prompts": prompt, key: media, **extra}
+            batch = {k: [v, v] for k, v in sample.items()}
+            # Each sample of the dataset matches the eager call.
+            ds = tf.data.Dataset.from_tensors(sample)
+            expected = self.preprocessor.generate_preprocess(sample)
+            x = next(iter(ds.map(self.preprocessor.generate_preprocess)))
+            self.assertAllClose(x, expected)
+            expected = self.preprocessor(sample)
+            self.assertAllClose(next(iter(ds.map(self.preprocessor))), expected)
+            # So does a batch of samples.
+            ds = tf.data.Dataset.from_tensor_slices(batch).batch(2)
+            expected = self.preprocessor(batch)
+            self.assertAllClose(next(iter(ds.map(self.preprocessor))), expected)
+
+    def test_outputs_run_through_backbone(self):
+        vision_encoder = Qwen3VLVisionEncoder(
+            depth=3,
+            hidden_size=16,
+            num_heads=2,
+            intermediate_size=32,
+            out_hidden_size=16,
+            patch_size=4,
+            temporal_patch_size=2,
+            spatial_merge_size=2,
+            num_position_embeddings=64,
+            deepstack_visual_indexes=(1, 2),
+        )
+        audio_encoder = Qwen3ASRAudioEncoder(
+            num_mel_bins=4,
+            num_layers=1,
+            num_attention_heads=2,
+            intermediate_dim=16,
+            d_model=8,
+            n_window=50,
+            n_window_infer=100,
+            downsample_hidden_size=4,
+            max_position_embeddings=13,
+            pad_to_longest_chunk=True,
+        )
+        backbone = Qwen3OmniBackbone(
+            vocabulary_size=len(self.vocabulary),
+            num_layers=3,
+            num_query_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            hidden_dim=16,
+            intermediate_dim=32,
+            moe_intermediate_dim=16,
+            num_experts=4,
+            top_k=2,
+            mrope_section=(2, 1, 1),
+            vision_encoder=vision_encoder,
+            audio_encoder=audio_encoder,
+            audio_projector=Qwen3ASRMultiModalProjector(
+                d_model=8, output_dim=16
+            ),
+        )
+        x = self.preprocessor.generate_preprocess(
+            {
+                "prompts": [MIXED_PROMPT, VIDEO_PROMPT],
+                "images": [[self.image], None],
+                "audio": [[self.audio], None],
+                "videos": [None, [self.video]],
+            }
+        )
+        output = backbone(x)
+        self.assertEqual(tuple(output.shape), (2, 64, 16))
+        self.assertTrue(np.isfinite(keras.ops.convert_to_numpy(output)).all())
+
+    def build_hf_reference(self):
+        """HF processor and thinker model sharing this test's configuration."""
+        merges = [tuple(m.split(" ")) for m in self.merges]
+        plain = {
+            k: v for k, v in self.vocabulary.items() if k not in SPECIAL_TOKENS
+        }
+        backend = Tokenizer(models.BPE(vocab=plain, merges=merges))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        backend.decoder = decoders.ByteLevel()
+        backend.add_special_tokens(SPECIAL_TOKENS)
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend,
+            eos_token="<|im_end|>",
+            pad_token="<|endoftext|>",
+            image_token="<|image_pad|>",
+            video_token="<|video_pad|>",
+            audio_token="<|audio_pad|>",
+            vision_bos_token="<|vision_start|>",
+            vision_eos_token="<|vision_end|>",
+            audio_bos_token="<|audio_start|>",
+            audio_eos_token="<|audio_end|>",
+        )
+        shared = dict(
+            patch_size=4,
+            temporal_patch_size=2,
+            merge_size=2,
+            size={"shortest_edge": 16, "longest_edge": 1000},
+            image_mean=[0.5] * 3,
+            image_std=[0.5] * 3,
+        )
+        processor = Qwen3OmniMoeProcessor(
+            image_processor=Qwen2VLImageProcessor(**shared),
+            video_processor=Qwen2VLVideoProcessor(**shared),
+            feature_extractor=WhisperFeatureExtractor(
+                feature_size=4, sampling_rate=16000, hop_length=160, n_fft=400
+            ),
+            tokenizer=tokenizer,
+        )
+        config = Qwen3OmniMoeThinkerConfig(
+            text_config=dict(
+                vocab_size=len(self.vocabulary),
+                hidden_size=8,
+                intermediate_size=8,
+                num_hidden_layers=1,
+                num_attention_heads=1,
+                num_key_value_heads=1,
+                head_dim=8,
+            ),
+            position_id_per_seconds=int(
+                self.preprocessor.position_id_per_seconds
+            ),
+            audio_token_id=self.tok("<|audio_pad|>"),
+            image_token_id=self.tok("<|image_pad|>"),
+            video_token_id=self.tok("<|video_pad|>"),
+            audio_start_token_id=self.tok("<|audio_start|>"),
+            vision_start_token_id=self.tok("<|vision_start|>"),
+        )
+        return processor, Qwen3OmniMoeThinkerModel(config)
+
+    def assert_matches_hf(self, prompts, images, videos, audio, video_fps):
+        if not hasattr(self, "_hf_reference"):
+            self._hf_reference = self.build_hf_reference()
+        processor, model = self._hf_reference
+        sampled, metadata = [], []
+        for per_sample, fps_list in zip(videos, video_fps):
+            for video, fps in zip(per_sample or [], fps_list or []):
+                sampled.append(video)
+                metadata.append(
+                    VideoMetadata(
+                        total_num_frames=len(video),
+                        fps=fps,
+                        duration=len(video) / fps,
+                        frames_indices=list(range(len(video))),
+                    )
+                )
+        flat_images = [i for per_sample in images for i in per_sample or []]
+        flat_audio = [a for per_sample in audio for a in per_sample or []]
+        kwargs = {"padding": True, "return_tensors": "pt"}
+        if flat_images:
+            kwargs["images"] = flat_images
+        if sampled:
+            kwargs["videos"] = sampled
+            kwargs["videos_kwargs"] = {
+                "video_metadata": metadata,
+                "do_sample_frames": False,
+                "fps": metadata[0]["fps"],
+                "size": {"shortest_edge": 16, "longest_edge": 1000},
+            }
+        if flat_audio:
+            kwargs["audio"] = flat_audio
+        hf = processor(text=list(prompts), **kwargs)
+
+        rope_kwargs = {
+            "input_ids": hf["input_ids"],
+            "attention_mask": hf["attention_mask"],
+        }
+        if "image_grid_thw" in hf:
+            rope_kwargs["image_grid_thw"] = hf["image_grid_thw"]
+        if "video_grid_thw" in hf:
+            rope_kwargs["video_grid_thw"] = hf["video_grid_thw"]
+
+            rope_kwargs["second_per_grids"] = hf[
+                "video_second_per_grid"
+            ].float()
+        if flat_audio:
+            pad_id = self.tok("<|audio_pad|>")
+            audio_counts = []
+            for row in hf["input_ids"].tolist():
+                run = 0
+                for token in row:
+                    if token == pad_id:
+                        run += 1
+                    elif run:
+                        audio_counts.append(run)
+                        run = 0
+                if run:
+                    audio_counts.append(run)
+            rope_kwargs["audio_seqlens"] = torch.tensor(
+                audio_counts, dtype=torch.long
+            )
+        positions, _ = model.get_rope_index(**rope_kwargs)
+
+        preprocessor_kwargs = {
+            "prompts": list(prompts),
+            "images": images,
+            "videos": videos,
+            "audio": audio,
+        }
+        if any(fps is not None for row in video_fps for fps in (row or [])):
+            preprocessor_kwargs["video_fps"] = video_fps
+        x = self.preprocessor.generate_preprocess(
+            preprocessor_kwargs, sequence_length=160
+        )
+        # HF does left padding while KerasHub pads right
+        keras_ids = keras.ops.convert_to_numpy(x["token_ids"])
+        keras_mask = keras.ops.convert_to_numpy(x["padding_mask"]).astype(bool)
+        keras_positions = keras.ops.convert_to_numpy(x["position_ids"])
+        hf_ids = hf["input_ids"].numpy()
+        hf_mask = hf["attention_mask"].numpy().astype(bool)
+        hf_positions = positions.numpy().transpose(1, 2, 0)
+        for b in range(len(prompts)):
+            self.assertAllEqual(
+                keras_ids[b][keras_mask[b]], hf_ids[b][hf_mask[b]]
+            )
+            self.assertAllEqual(
+                keras_positions[b][keras_mask[b]].astype("int64"),
+                hf_positions[b][hf_mask[b]].astype("int64"),
+            )
+        self.assert_media_match_hf(prompts, hf, x)
+        return hf, x
+
+    def assert_media_match_hf(self, prompts, hf, x):
+        """Compare media features item by item, in per-sample prompt order.
+
+        HF stacks all images, then all videos, then all audio; KerasHub
+        keeps each sample's media in prompt order.
+        """
+        p, t = 4, 2
+
+        def hf_patches(key):
+            if key not in hf:
+                return None
+            patches = hf[key].numpy().reshape(-1, 3, t, p, p)
+            return patches.transpose(0, 2, 3, 4, 1)
+
+        sources = {
+            "image": hf_patches("pixel_values"),
+            "video": hf_patches("pixel_values_videos"),
+        }
+        cursor = {"image": 0, "video": 0}
+        pixels = keras.ops.convert_to_numpy(x["pixel_values"])
+        grids = keras.ops.convert_to_numpy(x["image_grid_thw"])
+        for b, prompt in enumerate(prompts):
+            offset = 0
+            kinds = re.findall(r"<\|(image|video)_pad\|>", prompt)
+            for item, kind in enumerate(kinds):
+                count = int(np.prod(grids[b, item]))
+                start = cursor[kind]
+                expected = sources[kind][start : start + count]
+                actual = pixels[b, offset : offset + count]
+                expected = expected[:, : actual.shape[1]]
+                self.assertAllClose(actual, expected, atol=1e-6, rtol=0)
+                cursor[kind] += count
+                offset += count
+
+        if "input_features" in hf:
+            hf_features = hf["input_features"].numpy()
+            keras_features = keras.ops.convert_to_numpy(x["audio_features"])
+            keras_lengths = keras.ops.convert_to_numpy(x["audio_lengths"])
+            # Skip the zero-length slots of samples without clips.
+            valid = [i for i, n in enumerate(keras_lengths) if int(n) > 0]
+            self.assertLen(valid, hf_features.shape[0])
+            for row, clip in enumerate(valid):
+                frames = int(hf["feature_attention_mask"][row].sum())
+                expected = hf_features[row, :, :frames].T
+                actual = keras_features[clip, :frames]
+                self.assertAllClose(actual, expected, atol=1e-5, rtol=0)
+                self.assertEqual(int(keras_lengths[clip]), frames)
+
+    @pytest.mark.skipif(
+        torch is None, reason="Requires torch, torchvision and transformers."
+    )
+    def test_matches_hf(self):
+        rng = np.random.RandomState(1)
+
+        def resized(shape):
+            return rng.randint(0, 255, shape).astype("uint8")
+
+        cases = {
+            "image": (
+                [IMAGE_PROMPT],
+                [[self.image]],
+                [None],
+                [None],
+                [None],
+            ),
+            "audio": (
+                [AUDIO_PROMPT],
+                [None],
+                [None],
+                [[self.audio]],
+                [None],
+            ),
+            "video": (
+                [VIDEO_PROMPT],
+                [None],
+                [[self.video]],
+                [None],
+                [[1.0]],
+            ),
+            "mixed_image_audio": (
+                [MIXED_PROMPT],
+                [[self.image]],
+                [None],
+                [[self.audio]],
+                [None],
+            ),
+            # Not square.
+            "nonsquare_image": (
+                [IMAGE_PROMPT],
+                [[resized((8, 12, 3))]],
+                [None],
+                [None],
+                [None],
+            ),
+            # Below `min_pixels`, so upscaled.
+            "upscaled_image": (
+                [IMAGE_PROMPT],
+                [[resized((2, 3, 3))]],
+                [None],
+                [None],
+                [None],
+            ),
+            # Above `max_pixels`, so downscaled.
+            "downscaled_image": (
+                [IMAGE_PROMPT],
+                [[resized((40, 40, 3))]],
+                [None],
+                [None],
+                [None],
+            ),
+            # Heterogeneous rows: two images plus a video, a text-only row,
+            # and an audio-only row, with empty media mixed in.
+            "mixed_batch": (
+                [
+                    IMAGE_PROMPT + " " + VIDEO_PROMPT + " " + IMAGE_PROMPT,
+                    "air at",
+                    AUDIO_PROMPT,
+                ],
+                [[self.image, self.image[::-1].copy()], None, []],
+                [[self.video], None, []],
+                [[], None, [self.audio]],
+                [[1.0], None, []],
+            ),
+        }
+        for name, args in cases.items():
+            with self.subTest(case=name):
+                self.assert_matches_hf(*args)

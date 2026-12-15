@@ -115,10 +115,11 @@ class Qwen3VLCausalLM(CausalLM):
             token_ids: A `<int>[batch_size, num_tokens]` tensor containing
                 tokens to score, or a dict of preprocessor outputs with
                 `"token_ids"` and optionally `"padding_mask"`,
-                `"position_ids"`, `"pixel_values"`, `"image_grid_thw"` and
-                `"vision_indices"`, so images and videos are scored too.
-                The entries of the dict may also be passed as keyword
-                arguments.
+                `"position_ids"` and the media keys `"pixel_values"`,
+                `"image_grid_thw"`, `"vision_indices"`, `"audio_features"`,
+                `"audio_lengths"` and `"audio_indices"`, so images, videos
+                and audio are scored too. The entries of the dict may also
+                be passed as keyword arguments.
             padding_mask: A `<bool>[batch_size, num_tokens]` tensor
                 marking the real tokens, as opposed to padding. Defaults to
                 all ones. A `"padding_mask"` in `token_ids` takes
@@ -143,6 +144,8 @@ class Qwen3VLCausalLM(CausalLM):
         Raises:
             ValueError: If `scoring_mode` is not `"logits"` or `"loss"`, or if
                 `target_ids` is missing in `"loss"` mode.
+            TypeError: If a keyword argument is not one of the input keys
+                of the backbone or the media keys above.
         """
         if scoring_mode not in ("logits", "loss"):
             raise ValueError(
@@ -158,9 +161,27 @@ class Qwen3VLCausalLM(CausalLM):
             def layer_intercept_fn(x, unused_i):
                 return x
 
+        media_keys = {
+            "pixel_values",
+            "image_grid_thw",
+            "vision_indices",
+            "audio_features",
+            "audio_lengths",
+            "audio_indices",
+        }
+        valid_keys = set(self.backbone.input.keys()) | media_keys
+        unknown = sorted(set(kwargs) - valid_keys)
+        if unknown:
+            raise TypeError(
+                "`score()` got unexpected keyword argument(s): "
+                + ", ".join(f"'{key}'" for key in unknown)
+                + "."
+            )
         inputs = token_ids
         if not isinstance(inputs, dict):
             inputs = {"token_ids": token_ids}
+        # A `None` kwarg must not overwrite a non-`None` dict entry.
+        kwargs = {k: v for k, v in kwargs.items() if v is not None}
         inputs = {**inputs, **kwargs}
         inputs = {k: v for k, v in inputs.items() if v is not None}
         if inputs.get("padding_mask") is None:
@@ -227,9 +248,9 @@ class Qwen3VLCausalLM(CausalLM):
     def _media_features(self, inputs):
         """Run the media towers on the preprocessor output.
 
-        Returns `(vision_embeddings, deepstack_features, vision_indices,
-        audio_embeddings, audio_indices)`. The audio entries are `None`
-        here; subclasses with an audio tower fill them in.
+        Returns a media dict with `vision_embeddings`, `deepstack_features`
+        and `vision_indices` entries, which the embed and re-feed hooks
+        read. Subclasses add their own media under their own keys.
         """
         vision_indices = inputs.get("vision_indices", None)
         pixel_values = inputs.get("pixel_values", None)
@@ -247,7 +268,11 @@ class Qwen3VLCausalLM(CausalLM):
                     "image_grid_thw": inputs["image_grid_thw"],
                 }
             )
-        return img_embeddings, deepstack_features, vision_indices, None, None
+        return {
+            "vision_embeddings": img_embeddings,
+            "deepstack_features": deepstack_features,
+            "vision_indices": vision_indices,
+        }
 
     def _embed_score_inputs(self, inputs, media):
         """Embed `token_ids` and scatter the media features of `media` in.
@@ -256,9 +281,9 @@ class Qwen3VLCausalLM(CausalLM):
         backbone's functional model before the decoder layers.
         """
         backbone = self.backbone
-        img_embeddings, deepstack_features, vision_indices = media[:3]
-        audio_embeddings, audio_indices = media[3], media[4]
-        deepstack_features = deepstack_features or []
+        img_embeddings = media["vision_embeddings"]
+        vision_indices = media["vision_indices"]
+        deepstack_features = media["deepstack_features"] or []
         x = backbone.token_embedding(inputs["token_ids"])
         # Text-only inputs get zero-size vision inputs, which have nothing
         # to encode.
@@ -267,12 +292,6 @@ class Qwen3VLCausalLM(CausalLM):
                 image_embeddings=img_embeddings,
                 text_embeddings=x,
                 vision_indices=vision_indices,
-            )
-        if audio_embeddings is not None:
-            x = backbone.interleave_audio(
-                image_embeddings=audio_embeddings,
-                text_embeddings=x,
-                vision_indices=audio_indices,
             )
         return x, deepstack_features
 
@@ -294,15 +313,7 @@ class Qwen3VLCausalLM(CausalLM):
             for feature in deepstack_features
         ]
 
-    def _embed_prompt(
-        self,
-        token_ids,
-        img_embeddings,
-        deepstack_features,
-        vision_indices,
-        audio_embeddings=None,
-        audio_indices=None,
-    ):
+    def _embed_prompt(self, token_ids, media):
         """Embed the prompt and densify its DeepStack contributions.
 
         Returns:
@@ -312,24 +323,50 @@ class Qwen3VLCausalLM(CausalLM):
             DeepStack layer, zero outside the vision tokens.
         """
         x = self.backbone.token_embedding(token_ids)
-        if img_embeddings is not None:
-            x = self.backbone.interleave_embeddings(
-                image_embeddings=img_embeddings,
-                text_embeddings=x,
-                vision_indices=vision_indices,
-            )
-        if audio_embeddings is not None:
-            x = self.backbone.interleave_audio(
-                image_embeddings=audio_embeddings,
-                text_embeddings=x,
-                vision_indices=audio_indices,
-            )
+        img_embeddings = media["vision_embeddings"]
         if img_embeddings is None:
             return x, []
+        x = self.backbone.interleave_embeddings(
+            image_embeddings=img_embeddings,
+            text_embeddings=x,
+            vision_indices=media["vision_indices"],
+        )
         return (
             x,
-            self._deepstack_updates(x, deepstack_features, vision_indices),
+            self._deepstack_updates(
+                x, media["deepstack_features"], media["vision_indices"]
+            ),
         )
+
+    def _media_rows(self, media, max_length):
+        """Flattened indices and feature rows of the prompt's media tokens.
+
+        The sampler re-feeds the prompt slots of the longer rows of a
+        batch, which look their features up in these rows. Returns
+        `(media_rows, deepstack_rows)`: one `(flat_indices, rows,
+        is_vision)` entry per media tower, and one flat rows tensor per
+        DeepStack layer.
+        """
+        img_embeddings = media["vision_embeddings"]
+        deepstack_features = media["deepstack_features"]
+        vision_indices = media["vision_indices"]
+        media_rows = []
+        if img_embeddings is not None:
+            media_rows.append(
+                (
+                    flat_vision_indices(vision_indices, max_length)[None, :],
+                    ops.reshape(
+                        img_embeddings,
+                        (-1, ops.shape(img_embeddings)[-1]),
+                    ),
+                    True,
+                )
+            )
+        deepstack_rows = [
+            ops.reshape(f, (-1, ops.shape(f)[-1]))
+            for f in deepstack_features or []
+        ]
+        return media_rows, deepstack_rows
 
     def call_with_cache(
         self,
@@ -469,21 +506,8 @@ class Qwen3VLCausalLM(CausalLM):
             )
         position_ids = ops.transpose(ops.cast(position_ids, "int32"), (0, 2, 1))
 
-        (
-            img_embeddings,
-            deepstack_features,
-            vision_indices,
-            audio_embeddings,
-            audio_indices,
-        ) = self._media_features(inputs)
-        prompt_embeddings, prompt_updates = self._embed_prompt(
-            token_ids,
-            img_embeddings,
-            deepstack_features,
-            vision_indices,
-            audio_embeddings,
-            audio_indices,
-        )
+        media = self._media_features(inputs)
+        prompt_embeddings, prompt_updates = self._embed_prompt(token_ids, media)
         hidden_states, cache = self._build_cache(
             token_ids,
             padding_mask,
@@ -525,41 +549,10 @@ class Qwen3VLCausalLM(CausalLM):
 
         # The steps only read these, so they are repeated for the beams once.
         beam_positions = per_beam(position_table)
-        has_media = img_embeddings is not None or audio_embeddings is not None
+        media_rows, deepstack_rows = self._media_rows(media, max_length)
+        has_media = len(media_rows) > 0
         if has_media:
             beam_prompt_mask = per_beam(ops.cast(padding_mask, "bool"))
-            # Index into the flattened batch, so the steps match against
-            # every media token at once. Audio rows have no DeepStack
-            # features, so their updates stay zero.
-            media_rows = []
-            if img_embeddings is not None:
-                media_rows.append(
-                    (
-                        flat_vision_indices(vision_indices, max_length)[
-                            None, :
-                        ],
-                        ops.reshape(
-                            img_embeddings,
-                            (-1, ops.shape(img_embeddings)[-1]),
-                        ),
-                        True,
-                    )
-                )
-            if audio_embeddings is not None:
-                media_rows.append(
-                    (
-                        flat_vision_indices(audio_indices, max_length)[None, :],
-                        ops.reshape(
-                            audio_embeddings,
-                            (-1, ops.shape(audio_embeddings)[-1]),
-                        ),
-                        False,
-                    )
-                )
-            deepstack_rows = [
-                ops.reshape(f, (-1, ops.shape(f)[-1]))
-                for f in deepstack_features or []
-            ]
 
         def next(prompt, cache, index):
             cache_update_index = index - 1

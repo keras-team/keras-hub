@@ -1,5 +1,3 @@
-from unittest.mock import patch
-
 import keras
 import numpy as np
 import pytest
@@ -36,6 +34,7 @@ from keras_hub.src.models.qwen3_vl.qwen3_vl_vision_encoder import (
     Qwen3VLVisionEncoder,
 )
 from keras_hub.src.samplers.beam_sampler import BeamSampler
+from keras_hub.src.samplers.greedy_sampler import GreedySampler
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
 
@@ -129,7 +128,7 @@ class Qwen3OmniCausalLMTest(TestCase):
         model.set_weights([0.3 * rng.randn(*w.shape) for w in model.weights])
         return model
 
-    def _media_preprocessor(self, sequence_length=24):
+    def _media_preprocessor(self, sequence_length=24, min_length=1600):
         image_converter = Qwen3OmniImageConverter(
             patch_size=4,
             temporal_patch_size=2,
@@ -148,7 +147,7 @@ class Qwen3OmniCausalLMTest(TestCase):
             audio_converter=Qwen3OmniAudioConverter(
                 num_mels=8,
                 n_window=8,
-                min_length=1600,
+                min_length=min_length,
             ),
             sequence_length=sequence_length,
         )
@@ -166,22 +165,10 @@ class Qwen3OmniCausalLMTest(TestCase):
         )
 
     def test_generate(self):
-        causal_lm = Qwen3OmniCausalLM(**self.init_kwargs)
-        # String input.
-        prompt = " airplane at airport"
-        output = causal_lm.generate(" airplane at airport")
-        self.assertTrue(prompt in output)
-        # Int tensor input.
-        prompt_ids = self.preprocessor.generate_preprocess([prompt])
-        causal_lm.preprocessor = None
-        outputs = causal_lm.generate(prompt_ids, stop_token_ids=None)
-        self.assertAllEqual(
-            outputs["token_ids"][:, :5],
-            prompt_ids["token_ids"][:, :5],
-        )
-        self.assertAllEqual(
-            outputs["padding_mask"][:, :5],
-            prompt_ids["padding_mask"][:, :5],
+        self.run_generate_test(
+            cls=Qwen3OmniCausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt=" airplane at airport",
         )
 
     def test_pad_token_in_prompt_padding_does_not_stop(self):
@@ -280,6 +267,73 @@ class Qwen3OmniCausalLMTest(TestCase):
         batched = causal_lm.generate({"prompts": [prompt], "audio": [[audio]]})
         self.assertEqual([single], batched)
 
+    @pytest.mark.tf_only
+    def test_tf_data_audio_predict_matches_eager_batches(self):
+        from keras_hub.src.utils.tensor_utils import tf
+
+        audio_converter = Qwen3OmniAudioConverter(num_mels=8)
+        preprocessor = Qwen3OmniCausalLMPreprocessor(
+            self.preprocessor.tokenizer,
+            audio_converter=audio_converter,
+            sequence_length=32,
+        )
+        audio_encoder = Qwen3ASRAudioEncoder(
+            num_mel_bins=8,
+            num_layers=1,
+            num_attention_heads=2,
+            intermediate_dim=16,
+            d_model=8,
+            n_window=50,
+            n_window_infer=100,
+            downsample_hidden_size=4,
+            max_position_embeddings=13,
+            pad_to_longest_chunk=True,
+        )
+        backbone = Qwen3OmniBackbone(
+            **self.text_kwargs,
+            audio_encoder=audio_encoder,
+            audio_projector=Qwen3ASRMultiModalProjector(
+                d_model=8, output_dim=16
+            ),
+        )
+        rng = np.random.RandomState(0)
+        lengths = (4800, 3200, 6400, 1600)
+        waves = [
+            rng.uniform(-1, 1, size=(length,)).astype("float32")
+            for length in lengths
+        ]
+        prompt = "<|audio_pad|>"
+        expected = []
+        for wave in waves:
+            inputs = preprocessor.generate_preprocess(
+                {"prompts": [prompt], "audio": [[wave]]}
+            )
+            expected.append(ops.convert_to_numpy(backbone(inputs)))
+
+        def data():
+            for wave in waves:
+                yield {
+                    "prompts": tf.constant([prompt]),
+                    "audio": tf.constant(wave[None, None, :]),
+                }
+
+        dataset = tf.data.Dataset.from_generator(
+            data,
+            output_signature={
+                "prompts": tf.TensorSpec((1,), tf.string),
+                "audio": tf.TensorSpec((1, 1, None), tf.float32),
+            },
+        )
+        dataset = dataset.map(
+            lambda batch: preprocessor.generate_preprocess(batch)
+        )
+        predicted = backbone.predict(dataset, verbose=0)
+        self.assertEqual(predicted.shape, (4, 32, 16))
+        for i, expected_batch in enumerate(expected):
+            self.assertAllClose(
+                predicted[i : i + 1], expected_batch, atol=1e-5, rtol=1e-5
+            )
+
     def test_embed_prompt_scatters_audio_embeddings(self):
         # Greedy output with random weights collapses onto the same tokens
         # whatever the input, so the audio interleave is checked on the
@@ -295,11 +349,13 @@ class Qwen3OmniCausalLMTest(TestCase):
         )
         x, _ = causal_lm._embed_prompt(
             token_ids,
-            None,
-            [],
-            None,
-            audio_embeddings=audio_embeddings,
-            audio_indices=audio_indices,
+            {
+                "vision_embeddings": None,
+                "deepstack_features": [],
+                "vision_indices": None,
+                "audio_embeddings": audio_embeddings,
+                "audio_indices": audio_indices,
+            },
         )
         x = ops.convert_to_numpy(x)[0]
         text = ops.convert_to_numpy(backbone.token_embedding(token_ids))[0]
@@ -389,32 +445,66 @@ class Qwen3OmniCausalLMTest(TestCase):
         output = causal_lm.generate(prompt, strip_prompt=True)
         self.assertFalse(output.startswith(prompt))
 
+    @pytest.mark.tf_only
+    def test_unequal_prompt_lengths_refeed_audio_features(self):
+        class RecordingSampler(GreedySampler):
+            def __init__(self):
+                super().__init__()
+                self.probabilities = []
+
+            def get_next_token(self, probabilities):
+                self.probabilities.append(ops.convert_to_numpy(probabilities))
+                return super().get_next_token(probabilities)
+
+        preprocessor = self._media_preprocessor()
+        causal_lm = self._multimodal_model(preprocessor)
+        sampler = RecordingSampler()
+        causal_lm.compile(sampler=sampler, run_eagerly=True)
+        audio = (
+            np.random.RandomState(0)
+            .uniform(-1, 1, size=(3200,))
+            .astype("float32")
+        )
+        prompt = "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        alone = causal_lm.generate({"prompts": prompt, "audio": [audio]})
+        alone_probabilities = sampler.probabilities[0][0]
+
+        sampler.probabilities.clear()
+        batched = causal_lm.generate(
+            {"prompts": [prompt, " air"], "audio": [[audio], []]}
+        )
+        self.assertEqual(batched[0], alone)
+        # The sampler starts at the short row's length, so the long row's
+        # first generated token comes `long_length - short_length` steps in.
+        long_x = preprocessor.generate_preprocess(
+            {"prompts": [prompt], "audio": [[audio]]}
+        )
+        short_x = preprocessor.generate_preprocess([" air"])
+        long_length = int(ops.convert_to_numpy(long_x["padding_mask"])[0].sum())
+        short_length = int(
+            ops.convert_to_numpy(short_x["padding_mask"])[0].sum()
+        )
+        step = long_length - short_length
+        self.assertAllClose(
+            sampler.probabilities[step][0],
+            alone_probabilities,
+            atol=_atol(1e-5),
+            rtol=1e-4,
+        )
+
     def test_early_stopping(self):
-        causal_lm = Qwen3OmniCausalLM(**self.init_kwargs)
-        call_with_cache = causal_lm.call_with_cache
-
-        def wrapper(*args, **kwargs):
-            logits, hidden_states, cache = call_with_cache(*args, **kwargs)
-            index = self.preprocessor.tokenizer.end_token_id
-            update = ops.ones_like(logits)[:, :, index] * 1.0e9
-            update = ops.expand_dims(update, axis=-1)
-            logits = ops.slice_update(logits, (0, 0, index), update)
-            return logits, hidden_states, cache
-
-        with patch.object(causal_lm, "call_with_cache", wraps=wrapper):
-            prompt = [" airplane at airport", " airplane"]
-            output = causal_lm.generate(prompt)
-            self.assertEqual(prompt, output)
+        self.run_early_stopping_test(
+            cls=Qwen3OmniCausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt=[" airplane at airport", " airplane"],
+        )
 
     def test_generate_compilation(self):
-        causal_lm = Qwen3OmniCausalLM(**self.init_kwargs)
-        causal_lm.generate(" airplane at airport")
-        first_fn = causal_lm.generate_function
-        causal_lm.generate(" airplane at airport")
-        second_fn = causal_lm.generate_function
-        self.assertEqual(first_fn, second_fn)
-        causal_lm.compile(sampler="greedy")
-        self.assertIsNone(causal_lm.generate_function)
+        self.run_generate_compilation_test(
+            cls=Qwen3OmniCausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt=" airplane at airport",
+        )
 
     def test_score_logits(self):
         causal_lm = Qwen3OmniCausalLM(**self.init_kwargs)
@@ -576,4 +666,285 @@ class Qwen3OmniCausalLMTest(TestCase):
         )
         self.assertIsInstance(
             VideoConverter.from_preset(preset_dir), Qwen3OmniVideoConverter
+        )
+
+    def test_generate_with_video(self):
+        causal_lm = self._multimodal_model(self._media_preprocessor())
+        causal_lm.compile(sampler="greedy")
+        prompt = "<|vision_start|><|video_pad|><|vision_end|> airplane"
+        video = np.random.RandomState(0).randint(
+            0, 255, (4, 16, 16, 3), dtype="uint8"
+        )
+        output = causal_lm.generate(
+            {"prompts": prompt, "videos": [video], "video_fps": [2.0]}
+        )
+        self.assertIn(" airplane", output)
+        # 4 frames make 2 temporal patches of 2x2 merged tokens each.
+        x = causal_lm.preprocessor.generate_preprocess(
+            {"prompts": [prompt], "videos": [[video]], "video_fps": [[2.0]]}
+        )
+        self.assertAllEqual(x["image_grid_thw"][0], [[2, 4, 4]])
+
+    @pytest.mark.requires_tf
+    def test_generate_tf_dataset(self):
+        from keras_hub.src.utils.tensor_utils import tf
+
+        causal_lm = self._multimodal_model(self._media_preprocessor())
+        causal_lm.compile(sampler="greedy")
+        prompt = "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        ds = tf.data.Dataset.from_tensor_slices(
+            {
+                "prompts": [prompt, prompt],
+                "audio": np.zeros((2, 3200), dtype="float32"),
+            }
+        ).batch(2)
+        outputs = causal_lm.generate(ds, max_length=24)
+        self.assertEqual(len(outputs), 2)
+        self.assertIsInstance(outputs[0], str)
+
+    def test_generate_single_prompt_with_backend_tensor_audio(self):
+        causal_lm = self._multimodal_model(self._media_preprocessor())
+        causal_lm.compile(sampler="greedy")
+        audio_input = ops.convert_to_tensor(
+            np.random.uniform(size=(3200,)).astype("float32")
+        )
+        prompt = "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        output = causal_lm.generate({"prompts": prompt, "audio": audio_input})
+        self.assertIsInstance(output, str)
+
+    @pytest.mark.requires_tf
+    def test_batched_inputs_are_decided_by_prompts(self):
+        from keras_hub.src.utils.tensor_utils import tf
+
+        causal_lm = self._multimodal_model(self._media_preprocessor())
+        video = np.zeros((4, 16, 16, 3), dtype="uint8")
+        fps = tf.constant(2.0)
+        batches, input_is_scalar = causal_lm._normalize_generate_inputs(
+            {"prompts": ["airplane"], "videos": [[video]], "video_fps": fps}
+        )
+        self.assertFalse(input_is_scalar)
+        self.assertIs(batches[0]["video_fps"], fps)
+
+    @pytest.mark.tf_only
+    def test_generate_media_with_beam_sampler_after_shorter_prompt(self):
+        class RecordingBeamSampler(BeamSampler):
+            def __init__(self, num_beams):
+                super().__init__(num_beams=num_beams)
+                self.probabilities = []
+
+            def compute_probabilities(self, logits):
+                probabilities = super().compute_probabilities(logits)
+                self.probabilities.append(ops.convert_to_numpy(probabilities))
+                return probabilities
+
+        causal_lm = self._multimodal_model(self._media_preprocessor())
+        sampler = RecordingBeamSampler(num_beams=2)
+        causal_lm.compile(sampler=sampler, run_eagerly=True)
+        prompt = (
+            " airplane at airport <|vision_start|><|image_pad|><|vision_end|>"
+            " airplane"
+        )
+        image = np.random.RandomState(0).randint(
+            0, 255, (16, 16, 3), dtype="uint8"
+        )
+        step_probabilities = []
+        for row_image in (image, 255 - image):
+            sampler.probabilities.clear()
+            output = causal_lm.generate(
+                {"prompts": [" airplane", prompt], "images": [[], [row_image]]}
+            )[1]
+            self.assertTrue(output.startswith(" airplane at airport"))
+            step_probabilities.append(list(sampler.probabilities))
+        beams_flat, beams_media = [], []
+        for first, second in zip(*step_probabilities):
+            beams_flat.append(np.abs(first[:2] - second[:2]).max())
+            beams_media.append(np.abs(first[2:] - second[2:]).max())
+        self.assertEqual(max(beams_flat), 0.0)
+        self.assertGreater(max(beams_media), 1e-6)
+
+    def test_cache_matches_full_forward_multimodal(self):
+        preprocessor = self._media_preprocessor(sequence_length=24)
+        # No preprocessor on the model: the inputs are preprocessed already.
+        causal_lm = self._multimodal_model()
+        prompt = (
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        )
+        rng = np.random.RandomState(0)
+        image = rng.randint(0, 255, (16, 16, 3), dtype="uint8")
+        audio = rng.uniform(-1, 1, size=(5120,)).astype("float32")
+        inputs = preprocessor.generate_preprocess(
+            {"prompts": [prompt], "images": [[image]], "audio": [[audio]]}
+        )
+        numpy_inputs = {k: ops.convert_to_numpy(v) for k, v in inputs.items()}
+        prompt_length = int(numpy_inputs["padding_mask"][0].sum())
+        media = causal_lm._media_features(inputs)
+        new_token = np.array([[7]], dtype="int32")
+        token_ids = numpy_inputs["token_ids"].copy()
+        token_ids[0, prompt_length] = 7
+        position_ids = ops.transpose(numpy_inputs["position_ids"], (0, 2, 1))
+        embeddings, updates = causal_lm._embed_prompt(token_ids, media)
+        _, cache = causal_lm._build_cache(
+            token_ids,
+            numpy_inputs["padding_mask"],
+            position_ids,
+            embeddings=embeddings,
+            deepstack_updates=updates,
+        )
+        prompt_max = int(numpy_inputs["position_ids"][0, :prompt_length].max())
+        delta = prompt_max + 1 - prompt_length
+        step_positions = np.full((1, 3, 1), prompt_length + delta, "int32")
+        logits, _, _ = causal_lm.call_with_cache(
+            new_token, cache, prompt_length, position_ids=step_positions
+        )
+
+        full = dict(numpy_inputs)
+        full["padding_mask"] = numpy_inputs["padding_mask"].copy()
+        full["padding_mask"][0, prompt_length] = True
+        full["token_ids"] = token_ids
+        full["position_ids"] = numpy_inputs["position_ids"].copy()
+        full["position_ids"][0, prompt_length] = prompt_length + delta
+        full_logits = causal_lm.predict_on_batch(
+            {
+                k: v.astype("int32") if k == "padding_mask" else v
+                for k, v in full.items()
+            }
+        )
+        self.assertAllClose(
+            logits[:, 0],
+            full_logits[:, prompt_length],
+            atol=_atol(1e-4),
+            rtol=1e-4,
+        )
+
+    def test_generate_multimodal_matches_full_forward(self):
+        preprocessor = self._media_preprocessor(sequence_length=24)
+        causal_lm = self._multimodal_model()
+        causal_lm.compile(sampler="greedy")
+        prompt = (
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        )
+        rng = np.random.RandomState(0)
+        image = rng.randint(0, 255, (16, 16, 3), dtype="uint8")
+        audio = rng.uniform(-1, 1, size=(5120,)).astype("float32")
+        media_inputs = {
+            "prompts": [prompt],
+            "images": [[image]],
+            "audio": [[audio]],
+        }
+        inputs = preprocessor.generate_preprocess(media_inputs)
+        outputs = causal_lm.generate(inputs, stop_token_ids=None)
+        generated = ops.convert_to_numpy(outputs["token_ids"])
+
+        # Greedy decoding without a cache, one token at a time.
+        numpy_inputs = {k: ops.convert_to_numpy(v) for k, v in inputs.items()}
+        max_length = numpy_inputs["token_ids"].shape[1]
+        prompt_length = int(numpy_inputs["padding_mask"][0].sum())
+        prompt_max = int(numpy_inputs["position_ids"][0, :prompt_length].max())
+        delta = prompt_max + 1 - prompt_length
+        token_ids = numpy_inputs["token_ids"].copy()
+        position_ids = numpy_inputs["position_ids"].copy()
+        padding_mask = numpy_inputs["padding_mask"].astype("int32")
+        for i in range(prompt_length, max_length):
+            padding_mask[0, i] = 1
+            position_ids[0, i] = i + delta
+            step_inputs = dict(numpy_inputs)
+            step_inputs.update(
+                token_ids=token_ids,
+                padding_mask=padding_mask,
+                position_ids=position_ids,
+            )
+            logits = causal_lm.predict_on_batch(step_inputs)
+            token_ids[0, i] = int(np.argmax(logits[0, i - 1]))
+        self.assertAllEqual(generated, token_ids)
+
+    def test_generate_audio_clip_shorter_than_one_chunk(self):
+        preprocessor = self._media_preprocessor(min_length=0)
+        causal_lm = self._multimodal_model(preprocessor)
+        causal_lm.compile(sampler="greedy")
+        prompt = "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        audio = (
+            np.random.RandomState(0)
+            .uniform(-1, 1, size=(1280,))
+            .astype("float32")
+        )
+        output = causal_lm.generate({"prompts": prompt, "audio": [audio]})
+        self.assertIsInstance(output, str)
+        self.assertTrue(output.startswith(" airplane"))
+        x = preprocessor.generate_preprocess(
+            {"prompts": [prompt], "audio": [[audio]]}
+        )
+        audio_id = self.preprocessor.tokenizer.token_to_id("<|audio_pad|>")
+        token_ids = ops.convert_to_numpy(x["token_ids"])[0]
+        self.assertEqual(int((token_ids == audio_id).sum()), 1)
+        self.assertAllEqual(x["audio_lengths"], [8])
+
+    def test_fit_with_media(self):
+        preprocessor = self._media_preprocessor()
+        causal_lm = self._multimodal_model(preprocessor)
+        prompt = (
+            "<|vision_start|><|image_pad|><|video_pad|><|vision_end|>"
+            "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        )
+        rng = np.random.RandomState(0)
+        image = rng.randint(0, 255, (16, 16, 3), dtype="uint8")
+        video = rng.randint(0, 255, (4, 16, 16, 3), dtype="uint8")
+        audio = rng.uniform(-1, 1, size=(3200,)).astype("float32")
+        x = {
+            "prompts": [prompt] * 2,
+            "images": [[image], [image]],
+            "videos": [[video], [video]],
+            "audio": [[audio], [audio]],
+            "video_fps": [[2.0], [2.0]],
+        }
+        embedding = causal_lm.backbone.token_embedding.embeddings
+        patch_kernel = causal_lm.backbone.vision_encoder.patch_embed.proj.kernel
+        audio_kernel = causal_lm.backbone.audio_encoder.conv2d1.kernel
+        projector_kernel = causal_lm.backbone.audio_projector.linear_1.kernel
+        old_embedding = ops.convert_to_numpy(embedding)
+        old_patch_kernel = ops.convert_to_numpy(patch_kernel)
+        old_audio_kernel = ops.convert_to_numpy(audio_kernel)
+        old_projector_kernel = ops.convert_to_numpy(projector_kernel)
+        causal_lm.fit(x=x, batch_size=2, epochs=1, verbose=0)
+        self.assertNotAllClose(old_embedding, ops.convert_to_numpy(embedding))
+        # The loss reaches the vision encoder through the injected features.
+        self.assertNotAllClose(
+            old_patch_kernel, ops.convert_to_numpy(patch_kernel)
+        )
+        # And the audio tower through the audio embeddings.
+        self.assertNotAllClose(
+            old_audio_kernel, ops.convert_to_numpy(audio_kernel)
+        )
+        self.assertNotAllClose(
+            old_projector_kernel, ops.convert_to_numpy(projector_kernel)
+        )
+
+    @pytest.mark.large
+    def test_saved_model_multimodal(self):
+        backbone = self._multimodal_model(tie_word_embeddings=True).backbone
+        self.assertTrue(backbone.tie_word_embeddings)
+        preprocessor = self._media_preprocessor(sequence_length=32)
+        prompt = (
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            "<|audio_start|><|audio_pad|><|audio_end|> airplane"
+        )
+        image = np.random.RandomState(0).randint(
+            0, 255, (16, 16, 3), dtype="uint8"
+        )
+        audio = (
+            np.random.RandomState(0)
+            .uniform(-1, 1, size=(3200,))
+            .astype("float32")
+        )
+        input_data = preprocessor.generate_preprocess(
+            {"prompts": [prompt], "images": [[image]], "audio": [[audio]]}
+        )
+        self.run_model_saving_test(
+            cls=Qwen3OmniCausalLM,
+            init_kwargs={
+                "backbone": backbone,
+                "preprocessor": preprocessor,
+            },
+            input_data=input_data,
         )

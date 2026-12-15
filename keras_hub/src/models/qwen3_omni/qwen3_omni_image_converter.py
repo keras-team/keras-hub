@@ -18,3 +18,20 @@ class Qwen3OmniImageConverter(Qwen2VLImageConverter):
     """
 
     backbone_cls = Qwen3OmniBackbone
+
+    def __init__(
+        self,
+        *args,
+        patch_size=16,
+        image_mean=(0.5, 0.5, 0.5),
+        image_std=(0.5, 0.5, 0.5),
+        **kwargs,
+    ):
+
+        super().__init__(
+            *args,
+            patch_size=patch_size,
+            image_mean=image_mean,
+            image_std=image_std,
+            **kwargs,
+        )

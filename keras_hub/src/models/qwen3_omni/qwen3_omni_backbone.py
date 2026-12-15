@@ -260,7 +260,7 @@ class Qwen3OmniBackbone(Backbone):
             shape=(None,), dtype="int32", name="token_ids"
         )
         padding_mask_input = keras.Input(
-            shape=(None,), dtype="bool", name="padding_mask"
+            shape=(None,), dtype="int32", name="padding_mask"
         )
         position_ids_input = keras.Input(
             shape=(None, 3), dtype="int32", name="position_ids"

@@ -2,14 +2,14 @@ import keras
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.qwen2_vl.qwen2_vl_backbone import Qwen2VLBackbone
-from keras_hub.src.models.qwen2_vl.qwen2_vl_image_converter import (
-    Qwen2VLImageConverter,
-)
 from keras_hub.src.models.qwen2_vl.qwen2_vl_video_converter import (
     Qwen2VLVideoConverter,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_backbone import (
     Qwen3OmniBackbone,
+)
+from keras_hub.src.models.qwen3_omni.qwen3_omni_image_converter import (
+    Qwen3OmniImageConverter,
 )
 
 
@@ -39,11 +39,7 @@ class Qwen3OmniVideoConverter(Qwen2VLVideoConverter):
         **kwargs,
     ):
         if image_converter is None:
-            image_converter = Qwen2VLImageConverter(
-                patch_size=16,
-                image_mean=(0.5, 0.5, 0.5),
-                image_std=(0.5, 0.5, 0.5),
-            )
+            image_converter = Qwen3OmniImageConverter()
         super().__init__(
             image_converter=image_converter,
             min_pixels=min_pixels,

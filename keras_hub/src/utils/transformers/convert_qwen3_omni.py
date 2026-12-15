@@ -85,10 +85,11 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
         from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
             Qwen3ASRMultiModalProjector,
         )
+        from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
+            _cnn_output_length,
+        )
 
-        post_cnn_len = audio_config["n_window"] * 2
-        for _ in range(3):
-            post_cnn_len = (post_cnn_len + 2 - 3) // 2 + 1
+        post_cnn_len = _cnn_output_length(audio_config["n_window"] * 2)
         backbone_config["audio_encoder"] = Qwen3ASRAudioEncoder(
             num_mel_bins=audio_config["num_mel_bins"],
             num_layers=audio_config["encoder_layers"],
@@ -116,6 +117,14 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
             Qwen3VLVisionEncoder,
         )
 
+        if "num_position_embeddings" in vision_config:
+            num_position_embeddings = vision_config["num_position_embeddings"]
+        else:
+            # The released configs omit `num_position_embeddings`; it is
+            # the square of the image size in patches.
+            num_position_embeddings = (
+                vision_config["image_size"] // vision_config["patch_size"]
+            ) ** 2
         backbone_config["vision_encoder"] = Qwen3VLVisionEncoder(
             depth=vision_config["depth"],
             hidden_size=vision_config["hidden_size"],
@@ -127,13 +136,7 @@ def convert_backbone_config(transformers_config, cls=None, **kwargs):
             temporal_patch_size=vision_config["temporal_patch_size"],
             in_channels=vision_config["in_channels"],
             spatial_merge_size=vision_config["spatial_merge_size"],
-            # The released configs omit `num_position_embeddings`; it is
-            # the square of the image size in patches.
-            num_position_embeddings=vision_config.get(
-                "num_position_embeddings",
-                (vision_config["image_size"] // vision_config["patch_size"])
-                ** 2,
-            ),
+            num_position_embeddings=num_position_embeddings,
             dtype=dtype,
         )
 
@@ -715,10 +718,15 @@ def convert_tokenizer(cls, preset, **kwargs):
         for token_id, token_info in tokenizer_config[
             "added_tokens_decoder"
         ].items():
-            content = token_info.get("content", "")
+            content = token_info["content"]
             if not content.startswith("<|reserved_special_token_"):
                 special_tokens.append(content)
                 if content not in vocab:
                     vocab[content] = int(token_id)
-    kwargs.update({"unsplittable_tokens": special_tokens})
+    caller_tokens = kwargs.pop("unsplittable_tokens", None) or []
+    unsplittable_tokens = list(dict.fromkeys(caller_tokens))
+    unsplittable_tokens.extend(
+        token for token in special_tokens if token not in unsplittable_tokens
+    )
+    kwargs["unsplittable_tokens"] = unsplittable_tokens
     return cls(vocabulary=vocab, merges=merges, **kwargs)

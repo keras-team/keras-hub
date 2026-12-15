@@ -119,6 +119,7 @@ class Qwen3OmniTransformerDecoder(keras.layers.Layer):
                 num_experts=self.num_experts,
                 top_k=self.top_k,
                 norm_top_k_prob=self.norm_top_k_prob,
+                activation=keras.activations.serialize(self.activation),
                 router_aux_loss_coefficient=self.router_aux_loss_coefficient,
                 kernel_initializer=clone_initializer(self.kernel_initializer),
                 dtype=self.dtype_policy,
