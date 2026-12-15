@@ -170,23 +170,11 @@ class BLIP2CausalLMTest(TestCase):
             self.assertEqual(["t", "t"], output)
 
     def test_text_early_stopping(self):
-        causal_lm = BLIP2CausalLM(**self.text_init_kwargs)
-
-        call_with_cache = causal_lm.call_with_cache
-
-        def wrapper(*args, **kwargs):
-            """Modify output logits to always favor end_token_id"""
-            logits, hidden_states, cache = call_with_cache(*args, **kwargs)
-            index = self.text_preprocessor.tokenizer.end_token_id
-            update = ops.ones_like(logits)[:, :, index] * 1.0e9
-            update = ops.expand_dims(update, axis=-1)
-            logits = ops.slice_update(logits, (0, 0, index), update)
-            return logits, hidden_states, cache
-
-        with patch.object(causal_lm, "call_with_cache", wraps=wrapper):
-            prompt = ["t", "t"]
-            output = causal_lm.generate(prompt)
-            self.assertEqual(prompt, output)
+        self.run_early_stopping_test(
+            cls=BLIP2CausalLM,
+            init_kwargs=self.text_init_kwargs,
+            prompt=["t", "t"],
+        )
 
     def test_batch_image_text_alignment(self):
         """Each image must stay paired with its own text prompt

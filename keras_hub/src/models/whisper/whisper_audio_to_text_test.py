@@ -284,15 +284,11 @@ class WhisperAudioToTextTest(TestCase):
             self.assertAllEqual(output, inputs["text"])
 
     def test_generate_compilation(self):
-        seq_2_seq_lm = WhisperAudioToText(**self.init_kwargs)
-        audio = mock_audio((1, 16000))
-        seq_2_seq_lm.generate({"audio": audio})
-        first_fn = seq_2_seq_lm.generate_function
-        seq_2_seq_lm.generate({"audio": audio})
-        second_fn = seq_2_seq_lm.generate_function
-        self.assertEqual(first_fn, second_fn)
-        seq_2_seq_lm.compile(sampler="greedy")
-        self.assertIsNone(seq_2_seq_lm.generate_function)
+        self.run_generate_compilation_test(
+            cls=WhisperAudioToText,
+            init_kwargs=self.init_kwargs,
+            prompt={"audio": mock_audio((1, 16000))},
+        )
 
     def test_beam_search(self):
         seq_2_seq_lm = self._model_that_always_extends()
