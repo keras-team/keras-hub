@@ -256,8 +256,10 @@ class WhisperAudioConverter(AudioConverter):
         else:
             try:
                 array = convert_to_numpy(audio)
-            except ValueError:
-                # A ragged list of waveforms cannot be made rectangular.
+            except (ValueError, TypeError):
+                # A ragged list of waveforms cannot be made rectangular, and
+                # a list of device tensors (e.g. CUDA) cannot go through
+                # `np.array` directly; both fall back to per-row conversion.
                 array = None
             if array is None or array.dtype == object:
                 rows, unbatched = list(audio), False
