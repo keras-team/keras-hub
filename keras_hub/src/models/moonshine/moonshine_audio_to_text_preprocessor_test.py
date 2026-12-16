@@ -193,6 +193,54 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
         for item in output:
             self.assertIsInstance(item, str)
 
+    def test_generate_postprocess_python(self):
+        preprocessor = MoonshineAudioToTextPreprocessor(**self.init_kwargs)
+        vocab_size = preprocessor.tokenizer.vocabulary_size()
+        input_data = {
+            "decoder_token_ids": np.array(
+                [
+                    [1, 4, 9, -1, vocab_size + 5, 2, 0, 0],
+                    [1, 5, 7, 2, 0, 0, 0, 0],
+                ],
+                dtype="int32",
+            ),
+            "decoder_padding_mask": np.array(
+                [
+                    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                ],
+                dtype="float32",
+            ),
+        }
+        self.assertEqual(
+            preprocessor.generate_postprocess(input_data),
+            ["brown round", "earth is"],
+        )
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_in_tf_function_and_tf_data(self):
+        preprocessor = MoonshineAudioToTextPreprocessor(**self.init_kwargs)
+        vocab_size = preprocessor.tokenizer.vocabulary_size()
+        input_data = {
+            "decoder_token_ids": np.array(
+                [
+                    [1, 4, 9, -1, vocab_size + 5, 2, 0, 0],
+                    [1, 5, 7, 2, 0, 0, 0, 0],
+                ],
+                dtype="int32",
+            ),
+            "decoder_padding_mask": np.array(
+                [
+                    [1, 1, 1, 1, 1, 1, 0, 0],
+                    [1, 1, 1, 1, 0, 0, 0, 0],
+                ],
+                dtype="bool",
+            ),
+        }
+        self.run_generate_postprocess_tf_test(
+            preprocessor, input_data, ["brown round", "earth is"]
+        )
+
     @pytest.mark.extra_large
     def test_all_presets(self):
         for preset in MoonshineAudioToTextPreprocessor.presets:

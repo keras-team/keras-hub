@@ -413,7 +413,7 @@ class ImageToImage(Task):
             )
 
         # Normalize and preprocess inputs.
-        inputs, input_is_scalar = self._normalize_generate_inputs(inputs)
+        inputs, input_is_scalar = self._call_normalize_generate_inputs(inputs)
         if self.support_negative_prompts:
             images = [x["images"] for x in inputs]
             token_ids = [preprocess(x["prompts"]) for x in inputs]

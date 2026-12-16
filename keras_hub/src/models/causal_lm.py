@@ -435,7 +435,7 @@ class CausalLM(Task):
             return self.preprocessor.generate_postprocess(x)
 
         # Normalize inputs, apply our three passes, and normalize outputs.
-        inputs, input_is_scalar = self._normalize_generate_inputs(inputs)
+        inputs, input_is_scalar = self._call_normalize_generate_inputs(inputs)
 
         if self.preprocessor is not None:
             inputs = [preprocess(x) for x in inputs]

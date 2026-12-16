@@ -219,6 +219,15 @@ class DiffusionGemmaBlockDiffusionLMTest(TestCase, parameterized.TestCase):
         )
         self.assertIsInstance(output, str)
 
+    def test_generate_does_not_mutate_input_dict(self):
+        model = DiffusionGemmaBlockDiffusionLM(**self.init_kwargs)
+        model.compile(sampler=self.sampler)
+        inputs = {"prompts": "the quick brown fox"}
+        out1 = self.assert_generate_does_not_mutate_inputs(model, inputs)
+        out2 = self.assert_generate_does_not_mutate_inputs(model, inputs)
+        self.assertIsInstance(out1, str)
+        self.assertIsInstance(out2, str)
+
     def test_generate_with_unbatched_pixel_inputs(self):
         model = DiffusionGemmaBlockDiffusionLM(**self.vision_init_kwargs)
         model.compile(sampler=self.sampler)

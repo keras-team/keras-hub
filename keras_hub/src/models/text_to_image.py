@@ -350,7 +350,7 @@ class TextToImage(Task):
             return generate_function(latents, x, num_steps, guidance_scale)
 
         # Normalize and preprocess inputs.
-        inputs, input_is_scalar = self._normalize_generate_inputs(inputs)
+        inputs, input_is_scalar = self._call_normalize_generate_inputs(inputs)
         if self.support_negative_prompts:
             token_ids = [preprocess(x["prompts"]) for x in inputs]
             negative_token_ids = [

@@ -830,6 +830,32 @@ class TestCase(KerasTestCase):
         self.assertEqual(np.shape(grain_output[token_id_key])[-1], 17)
         return direct_output
 
+    def run_generate_postprocess_tf_test(
+        self, preprocessor, input_data, expected_output
+    ):
+        """Check `generate_postprocess` eagerly, in `tf.function`/`tf.data`."""
+        self.assertEqual(
+            preprocessor.generate_postprocess(input_data), expected_output
+        )
+
+        @tf.function
+        def postprocess_fn(x):
+            return preprocessor.generate_postprocess(x)
+
+        tf_inputs = {k: tf.constant(v) for k, v in input_data.items()}
+        tf_fn_output = [
+            s.decode("utf-8") for s in postprocess_fn(tf_inputs).numpy()
+        ]
+        self.assertEqual(tf_fn_output, expected_output)
+
+        ds = (
+            tf.data.Dataset.from_tensor_slices(input_data)
+            .batch(len(expected_output))
+            .map(preprocessor.generate_postprocess)
+        )
+        ds_output = [s.decode("utf-8") for s in next(iter(ds)).numpy()]
+        self.assertEqual(ds_output, expected_output)
+
     def run_serialization_test(self, instance):
         """Check idempotency of serialize/deserialize.
 
@@ -1723,6 +1749,17 @@ class TestCase(KerasTestCase):
             outputs["padding_mask"][:, :num_prompt_tokens],
             prompt_ids["padding_mask"][:, :num_prompt_tokens],
         )
+
+    def assert_generate_does_not_mutate_inputs(
+        self, task, inputs, **generate_kwargs
+    ):
+        """Assert `task.generate(inputs)` leaves a caller-owned dict intact."""
+        original = dict(inputs)
+        output = task.generate(inputs, **generate_kwargs)
+        self.assertEqual(set(inputs.keys()), set(original.keys()))
+        for key, value in original.items():
+            self.assertIs(inputs[key], value)
+        return output
 
     def run_generate_compilation_test(self, cls, init_kwargs, prompt):
         """Check the generate function is reused until `compile` is called.

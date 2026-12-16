@@ -12,8 +12,11 @@ from keras_hub.src.models.moonshine.moonshine_tokenizer import (
 from keras_hub.src.utils.tensor_utils import (
     convert_preprocessing_outputs_python,
 )
+from keras_hub.src.utils.tensor_utils import convert_to_numpy
 from keras_hub.src.utils.tensor_utils import in_grain_data_pipeline
 from keras_hub.src.utils.tensor_utils import preprocessing_function
+from keras_hub.src.utils.tensor_utils import strip_to_ragged
+from keras_hub.src.utils.tensor_utils import strip_to_ragged_python
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -265,31 +268,30 @@ class MoonshineAudioToTextPreprocessor(AudioToTextPreprocessor):
             }
         )
 
-    @preprocessing_function
-    def generate_postprocess(self, x):
+    def _generate_postprocess_python(self, x):
         if not self.built:
             self.build(None)
-        token_ids, padding_mask = (
+        token_ids = convert_to_numpy(x["decoder_token_ids"])
+        padding_mask = convert_to_numpy(x["decoder_padding_mask"]).astype(
+            "bool"
+        )
+        vocab_size = self.tokenizer.vocabulary_size()
+        mask = padding_mask & (token_ids >= 0) & (token_ids < vocab_size)
+        token_ids = strip_to_ragged_python(
+            token_ids, mask, self._special_token_ids_set
+        )
+        return self.tokenizer.detokenize(token_ids)
+
+    @preprocessing_function
+    def _generate_postprocess_tf(self, x):
+        if not self.built:
+            self.build(None)
+        token_ids = strip_to_ragged(
             x["decoder_token_ids"],
             x["decoder_padding_mask"],
+            self._special_token_ids_set,
         )
-        token_ids_np = keras.ops.convert_to_numpy(token_ids)
-        padding_mask_np = keras.ops.convert_to_numpy(padding_mask)
         vocab_size = self.tokenizer.vocabulary_size()
-        processed_sequences = []
-        for i in range(token_ids_np.shape[0]):
-            sequence = token_ids_np[i]
-            mask = padding_mask_np[i].astype(bool)
-            valid_tokens = sequence[mask]
-            filtered_tokens = [
-                int(token)
-                for token in valid_tokens
-                if token not in self._special_token_ids_set
-                and 0 <= token < vocab_size
-            ]
-            processed_sequences.append(filtered_tokens)
-        if self._use_tf_workflow():
-            processed_sequences = tf.ragged.constant(
-                processed_sequences, dtype=tf.int32
-            )
-        return self.tokenizer.detokenize(processed_sequences)
+        in_vocab = (token_ids >= 0) & (token_ids < vocab_size)
+        token_ids = tf.ragged.boolean_mask(token_ids, in_vocab)
+        return self.tokenizer.detokenize(token_ids)

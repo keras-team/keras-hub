@@ -6,13 +6,8 @@ from keras_hub.src.models.blip2.blip2_image_converter import BLIP2ImageConverter
 from keras_hub.src.models.causal_lm_preprocessor import CausalLMPreprocessor
 from keras_hub.src.models.t5.t5_tokenizer import T5Tokenizer
 from keras_hub.src.tokenizers.tokenizer import Tokenizer
-from keras_hub.src.utils.tensor_utils import assert_tf_installed
 from keras_hub.src.utils.tensor_utils import preprocessing_function
-
-try:
-    import tensorflow as tf
-except ImportError:
-    tf = None
+from keras_hub.src.utils.tensor_utils import strip_to_ragged
 
 
 @keras_hub_export("keras_hub.models.BLIP2CausalLMPreprocessor")
@@ -177,38 +172,22 @@ class BLIP2CausalLMPreprocessor(CausalLMPreprocessor):
 
     @preprocessing_function
     def generate_postprocess(self, x):
-        # The OPT (byte-pair) tokenizer has a pure-Python detokenize path that
-        # accepts a ragged list of sequences. The Flan-T5 SentencePiece
-        # tokenizer only detokenizes via TensorFlow, which cannot convert a
-        # ragged Python list (produced by batched generation with
-        # different-length outputs). Build a ragged tensor explicitly for it.
         if not isinstance(self.tokenizer, T5Tokenizer):
             return super().generate_postprocess(x)
+
+        if (
+            not self._use_tf_workflow()
+            and not self.tokenizer._use_tf_workflow()
+        ):
+            return super()._generate_postprocess_python(x)
 
         if not self.built:
             self.build(None)
 
-        token_ids = keras.ops.convert_to_numpy(x["token_ids"]).astype("int32")
-        padding_mask = keras.ops.convert_to_numpy(x["padding_mask"]).astype(
-            "bool"
-        )
+        token_ids, padding_mask = x["token_ids"], x["padding_mask"]
         ids_to_strip = getattr(self.tokenizer, "special_token_ids", [])
-        mask = padding_mask
-        for token_id in ids_to_strip:
-            mask = mask & (token_ids != token_id)
-
-        if token_ids.ndim == 1:
-            stripped = token_ids[mask].tolist()
-        else:
-            assert_tf_installed("BLIP2CausalLMPreprocessor with batched inputs")
-            stripped = tf.ragged.constant(
-                [
-                    token_ids[i][mask[i]].tolist()
-                    for i in range(token_ids.shape[0])
-                ],
-                dtype="int32",
-            )
-        return self.tokenizer.detokenize(stripped)
+        token_ids = strip_to_ragged(token_ids, padding_mask, ids_to_strip)
+        return self.tokenizer.detokenize(token_ids)
 
     def get_config(self):
         config = super().get_config()

@@ -147,6 +147,14 @@ class StableDiffusion3TextToImageTest(TestCase):
         self.assertAllClose(output, output2)
 
     @pytest.mark.requires_tf
+    def test_generate_does_not_mutate_input_dict(self):
+        text_to_image = StableDiffusion3TextToImage(**self.init_kwargs)
+        inputs = {"prompts": "airplane"}
+        self.assert_generate_does_not_mutate_inputs(
+            text_to_image, inputs, num_steps=1, seed=42
+        )
+
+    @pytest.mark.requires_tf
     def test_generate_with_lower_precision(self):
         original_floatx = keras.config.floatx()
         try:
