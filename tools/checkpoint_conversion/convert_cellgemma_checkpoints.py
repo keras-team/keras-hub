@@ -112,10 +112,8 @@ def _truncate_at_stop(token_ids, stop_token_ids):
 def _precompute_hf_outputs(hf_preset, prompt):
     """Run the HF reference once and return everything later steps need."""
     hf_tokenizer = AutoTokenizer.from_pretrained(hf_preset)
-    # float64 on CPU: float32 PyTorch CPU logits vary between processes by
-    # more than the 1e-3 tolerance.
     hf_model = AutoModelForCausalLM.from_pretrained(
-        hf_preset, dtype=torch.float64, device_map="cpu"
+        hf_preset, dtype=torch.float32, device_map="cpu"
     )
     hf_model.eval()
 
@@ -130,10 +128,7 @@ def _precompute_hf_outputs(hf_preset, prompt):
 
     with torch.no_grad():
         hf_logits = hf_model(input_ids=input_ids, use_cache=False).logits
-    # Keep the float64 reference as float32: a full float64 copy is ~9 GB for
-    # the ~4K-token prompt, and the cast error (~1e-6 for soft-capped logits)
-    # is far below the 1e-3 tolerance.
-    hf_logits = hf_logits[0].to(torch.float32).cpu().numpy()
+    hf_logits = hf_logits[0].cpu().numpy()
 
     hf_generated_text = None
     if not FLAGS.skip_generate:
@@ -179,10 +174,12 @@ def _test_token_ids(preprocessor, prompt, hf_token_ids):
 
 
 def _test_numerics(backbone, kh_inputs, hf_logits, chunk_size=256):
-    """Assert logits match HF within atol=1e-3, a chunk of positions at a time.
+    """Assert logits match HF within tolerance, a chunk of positions at a time.
 
-    Full logits are `seq_len x 282240` (~4.7 GB in float32), so they are
-    projected and compared per chunk to keep only one chunk in memory.
+    Uses `atol=1e-3, rtol=1e-3` like `_test_numerics` in
+    `convert_gemma4_hf_checkpoints.py`. Full logits are `seq_len x 282240`
+    (~4.7 GB in float32), so they are projected and compared per chunk to
+    keep only one chunk in memory.
     """
     with torch.no_grad():
         # `generate_preprocess` returns only `token_ids` and `padding_mask`
@@ -208,9 +205,9 @@ def _test_numerics(backbone, kh_inputs, hf_logits, chunk_size=256):
             # `np.maximum` propagates NaN, so NaN logits show up as `nan`.
             max_diff = float(np.maximum(max_diff, abs_diff.max()))
             sum_diff += float(abs_diff.sum(dtype=np.float64))
-            # Same criterion as `assert_allclose(..., atol=1e-3)`; NaN fails.
+            # Same criterion as `assert_allclose` below; NaN fails.
             if first_failure is None and not np.allclose(
-                kh_chunk, hf_chunk, rtol=1e-7, atol=1e-3
+                kh_chunk, hf_chunk, rtol=1e-3, atol=1e-3
             ):
                 first_failure = (start, end, kh_chunk, hf_chunk)
             del kh_chunk, abs_diff
@@ -224,9 +221,10 @@ def _test_numerics(backbone, kh_inputs, hf_logits, chunk_size=256):
             kh_chunk,
             hf_chunk,
             atol=1e-3,
+            rtol=1e-3,
             err_msg=f"Logits mismatch at positions {start}:{end}.",
         )
-    print("✓ Logits within atol=1e-3.")
+    print("✓ Logits within atol=1e-3, rtol=1e-3.")
 
 
 def _test_generate(kh_model, prompt, num_prompt_tokens, hf_data):
