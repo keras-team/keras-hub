@@ -241,17 +241,50 @@ class MoonshineAudioToTextPreprocessor(AudioToTextPreprocessor):
                 [self.tokenizer.start_token_id]
             ] * audio_batch_size
         else:
-            if isinstance(decoder_text, str):
-                decoder_text = [decoder_text] * audio_batch_size
-            elif len(decoder_text) != audio_batch_size:
-                if len(decoder_text) == 1:
-                    decoder_text = decoder_text * audio_batch_size
+            if tf is not None and isinstance(decoder_text, tf.Tensor):
+                if decoder_text.shape.rank == 0:
+                    decoder_text = tf.fill([audio_batch_size], decoder_text)
                 else:
-                    raise ValueError(
-                        f"Batch size mismatch between audio "
-                        f"({audio_batch_size}) and text prompts "
-                        f"({len(decoder_text)})"
-                    )
+                    text_batch_size = decoder_text.shape[0]
+                    if text_batch_size == 1:
+                        if not (
+                            isinstance(audio_batch_size, int)
+                            and audio_batch_size == 1
+                        ):
+                            decoder_text = tf.repeat(
+                                decoder_text, audio_batch_size, axis=0
+                            )
+                    elif (
+                        text_batch_size is not None
+                        and isinstance(audio_batch_size, int)
+                        and text_batch_size != audio_batch_size
+                    ):
+                        raise ValueError(
+                            f"Batch size mismatch between audio "
+                            f"({audio_batch_size}) and text prompts "
+                            f"({text_batch_size})"
+                        )
+            else:
+                if isinstance(decoder_text, (str, bytes)):
+                    decoder_text = [decoder_text] * audio_batch_size
+                else:
+                    if hasattr(decoder_text, "ndim"):
+                        decoder_text = (
+                            [decoder_text.item()]
+                            if decoder_text.ndim == 0
+                            else decoder_text.tolist()
+                        )
+                    else:
+                        decoder_text = list(decoder_text)
+                    if len(decoder_text) != audio_batch_size:
+                        if len(decoder_text) == 1:
+                            decoder_text = decoder_text * audio_batch_size
+                        else:
+                            raise ValueError(
+                                f"Batch size mismatch between audio "
+                                f"({audio_batch_size}) and text prompts "
+                                f"({len(decoder_text)})"
+                            )
             decoder_token_ids = self.tokenizer(decoder_text)
         decoder_token_ids, decoder_padding_mask = self.decoder_packer(
             decoder_token_ids,

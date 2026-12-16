@@ -111,6 +111,48 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
         )
         self.assertAllClose(output["decoder_token_ids"].shape, [1, 8])
 
+        # Scalar text with batch=1 matches length-1 list.
+        scalar_single = preprocessor.generate_preprocess(
+            {
+                "audio": self.input_data[0]["audio"],
+                "text": "the quick brown fox",
+            }
+        )
+        self.assertAllEqual(
+            scalar_single["decoder_token_ids"], output["decoder_token_ids"]
+        )
+        self.assertAllEqual(
+            scalar_single["decoder_padding_mask"],
+            output["decoder_padding_mask"],
+        )
+
+        # Scalar and length-1 text broadcast across a batch of audio.
+        batched_audio = np.random.normal(size=(2, 16000, 1))
+        expected = preprocessor.generate_preprocess(
+            {"audio": batched_audio, "text": ["quick", "quick"]}
+        )
+        for text in (
+            "quick",
+            ["quick"],
+            np.array("quick"),
+            np.array(["quick"]),
+        ):
+            broadcast = preprocessor.generate_preprocess(
+                {"audio": batched_audio, "text": text}
+            )
+            self.assertAllEqual(
+                broadcast["decoder_token_ids"], expected["decoder_token_ids"]
+            )
+            self.assertAllEqual(
+                broadcast["decoder_padding_mask"],
+                expected["decoder_padding_mask"],
+            )
+
+        with self.assertRaisesRegex(ValueError, "Batch size mismatch"):
+            preprocessor.generate_preprocess(
+                {"audio": batched_audio, "text": ["quick", "earth", "brown"]}
+            )
+
     @pytest.mark.skipif(grain is None, reason="grain is not installed")
     def test_grain_pipeline_generate_preprocess(self):
         preprocessor = MoonshineAudioToTextPreprocessor(**self.init_kwargs)
