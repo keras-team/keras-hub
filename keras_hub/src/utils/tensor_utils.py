@@ -708,24 +708,101 @@ def compute_padding_mask(token_ids, pad_token_id):
         return token_ids != pad_token_id
 
 
+def _to_tf_compatible(x):
+    if ops.is_tensor(x) and not tf.is_tensor(x):
+        return tf.convert_to_tensor(ops.convert_to_numpy(x))
+    if isinstance(x, (list, tuple)):
+        return [_to_tf_compatible(el) for el in x]
+    return x
+
+
 def strip_to_ragged(token_ids, mask, ids_to_strip):
     """Remove masked and special tokens from a sequence before detokenizing."""
     assert_tf_installed("strip_to_ragged")
+    token_ids = _to_tf_compatible(token_ids)
+    mask = _to_tf_compatible(mask)
+    if not tf.is_tensor(token_ids):
+        token_ids = tf.convert_to_tensor(token_ids)
     mask = tf.cast(mask, "bool")
     for id in ids_to_strip:
         mask = mask & (token_ids != id)
     return tf.ragged.boolean_mask(token_ids, mask)
 
 
+def _strip_ragged_to_python(
+    token_ids, mask, ids_to_strip, ids_is_ragged, mask_is_ragged
+):
+    if ids_is_ragged:
+        if token_ids.shape.rank != 2:
+            raise ValueError(
+                "Ragged `token_ids` must have rank 2. "
+                f"Received shape: {token_ids.shape}"
+            )
+        token_rows = token_ids.to_list()
+    else:
+        token_ids = convert_to_numpy(token_ids)
+        if token_ids.ndim not in (1, 2):
+            raise ValueError(
+                "`token_ids` must have rank 1 or 2. "
+                f"Received shape: {token_ids.shape}"
+            )
+        if token_ids.ndim != 2:
+            raise ValueError(
+                "`mask` must have the same shape as `token_ids`. "
+                f"Received shapes: token_ids={token_ids.shape}, "
+                f"mask={mask.shape}"
+            )
+        token_rows = token_ids.tolist()
+
+    if mask_is_ragged:
+        mask_rank = mask.shape.rank
+    else:
+        mask = np.asarray(convert_to_numpy(mask), dtype="bool")
+        mask_rank = mask.ndim
+    if mask_rank != 2:
+        raise ValueError(
+            "`mask` must have the same shape as `token_ids`. "
+            f"Received shapes: token_ids={token_ids.shape}, "
+            f"mask={mask.shape}"
+        )
+    mask_rows = mask.to_list() if mask_is_ragged else mask.tolist()
+
+    if len(token_rows) != len(mask_rows):
+        raise ValueError(
+            "`mask` must have the same shape as `token_ids`. "
+            f"Received row counts: token_ids={len(token_rows)}, "
+            f"mask={len(mask_rows)}"
+        )
+    strip_ids = {int(i) for i in ids_to_strip}
+    ragged_ids = []
+    for token_row, mask_row in zip(token_rows, mask_rows):
+        if len(token_row) != len(mask_row):
+            raise ValueError(
+                "`mask` must have the same shape as `token_ids`. "
+                f"Received row lengths: token_ids={len(token_row)}, "
+                f"mask={len(mask_row)}"
+            )
+        ragged_ids.append(
+            [
+                token
+                for token, keep in zip(token_row, mask_row)
+                if keep and token not in strip_ids
+            ]
+        )
+    return ragged_ids
+
+
 def strip_to_ragged_python(token_ids, mask, ids_to_strip):
     """Remove masked and special tokens using numpy and Python."""
-    if keras.ops.is_tensor(token_ids):
-        token_ids = keras.ops.convert_to_numpy(token_ids).astype("int32")
-    if not isinstance(token_ids, np.ndarray):
-        token_ids = np.array(token_ids, dtype="int32")
-    if keras.ops.is_tensor(mask):
-        mask = keras.ops.convert_to_numpy(mask)
-    mask = np.asarray(mask, dtype="bool")
+    ids_is_ragged = tf is not None and isinstance(token_ids, tf.RaggedTensor)
+    mask_is_ragged = tf is not None and isinstance(mask, tf.RaggedTensor)
+    if ids_is_ragged or mask_is_ragged:
+        return _strip_ragged_to_python(
+            token_ids, mask, ids_to_strip, ids_is_ragged, mask_is_ragged
+        )
+
+    token_ids = convert_to_numpy(token_ids)
+    mask = np.asarray(convert_to_numpy(mask), dtype="bool")
     if token_ids.ndim not in (1, 2):
         raise ValueError(
             "`token_ids` must have rank 1 or 2. "
@@ -738,7 +815,7 @@ def strip_to_ragged_python(token_ids, mask, ids_to_strip):
         )
 
     for id in ids_to_strip:
-        mask = mask & (token_ids != id)
+        mask = mask & (token_ids != int(id))
     if token_ids.ndim == 1:
         token_ids = token_ids[mask].tolist()
     else:
