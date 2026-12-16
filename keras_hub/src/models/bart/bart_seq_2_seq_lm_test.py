@@ -68,7 +68,9 @@ class BartSeq2SeqLMTest(TestCase):
             "decoder_text": " airplane at",
         }
         seq_2_seq_lm = BartSeq2SeqLM(**self.init_kwargs)
-        output = seq_2_seq_lm.generate(inputs)
+        output = self.assert_generate_does_not_mutate_inputs(
+            seq_2_seq_lm, inputs
+        )
         self.assertTrue(" airplane at" in output)
         # String tensor input.
         self.assertIsInstance(

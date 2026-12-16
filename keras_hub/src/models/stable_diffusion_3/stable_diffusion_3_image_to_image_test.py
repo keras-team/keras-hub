@@ -125,13 +125,13 @@ class StableDiffusion3ImageToImageTest(TestCase):
         # String input.
         prompt = ["airplane"]
         negative_prompt = [""]
-        output = image_to_image.generate(
-            {
-                "images": image,
-                "prompts": prompt,
-                "negative_prompts": negative_prompt,
-            },
-            seed=seed,
+        inputs = {
+            "images": image,
+            "prompts": prompt,
+            "negative_prompts": negative_prompt,
+        }
+        output = self.assert_generate_does_not_mutate_inputs(
+            image_to_image, inputs, seed=seed
         )
         # Int tensor input.
         prompt_ids = self.preprocessor.generate_preprocess(prompt)
@@ -148,14 +148,6 @@ class StableDiffusion3ImageToImageTest(TestCase):
             seed=seed,
         )
         self.assertAllClose(output, output2)
-
-    @pytest.mark.requires_tf
-    def test_generate_does_not_mutate_input_dict(self):
-        image_to_image = StableDiffusion3ImageToImage(**self.init_kwargs)
-        inputs = {"images": self.input_data["images"][0], "prompts": "airplane"}
-        self.assert_generate_does_not_mutate_inputs(
-            image_to_image, inputs, num_steps=1, seed=42
-        )
 
     @pytest.mark.requires_tf
     def test_generate_with_lower_precision(self):

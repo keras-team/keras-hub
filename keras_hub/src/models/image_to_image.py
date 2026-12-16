@@ -7,6 +7,7 @@ from keras import random
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.task import Task
+from keras_hub.src.utils.keras_utils import normalize_generate_inputs
 from keras_hub.src.utils.keras_utils import standardize_data_format
 
 try:
@@ -413,7 +414,7 @@ class ImageToImage(Task):
             )
 
         # Normalize and preprocess inputs.
-        inputs, input_is_scalar = self._call_normalize_generate_inputs(inputs)
+        inputs, input_is_scalar = normalize_generate_inputs(self, inputs)
         if self.support_negative_prompts:
             images = [x["images"] for x in inputs]
             token_ids = [preprocess(x["prompts"]) for x in inputs]

@@ -626,16 +626,7 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
         preprocessor = Qwen2VLCausalLMPreprocessor(**self.init_kwargs)
         batch = preprocessor.generate_preprocess(["airplane at", " airport"])
         self.run_generate_postprocess_tf_test(
-            preprocessor,
-            {
-                "token_ids": ops.convert_to_numpy(batch["token_ids"]).astype(
-                    "int32"
-                ),
-                "padding_mask": ops.convert_to_numpy(
-                    batch["padding_mask"]
-                ).astype("bool"),
-            },
-            ["airplane at", " airport"],
+            preprocessor, batch, ["airplane at", " airport"]
         )
 
     @pytest.mark.extra_large

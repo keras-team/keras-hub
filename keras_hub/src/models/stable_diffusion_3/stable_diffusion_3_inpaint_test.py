@@ -126,14 +126,14 @@ class StableDiffusion3InpaintTest(TestCase):
         # String input.
         prompt = ["airplane"]
         negative_prompt = [""]
-        output = inpaint.generate(
-            {
-                "images": image,
-                "masks": mask,
-                "prompts": prompt,
-                "negative_prompts": negative_prompt,
-            },
-            seed=seed,
+        inputs = {
+            "images": image,
+            "masks": mask,
+            "prompts": prompt,
+            "negative_prompts": negative_prompt,
+        }
+        output = self.assert_generate_does_not_mutate_inputs(
+            inpaint, inputs, seed=seed
         )
         # Int tensor input.
         prompt_ids = self.preprocessor.generate_preprocess(prompt)
@@ -151,18 +151,6 @@ class StableDiffusion3InpaintTest(TestCase):
             seed=seed,
         )
         self.assertAllClose(output, output2)
-
-    @pytest.mark.requires_tf
-    def test_generate_does_not_mutate_input_dict(self):
-        inpaint = StableDiffusion3Inpaint(**self.init_kwargs)
-        inputs = {
-            "images": self.input_data["images"][0],
-            "masks": self.input_data["images"][0][..., 0],
-            "prompts": "airplane",
-        }
-        self.assert_generate_does_not_mutate_inputs(
-            inpaint, inputs, num_steps=1, seed=42
-        )
 
     @pytest.mark.requires_tf
     def test_generate_with_lower_precision(self):

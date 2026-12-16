@@ -837,24 +837,40 @@ class TestCase(KerasTestCase):
         self.assertEqual(
             preprocessor.generate_postprocess(input_data), expected_output
         )
+        if tf is None:
+            return
+
+        np_inputs = {k: ops.convert_to_numpy(v) for k, v in input_data.items()}
+        tf_inputs = {k: tf.constant(v) for k, v in np_inputs.items()}
+        self.assertEqual(
+            convert_to_comparible_type(
+                preprocessor.generate_postprocess(tf_inputs)
+            ),
+            expected_output,
+        )
 
         @tf.function
         def postprocess_fn(x):
             return preprocessor.generate_postprocess(x)
 
-        tf_inputs = {k: tf.constant(v) for k, v in input_data.items()}
-        tf_fn_output = [
-            s.decode("utf-8") for s in postprocess_fn(tf_inputs).numpy()
-        ]
-        self.assertEqual(tf_fn_output, expected_output)
-
-        ds = (
-            tf.data.Dataset.from_tensor_slices(input_data)
-            .batch(len(expected_output))
-            .map(preprocessor.generate_postprocess)
+        self.assertEqual(
+            convert_to_comparible_type(postprocess_fn(tf_inputs)),
+            expected_output,
         )
-        ds_output = [s.decode("utf-8") for s in next(iter(ds)).numpy()]
-        self.assertEqual(ds_output, expected_output)
+
+        if isinstance(expected_output, str):
+            ds = tf.data.Dataset.from_tensors(np_inputs).map(
+                preprocessor.generate_postprocess
+            )
+        else:
+            ds = (
+                tf.data.Dataset.from_tensor_slices(np_inputs)
+                .batch(len(expected_output))
+                .map(preprocessor.generate_postprocess)
+            )
+        self.assertEqual(
+            convert_to_comparible_type(next(iter(ds))), expected_output
+        )
 
     def run_serialization_test(self, instance):
         """Check idempotency of serialize/deserialize.
@@ -1755,10 +1771,21 @@ class TestCase(KerasTestCase):
     ):
         """Assert `task.generate(inputs)` leaves a caller-owned dict intact."""
         original = dict(inputs)
+        list_snapshots = {
+            key: list(value)
+            for key, value in inputs.items()
+            if isinstance(value, list)
+        }
         output = task.generate(inputs, **generate_kwargs)
         self.assertEqual(set(inputs.keys()), set(original.keys()))
         for key, value in original.items():
             self.assertIs(inputs[key], value)
+            if key in list_snapshots:
+                self.assertEqual(len(inputs[key]), len(list_snapshots[key]))
+                for current_item, orig_item in zip(
+                    inputs[key], list_snapshots[key]
+                ):
+                    self.assertIs(current_item, orig_item)
         return output
 
     def run_generate_compilation_test(self, cls, init_kwargs, prompt):

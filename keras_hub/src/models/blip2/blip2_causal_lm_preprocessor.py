@@ -7,7 +7,6 @@ from keras_hub.src.models.causal_lm_preprocessor import CausalLMPreprocessor
 from keras_hub.src.models.t5.t5_tokenizer import T5Tokenizer
 from keras_hub.src.tokenizers.tokenizer import Tokenizer
 from keras_hub.src.utils.tensor_utils import preprocessing_function
-from keras_hub.src.utils.tensor_utils import strip_to_ragged
 
 
 @keras_hub_export("keras_hub.models.BLIP2CausalLMPreprocessor")
@@ -169,25 +168,6 @@ class BLIP2CausalLMPreprocessor(CausalLMPreprocessor):
             x_out["images"] = self._preprocess_images(images)
 
         return x_out
-
-    @preprocessing_function
-    def generate_postprocess(self, x):
-        if not isinstance(self.tokenizer, T5Tokenizer):
-            return super().generate_postprocess(x)
-
-        if (
-            not self._use_tf_workflow()
-            and not self.tokenizer._use_tf_workflow()
-        ):
-            return super()._generate_postprocess_python(x)
-
-        if not self.built:
-            self.build(None)
-
-        token_ids, padding_mask = x["token_ids"], x["padding_mask"]
-        ids_to_strip = getattr(self.tokenizer, "special_token_ids", [])
-        token_ids = strip_to_ragged(token_ids, padding_mask, ids_to_strip)
-        return self.tokenizer.detokenize(token_ids)
 
     def get_config(self):
         config = super().get_config()

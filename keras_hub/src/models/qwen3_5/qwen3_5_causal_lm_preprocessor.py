@@ -34,8 +34,12 @@ class QwenVLSpecialTokenMixin:
     plain-text spans, and inserts the correct token IDs directly.
 
     Host classes must set ``self.tokenizer``, ``self.image_token`` and
-    ``self.video_token``, and initialize ``self._cached_special_token_map``
-    and ``self._cached_special_token_pattern`` to ``None``.
+    ``self.video_token``, initialize ``self._cached_special_token_map`` and
+    ``self._cached_special_token_pattern`` to ``None``, and provide
+    ``self.built`` and ``self.build(None)``. The mixin also provides
+    ``_generate_postprocess_python`` and ``_generate_postprocess_tf`` to
+    strip vision and extra special token IDs along with any residual
+    special token strings after detokenization.
     """
 
     _SPECIAL_TOKEN_ATTRS = [

@@ -170,21 +170,50 @@ class Qwen3_5CausalLMPreprocessorTest(TestCase):
         self.assertAllEqual(out["vision_indices"], [0, 1, 2, 3])
         self.assertEqual(tuple(out["position_ids"].shape), (4, 16))
 
+    def _make_box_token_preprocessor(self):
+        vocab = dict(self.vocab)
+        vocab["<|box_start|>"] = len(vocab)
+        vocab["<|box_"] = len(vocab)
+        vocab["start|>"] = len(vocab)
+        tokenizer = Qwen3_5Tokenizer(vocabulary=vocab, merges=self.merges)
+        preprocessor = Qwen3_5CausalLMPreprocessor(
+            tokenizer=tokenizer, sequence_length=8
+        )
+        return vocab, preprocessor, tokenizer.pad_token_id
+
     @pytest.mark.requires_tf
     def test_generate_postprocess_in_tf_function_and_tf_data(self):
-        preprocessor = Qwen3_5CausalLMPreprocessor(**self.init_kwargs)
-        batch = preprocessor.generate_preprocess(["airplane at", " airport"])
+        vocab, preprocessor, pad = self._make_box_token_preprocessor()
+        probe = {
+            "token_ids": np.array(
+                [
+                    [
+                        vocab["air"],
+                        vocab["<|box_start|>"],
+                        vocab["\u0120at"],
+                        pad,
+                        pad,
+                    ],
+                    [
+                        vocab["air"],
+                        vocab["<|box_"],
+                        vocab["start|>"],
+                        vocab["\u0120at"],
+                        pad,
+                    ],
+                ],
+                dtype="int32",
+            ),
+            "padding_mask": np.array(
+                [
+                    [True, True, True, False, False],
+                    [True, True, True, True, False],
+                ],
+                dtype="bool",
+            ),
+        }
         self.run_generate_postprocess_tf_test(
-            preprocessor,
-            {
-                "token_ids": ops.convert_to_numpy(batch["token_ids"]).astype(
-                    "int32"
-                ),
-                "padding_mask": ops.convert_to_numpy(
-                    batch["padding_mask"]
-                ).astype("bool"),
-            },
-            ["airplane at", " airport"],
+            preprocessor, probe, ["air at", "air at"]
         )
 
     def test_generate_postprocess_strips_extra_special_tokens_eager(self):
@@ -210,15 +239,7 @@ class Qwen3_5CausalLMPreprocessorTest(TestCase):
     def test_generate_postprocess_strips_residual_special_strings_eager(self):
         # Two ordinary BPE pieces spell "<|box_start|>" without using its
         # special token id, so only the residual-string safety net strips it.
-        vocab = dict(self.vocab)
-        vocab["<|box_start|>"] = len(vocab)
-        vocab["<|box_"] = len(vocab)
-        vocab["start|>"] = len(vocab)
-        tokenizer = Qwen3_5Tokenizer(vocabulary=vocab, merges=self.merges)
-        preprocessor = Qwen3_5CausalLMPreprocessor(
-            tokenizer=tokenizer, sequence_length=8
-        )
-        pad = tokenizer.pad_token_id
+        vocab, preprocessor, pad = self._make_box_token_preprocessor()
         ids = np.array(
             [
                 [

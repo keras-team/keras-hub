@@ -9,6 +9,7 @@ from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.task import Task
 from keras_hub.src.samplers.diffusion_sampler import DiffusionSampler
 from keras_hub.src.samplers.serialization import get as get_sampler
+from keras_hub.src.utils.keras_utils import normalize_generate_inputs
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -383,7 +384,7 @@ class BlockDiffusionLM(Task):
                 x, stop_token_ids=stop_token_ids
             )
 
-        inputs, input_is_scalar = self._call_normalize_generate_inputs(inputs)
+        inputs, input_is_scalar = normalize_generate_inputs(self, inputs)
 
         if self.preprocessor is not None:
             inputs = [preprocess(x) for x in inputs]

@@ -233,27 +233,28 @@ class Gemma4CausalLMPreprocessorTest(TestCase):
         x = preprocessor.generate_postprocess(input_data)
         self.assertAllEqual(x, "the quick brown fox \n\n <|image>")
 
-    @pytest.mark.requires_tf
     def test_generate_postprocess_in_tf_function_and_tf_data(self):
         preprocessor = Gemma4CausalLMPreprocessor(**self.init_text_kwargs)
         input_data = {
             "token_ids": np.array(
                 [
-                    [1, 9, 14, 10, 12, 0, 0, 0],
-                    [1, 9, 14, 0, 0, 0, 0, 0],
+                    [1, 9, 14, 10, 12, 16, 4, 8, 5, 0],
+                    [1, 9, 14, 0, 0, 0, 0, 0, 0, 0],
                 ],
                 dtype="int32",
             ),
             "padding_mask": np.array(
                 [
-                    [1, 1, 1, 1, 1, 0, 0, 0],
-                    [1, 1, 1, 0, 0, 0, 0, 0],
+                    [1, 1, 1, 1, 1, 1, 1, 1, 1, 0],
+                    [1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
                 ],
                 dtype="bool",
             ),
         }
         self.run_generate_postprocess_tf_test(
-            preprocessor, input_data, ["the quick brown fox", "the quick"]
+            preprocessor,
+            input_data,
+            ["the quick brown fox \n\n <|image>", "the quick"],
         )
 
     def test_invalid_shape(self):

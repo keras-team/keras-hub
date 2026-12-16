@@ -133,6 +133,7 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
         )
         for text in (
             "quick",
+            b"quick",
             ["quick"],
             np.array("quick"),
             np.array(["quick"]),
@@ -151,6 +152,94 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
         with self.assertRaisesRegex(ValueError, "Batch size mismatch"):
             preprocessor.generate_preprocess(
                 {"audio": batched_audio, "text": ["quick", "earth", "brown"]}
+            )
+
+    @pytest.mark.requires_tf
+    def test_generate_preprocess_in_tf_function(self):
+        tf = tensor_utils.tf
+        preprocessor = MoonshineAudioToTextPreprocessor(**self.init_kwargs)
+        batched_audio = np.zeros((2, 1600, 1), dtype="float32")
+        expected = preprocessor.generate_preprocess(
+            {"audio": batched_audio, "text": ["quick", "quick"]}
+        )
+        for text in (tf.constant("quick"), tf.constant(["quick"])):
+            out = preprocessor.generate_preprocess(
+                {"audio": batched_audio, "text": text}
+            )
+            self.assertAllEqual(
+                out["decoder_token_ids"], expected["decoder_token_ids"]
+            )
+        with self.assertRaisesRegex(ValueError, "Batch size mismatch"):
+            preprocessor.generate_preprocess(
+                {
+                    "audio": batched_audio,
+                    "text": tf.constant(["quick", "earth", "brown"]),
+                }
+            )
+
+        @tf.function(
+            input_signature=[
+                {
+                    "audio": tf.TensorSpec([None, 1600, 1], tf.float32),
+                    "text": tf.TensorSpec([], tf.string),
+                }
+            ]
+        )
+        def fn_rank0(x):
+            return preprocessor.generate_preprocess(x)["decoder_token_ids"]
+
+        self.assertAllEqual(
+            fn_rank0(
+                {"audio": tf.zeros([2, 1600, 1]), "text": tf.constant("quick")}
+            ),
+            expected["decoder_token_ids"],
+        )
+
+        @tf.function(
+            input_signature=[
+                {
+                    "audio": tf.TensorSpec([None, 1600, 1], tf.float32),
+                    "text": tf.TensorSpec([None], tf.string),
+                }
+            ]
+        )
+        def fn_dynamic(x):
+            return preprocessor.generate_preprocess(x)["decoder_token_ids"]
+
+        self.assertAllEqual(
+            fn_dynamic(
+                {
+                    "audio": tf.zeros([2, 1600, 1]),
+                    "text": tf.constant(["quick"]),
+                }
+            ),
+            expected["decoder_token_ids"],
+        )
+        with self.assertRaises(tf.errors.InvalidArgumentError):
+            fn_dynamic(
+                {
+                    "audio": tf.zeros([2, 1600, 1]),
+                    "text": tf.constant(["quick", "earth", "brown"]),
+                }
+            )
+
+        @tf.function(
+            input_signature=[
+                {
+                    "audio": tf.TensorSpec([None, 1600, 1], tf.float32),
+                    "text": tf.TensorSpec([3], tf.string),
+                }
+            ]
+        )
+        def fn_static3(x):
+            return preprocessor.generate_preprocess(x)["decoder_token_ids"]
+
+        with self.assertRaises(tf.errors.InvalidArgumentError):
+            fn_static3(
+                {
+                    "audio": tf.zeros([2, 1600, 1]),
+                    "text": tf.constant(["quick", "earth", "brown"]),
+                }
             )
 
     @pytest.mark.skipif(grain is None, reason="grain is not installed")
@@ -217,6 +306,19 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
         self.assertIsInstance(output, list)
         self.assertIsInstance(output[0], str)
 
+        vocab_size = preprocessor.tokenizer.vocabulary_size()
+        one_d_output = preprocessor.generate_postprocess(
+            {
+                "decoder_token_ids": np.array(
+                    [1, 4, 9, -1, vocab_size + 5, 2, 0, 0], dtype="int32"
+                ),
+                "decoder_padding_mask": np.array(
+                    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0], dtype="float32"
+                ),
+            }
+        )
+        self.assertEqual(one_d_output, "brown round")
+
     def test_generate_postprocess_batched(self):
         preprocessor = MoonshineAudioToTextPreprocessor(**self.init_kwargs)
         batch_size = 3
@@ -235,7 +337,31 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
         for item in output:
             self.assertIsInstance(item, str)
 
-    def test_generate_postprocess_python(self):
+        vocab_size = preprocessor.tokenizer.vocabulary_size()
+        batched_data = {
+            "decoder_token_ids": np.array(
+                [
+                    [1, 4, 9, -1, vocab_size + 5, 2, 0, 0],
+                    [1, 5, 7, 2, 0, 0, 0, 0],
+                ],
+                dtype="int32",
+            ),
+            "decoder_padding_mask": np.array(
+                [
+                    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                ],
+                dtype="float32",
+            ),
+        }
+        self.assertEqual(
+            preprocessor.generate_postprocess(batched_data),
+            ["brown round", "earth is"],
+        )
+
+    @pytest.mark.requires_tf
+    def test_generate_postprocess_in_tf_function_and_tf_data(self):
+        tf = tensor_utils.tf
         preprocessor = MoonshineAudioToTextPreprocessor(**self.init_kwargs)
         vocab_size = preprocessor.tokenizer.vocabulary_size()
         input_data = {
@@ -254,33 +380,20 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
                 dtype="float32",
             ),
         }
-        self.assertEqual(
-            preprocessor.generate_postprocess(input_data),
-            ["brown round", "earth is"],
-        )
-
-    @pytest.mark.requires_tf
-    def test_generate_postprocess_in_tf_function_and_tf_data(self):
-        preprocessor = MoonshineAudioToTextPreprocessor(**self.init_kwargs)
-        vocab_size = preprocessor.tokenizer.vocabulary_size()
-        input_data = {
-            "decoder_token_ids": np.array(
-                [
-                    [1, 4, 9, -1, vocab_size + 5, 2, 0, 0],
-                    [1, 5, 7, 2, 0, 0, 0, 0],
-                ],
-                dtype="int32",
-            ),
-            "decoder_padding_mask": np.array(
-                [
-                    [1, 1, 1, 1, 1, 1, 0, 0],
-                    [1, 1, 1, 1, 0, 0, 0, 0],
-                ],
-                dtype="bool",
-            ),
-        }
         self.run_generate_postprocess_tf_test(
             preprocessor, input_data, ["brown round", "earth is"]
+        )
+        ragged_inputs = {
+            "decoder_token_ids": tf.ragged.constant(
+                [[1, 4, 9, -1, vocab_size + 5], [1, 5]]
+            ),
+            "decoder_padding_mask": tf.ragged.constant(
+                [[True, True, True, True, True], [True, True]]
+            ),
+        }
+        self.assertEqual(
+            preprocessor.generate_postprocess(ragged_inputs),
+            ["brown round", "earth"],
         )
 
     @pytest.mark.extra_large

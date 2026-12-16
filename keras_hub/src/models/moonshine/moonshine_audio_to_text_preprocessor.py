@@ -12,7 +12,6 @@ from keras_hub.src.models.moonshine.moonshine_tokenizer import (
 from keras_hub.src.utils.tensor_utils import (
     convert_preprocessing_outputs_python,
 )
-from keras_hub.src.utils.tensor_utils import convert_to_numpy
 from keras_hub.src.utils.tensor_utils import in_grain_data_pipeline
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import strip_to_ragged
@@ -242,28 +241,36 @@ class MoonshineAudioToTextPreprocessor(AudioToTextPreprocessor):
             ] * audio_batch_size
         else:
             if tf is not None and isinstance(decoder_text, tf.Tensor):
-                if decoder_text.shape.rank == 0:
-                    decoder_text = tf.fill([audio_batch_size], decoder_text)
-                else:
-                    text_batch_size = decoder_text.shape[0]
-                    if text_batch_size == 1:
-                        if not (
-                            isinstance(audio_batch_size, int)
-                            and audio_batch_size == 1
-                        ):
-                            decoder_text = tf.repeat(
-                                decoder_text, audio_batch_size, axis=0
-                            )
-                    elif (
-                        text_batch_size is not None
-                        and isinstance(audio_batch_size, int)
-                        and text_batch_size != audio_batch_size
-                    ):
-                        raise ValueError(
-                            f"Batch size mismatch between audio "
-                            f"({audio_batch_size}) and text prompts "
-                            f"({text_batch_size})"
-                        )
+                text_batch_size = (
+                    None
+                    if not decoder_text.shape.rank
+                    else decoder_text.shape[0]
+                )
+                if (
+                    isinstance(audio_batch_size, int)
+                    and isinstance(text_batch_size, int)
+                    and text_batch_size not in (1, audio_batch_size)
+                ):
+                    raise ValueError(
+                        f"Batch size mismatch between audio "
+                        f"({audio_batch_size}) and text prompts "
+                        f"({text_batch_size})"
+                    )
+                tf_audio_batch_size = (
+                    audio_batch_size
+                    if isinstance(audio_batch_size, int)
+                    else tf.shape(x["audio"])[0]
+                )
+                decoder_text = tf.broadcast_to(
+                    decoder_text, [tf_audio_batch_size]
+                )
+                tf.debugging.assert_equal(
+                    tf.shape(decoder_text)[0],
+                    tf_audio_batch_size,
+                    message=(
+                        "Batch size mismatch between audio and text prompts."
+                    ),
+                )
             else:
                 if isinstance(decoder_text, (str, bytes)):
                     decoder_text = [decoder_text] * audio_batch_size
@@ -304,15 +311,18 @@ class MoonshineAudioToTextPreprocessor(AudioToTextPreprocessor):
     def _generate_postprocess_python(self, x):
         if not self.built:
             self.build(None)
-        token_ids = convert_to_numpy(x["decoder_token_ids"])
-        padding_mask = convert_to_numpy(x["decoder_padding_mask"]).astype(
-            "bool"
+        token_ids = strip_to_ragged_python(
+            x["decoder_token_ids"],
+            x["decoder_padding_mask"],
+            self._special_token_ids_set,
         )
         vocab_size = self.tokenizer.vocabulary_size()
-        mask = padding_mask & (token_ids >= 0) & (token_ids < vocab_size)
-        token_ids = strip_to_ragged_python(
-            token_ids, mask, self._special_token_ids_set
-        )
+        if token_ids and isinstance(token_ids[0], list):
+            token_ids = [
+                [t for t in row if 0 <= t < vocab_size] for row in token_ids
+            ]
+        else:
+            token_ids = [t for t in token_ids if 0 <= t < vocab_size]
         return self.tokenizer.detokenize(token_ids)
 
     @preprocessing_function

@@ -61,11 +61,6 @@ class Task(PipelineModel):
     def build(self, input_shape=None):
         self.built = True
 
-    def _call_normalize_generate_inputs(self, inputs):
-        if isinstance(inputs, dict):
-            inputs = dict(inputs)
-        return self._normalize_generate_inputs(inputs)
-
     def preprocess_samples(self, x, y=None, sample_weight=None):
         # If `preprocessor` is `None`, return inputs unaltered.
         if self.preprocessor is None:
