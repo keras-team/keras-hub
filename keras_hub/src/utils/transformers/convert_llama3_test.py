@@ -63,4 +63,39 @@ class TestTask(TestCase):
         )
         self.assertEqual(keras_config["rope_max_wavelength"], 20000.0)
 
+    def test_convert_backbone_config_rope_scaling(self):
+        base_config = {
+            "vocab_size": 100,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "hidden_size": 32,
+            "intermediate_size": 48,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": True,
+        }
+        scaling = {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 16,
+        }
+        # transformers < 5 format
+        keras_config = convert_llama3.convert_backbone_config(
+            {**base_config, "rope_theta": 10000.0, "rope_scaling": scaling}
+        )
+        # transformers >= 5 format
+        keras_config_v5 = convert_llama3.convert_backbone_config(
+            {
+                **base_config,
+                "rope_parameters": {**scaling, "rope_theta": 10000.0},
+            }
+        )
+        self.assertEqual(keras_config, keras_config_v5)
+        self.assertEqual(keras_config["rope_frequency_adjustment_factor"], 8.0)
+        self.assertEqual(keras_config["rope_low_freq_factor"], 1.0)
+        self.assertEqual(keras_config["rope_high_freq_factor"], 4.0)
+        self.assertEqual(keras_config["rope_pretraining_sequence_length"], 16)
+
     # TODO: compare numerics with huggingface model
