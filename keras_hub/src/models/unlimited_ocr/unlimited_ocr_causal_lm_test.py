@@ -184,9 +184,11 @@ class UnlimitedOCRCausalLMTest(TestCase):
         self.assertIsInstance(output, list)
 
     def test_generate_text_only(self):
-        causal_lm = UnlimitedOCRCausalLM(**self.init_kwargs)
-        output = causal_lm.generate("airplane at airport")
-        self.assertIn("airplane at airport", output)
+        self.run_generate_test(
+            cls=UnlimitedOCRCausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt="airplane at airport",
+        )
 
     def test_generate_strip_prompt(self):
         causal_lm = UnlimitedOCRCausalLM(**self.init_kwargs)
@@ -572,16 +574,11 @@ class UnlimitedOCRCausalLMTest(TestCase):
             self.assertEqual(prompt, output)
 
     def test_generate_compilation(self):
-        causal_lm = UnlimitedOCRCausalLM(**self.init_kwargs)
-        # Assert we do not recompile with successive calls.
-        causal_lm.generate("airplane at airport")
-        first_fn = causal_lm.generate_function
-        causal_lm.generate("airplane at airport")
-        second_fn = causal_lm.generate_function
-        self.assertEqual(first_fn, second_fn)
-        # Assert we do recompile after compile is called.
-        causal_lm.compile(sampler="greedy")
-        self.assertIsNone(causal_lm.generate_function)
+        self.run_generate_compilation_test(
+            cls=UnlimitedOCRCausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt="airplane at airport",
+        )
 
     @pytest.mark.large
     def test_generate_with_each_sampler(self):

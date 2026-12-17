@@ -1,0 +1,486 @@
+name: Weekly Python Compatibility Tests
+
+on:
+  schedule:
+    # Run weekly on Sunday at 04:00 UTC.
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cpu_tests:
+    name: CPU Tests (py${{ matrix.python-version }}, tensorflow, keras-nightly)
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.13', '3.14', '3.15']
+
+    container:
+      image: python:${{ matrix.python-version }}-slim
+
+    runs-on: linux-x86-n4-16
+    timeout-minutes: 240
+    env:
+      KERAS_BACKEND: tensorflow
+
+    steps:
+      - name: Install binary dependencies
+        run: |
+          apt-get update
+          apt-get -y install build-essential curl git gnupg cmake pkg-config libhdf5-dev
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          grep -Ev '^grain' requirements-common.txt > requirements-common-core.txt
+          grep -Ev '^(litert-torch|ai-edge-litert)' requirements.txt \
+            | sed 's/^-r requirements-common\.txt$/-r requirements-common-core.txt/' \
+            > requirements-core.txt
+          pip install -r requirements-core.txt --progress-bar off
+          rm requirements-core.txt requirements-common-core.txt
+          pip install --progress-bar off grain || echo "Optional package grain unavailable on Python ${PYTHON_VERSION}; skipping."
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu --progress-bar off litert-torch ai-edge-litert || echo "Optional LiteRT packages unavailable on Python ${PYTHON_VERSION}; skipping."
+          pip uninstall -y keras
+          pip install keras-nightly --no-cache-dir --progress-bar off
+          pip install --no-deps -e "." --progress-bar off
+
+      - name: Test with pytest
+        run: |
+          set -o pipefail
+          pytest keras_hub/ -n 8 --dist loadfile --durations=50 | tee "$RUNNER_TEMP/pytest.log"
+
+      - name: Run integration tests
+        run: |
+          set -o pipefail
+          python pip_build.py --install
+          cd integration_tests && pytest . -k "not NoTensorflow" | tee -a "$RUNNER_TEMP/pytest.log"
+
+      - name: Collect failed tests
+        if: failure()
+        env:
+          SUITE: cpu
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          if [ -f "$RUNNER_TEMP/pytest.log" ]; then
+            failed=$(grep -E '^(FAILED |ERROR |SUBFAILED[ (])' "$RUNNER_TEMP/pytest.log" \
+              | sed -E 's/^(FAILED|ERROR|SUBFAILED(\([^)]*\))?) //' \
+              | awk '{print $1}' | sort -u \
+              | awk -v p="[$SUITE / py$PYTHON_VERSION / $KERAS_BACKEND] " '{print p $0}' || true)
+            if [ -n "$failed" ]; then
+              printf '%s\n' "$failed" > "$RUNNER_TEMP/failed_tests.txt"
+            fi
+          fi
+
+      - name: Upload failed tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-tests-cpu-py${{ matrix.python-version }}-tensorflow
+          path: ${{ runner.temp }}/failed_tests.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  tf_free_cpu_tests:
+    name: TF-free CPU Tests (py${{ matrix.python-version }}, ${{ matrix.backend }}, keras-nightly)
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.13', '3.14', '3.15']
+        backend: [jax, torch]
+
+    container:
+      image: python:${{ matrix.python-version }}-slim
+
+    runs-on: linux-x86-n4-16
+    timeout-minutes: 240
+    env:
+      KERAS_BACKEND: ${{ matrix.backend }}
+
+    steps:
+      - name: Install binary dependencies
+        run: |
+          apt-get update
+          apt-get -y install build-essential curl git gnupg cmake pkg-config libhdf5-dev
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies without TensorFlow
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          grep -Ev '^grain' requirements-common.txt > requirements-common-core.txt
+          grep -Ev '^(tensorflow|litert-torch|ai-edge-litert)' requirements.txt \
+            | sed 's/^-r requirements-common\.txt$/-r requirements-common-core.txt/' \
+            > requirements-tf-free.txt
+          pip install -r requirements-tf-free.txt --progress-bar off
+          rm requirements-tf-free.txt requirements-common-core.txt
+          pip install --progress-bar off grain || echo "Optional package grain unavailable on Python ${PYTHON_VERSION}; skipping."
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu --progress-bar off litert-torch ai-edge-litert || echo "Optional LiteRT packages unavailable on Python ${PYTHON_VERSION}; skipping."
+          pip uninstall -y keras
+          pip install keras-nightly --no-cache-dir --progress-bar off
+          pip install --no-deps -e "." --progress-bar off
+
+      - name: Check that TensorFlow is not installed
+        run: |
+          python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(m) for m in ('tensorflow', 'tensorflow_text')))"
+
+      - name: Test with pytest
+        run: |
+          set -o pipefail
+          pytest keras_hub/ -n 8 --dist loadfile --durations=50 | tee "$RUNNER_TEMP/pytest.log"
+
+      - name: Run integration tests
+        run: |
+          set -o pipefail
+          python pip_build.py --install
+          cd integration_tests && pytest . | tee -a "$RUNNER_TEMP/pytest.log"
+
+      - name: Collect failed tests
+        if: failure()
+        env:
+          SUITE: tf-free-cpu
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          if [ -f "$RUNNER_TEMP/pytest.log" ]; then
+            failed=$(grep -E '^(FAILED |ERROR |SUBFAILED[ (])' "$RUNNER_TEMP/pytest.log" \
+              | sed -E 's/^(FAILED|ERROR|SUBFAILED(\([^)]*\))?) //' \
+              | awk '{print $1}' | sort -u \
+              | awk -v p="[$SUITE / py$PYTHON_VERSION / $KERAS_BACKEND] " '{print p $0}' || true)
+            if [ -n "$failed" ]; then
+              printf '%s\n' "$failed" > "$RUNNER_TEMP/failed_tests.txt"
+            fi
+          fi
+
+      - name: Upload failed tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-tests-tf-free-cpu-py${{ matrix.python-version }}-${{ matrix.backend }}
+          path: ${{ runner.temp }}/failed_tests.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gpu_tests:
+    name: GPU Tests (py${{ matrix.python-version }}, tensorflow, keras-nightly, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.13', '3.14', '3.15']
+        shard: [1, 2, 3, 4]
+
+    container:
+      image: python:${{ matrix.python-version }}-slim
+
+    runs-on: linux-x86-g2-32-l4-1gpu
+    timeout-minutes: 300
+    env:
+      KERAS_BACKEND: tensorflow
+
+    steps:
+      - name: Install binary dependencies
+        run: |
+          apt-get update
+          apt-get -y install build-essential curl git gnupg cmake pkg-config libhdf5-dev
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check CUDA Version
+        run: nvidia-smi
+
+      - name: Install dependencies
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          grep -Ev '^grain' requirements-common.txt > requirements-common-core.txt
+          sed 's/^-r requirements-common\.txt$/-r requirements-common-core.txt/' \
+            requirements-tensorflow-cuda.txt > requirements-gpu-core.txt
+          pip install -r requirements-gpu-core.txt --progress-bar off --timeout 1000
+          rm requirements-gpu-core.txt requirements-common-core.txt
+          pip install --progress-bar off grain || echo "Optional package grain unavailable on Python ${PYTHON_VERSION}; skipping."
+          pip install huggingface_hub --progress-bar off
+          pip uninstall -y keras
+          pip install keras-nightly --no-cache-dir --progress-bar off
+          pip install --no-deps -e "." --progress-bar off
+
+      - name: Test with pytest
+        env:
+          SHARD: ${{ matrix.shard }}
+          TF_FORCE_GPU_ALLOW_GROWTH: "true"
+          # Only the test step downloads presets; keep the secrets out of the
+          # install and setup steps above.
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+        run: |
+          set -o pipefail
+          pytest keras_hub --check_gpu --run_large --durations=50 \
+            --splits 4 --group "$SHARD" \
+            --durations-path .github/test_durations/tensorflow.json \
+            --splitting-algorithm duration_based_chunks \
+            | tee "$RUNNER_TEMP/pytest.log"
+
+      - name: Collect failed tests
+        if: failure()
+        env:
+          SUITE: gpu
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if [ -f "$RUNNER_TEMP/pytest.log" ]; then
+            failed=$(grep -E '^(FAILED |ERROR |SUBFAILED[ (])' "$RUNNER_TEMP/pytest.log" \
+              | sed -E 's/^(FAILED|ERROR|SUBFAILED(\([^)]*\))?) //' \
+              | awk '{print $1}' | sort -u \
+              | awk -v p="[$SUITE / py$PYTHON_VERSION / $KERAS_BACKEND / shard $SHARD] " '{print p $0}' || true)
+            if [ -n "$failed" ]; then
+              printf '%s\n' "$failed" > "$RUNNER_TEMP/failed_tests.txt"
+            fi
+          fi
+
+      - name: Upload failed tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-tests-gpu-py${{ matrix.python-version }}-tensorflow-shard${{ matrix.shard }}
+          path: ${{ runner.temp }}/failed_tests.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  tf_free_gpu_tests:
+    name: TF-free GPU Tests (py${{ matrix.python-version }}, ${{ matrix.config.backend }}, keras-nightly${{ matrix.config.shard_count > 1 && format(', shard {0}', matrix.config.shard) || '' }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.13', '3.14', '3.15']
+        config:
+          - backend: jax
+            shard: 1
+            shard_count: 4
+          - backend: jax
+            shard: 2
+            shard_count: 4
+          - backend: jax
+            shard: 3
+            shard_count: 4
+          - backend: jax
+            shard: 4
+            shard_count: 4
+          - backend: torch
+            shard: 1
+            shard_count: 1
+
+    container:
+      image: python:${{ matrix.python-version }}-slim
+
+    runs-on: linux-x86-g2-32-l4-1gpu
+    timeout-minutes: 300
+    env:
+      KERAS_BACKEND: ${{ matrix.config.backend }}
+
+    steps:
+      - name: Install binary dependencies
+        run: |
+          apt-get update
+          apt-get -y install build-essential curl git gnupg cmake pkg-config libhdf5-dev
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check CUDA Version
+        run: nvidia-smi
+
+      - name: Install dependencies without TensorFlow
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          grep -Ev '^grain' requirements-common.txt > requirements-common-core.txt
+          grep -Ev '^tensorflow' "requirements-${KERAS_BACKEND}-cuda.txt" \
+            | sed 's/^-r requirements-common\.txt$/-r requirements-common-core.txt/' \
+            > requirements-tf-free.txt
+          pip install -r requirements-tf-free.txt --progress-bar off --timeout 1000
+          rm requirements-tf-free.txt requirements-common-core.txt
+          pip install --progress-bar off grain || echo "Optional package grain unavailable on Python ${PYTHON_VERSION}; skipping."
+          pip uninstall -y keras
+          pip install huggingface_hub keras-nightly --no-cache-dir --progress-bar off
+          pip install --no-deps -e "." --progress-bar off
+
+      - name: Check that TensorFlow is not installed
+        run: |
+          python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(m) for m in ('tensorflow', 'tensorflow_text')))"
+
+      - name: Test with pytest
+        env:
+          SHARD: ${{ matrix.config.shard }}
+          SHARD_COUNT: ${{ matrix.config.shard_count }}
+          # Only the test step downloads presets; keep the secrets out of the
+          # install and setup steps above.
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+        run: |
+          set -o pipefail
+          if [ "$SHARD_COUNT" -gt 1 ]; then
+            pytest keras_hub --check_gpu --run_large --durations=50 \
+              --splits "$SHARD_COUNT" --group "$SHARD" \
+              --durations-path ".github/test_durations/${KERAS_BACKEND}.json" \
+              --splitting-algorithm duration_based_chunks \
+              | tee "$RUNNER_TEMP/pytest.log"
+          else
+            pytest keras_hub --check_gpu --run_large --durations=50 | tee "$RUNNER_TEMP/pytest.log"
+          fi
+
+      - name: Collect failed tests
+        if: failure()
+        env:
+          SUITE: tf-free-gpu
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          SHARD: ${{ matrix.config.shard }}
+          SHARD_COUNT: ${{ matrix.config.shard_count }}
+        run: |
+          if [ -f "$RUNNER_TEMP/pytest.log" ]; then
+            if [ "$SHARD_COUNT" -gt 1 ]; then
+              prefix="[$SUITE / py$PYTHON_VERSION / $KERAS_BACKEND / shard $SHARD] "
+            else
+              prefix="[$SUITE / py$PYTHON_VERSION / $KERAS_BACKEND] "
+            fi
+            failed=$(grep -E '^(FAILED |ERROR |SUBFAILED[ (])' "$RUNNER_TEMP/pytest.log" \
+              | sed -E 's/^(FAILED|ERROR|SUBFAILED(\([^)]*\))?) //' \
+              | awk '{print $1}' | sort -u \
+              | awk -v p="$prefix" '{print p $0}' || true)
+            if [ -n "$failed" ]; then
+              printf '%s\n' "$failed" > "$RUNNER_TEMP/failed_tests.txt"
+            fi
+          fi
+
+      - name: Upload failed tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-tests-tf-free-gpu-py${{ matrix.python-version }}-${{ matrix.config.backend }}-shard${{ matrix.config.shard }}
+          path: ${{ runner.temp }}/failed_tests.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report:
+    name: Report failure
+    needs: [cpu_tests, tf_free_cpu_tests, gpu_tests, tf_free_gpu_tests]
+    if: |
+      !cancelled() &&
+      github.repository == 'keras-team/keras-hub' &&
+      github.ref == 'refs/heads/master' &&
+      (
+        needs.cpu_tests.result != 'success' ||
+        needs.tf_free_cpu_tests.result != 'success' ||
+        needs.gpu_tests.result != 'success' ||
+        needs.tf_free_gpu_tests.result != 'success'
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - name: Open or update tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          label="ci-weekly-python"
+
+          failed_jobs=$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs" \
+            --jq '.jobs[] | select(.status == "completed" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped") | "\(.name) (\(.conclusion))"' \
+            | sort || true)
+          if [ -z "$failed_jobs" ]; then
+            failed_jobs="(unable to retrieve failed job list; see run log)"
+          fi
+
+          artifact_dir=$(mktemp -d)
+          trap 'rm -rf "$artifact_dir"' EXIT
+          gh run download "$RUN_ID" --pattern "failed-tests-*" --dir "$artifact_dir" 2>/dev/null || true
+
+          all_tests=$(find "$artifact_dir" -type f -name "failed_tests.txt" | sort | while IFS= read -r f; do
+            cat "$f"
+          done | awk 'NF' | sort -u || true)
+
+          if [ -n "$all_tests" ]; then
+            total=$(printf '%s\n' "$all_tests" | wc -l | tr -d ' ')
+            if [ "$total" -gt 50 ]; then
+              failed_tests=$(printf '%s\n... and %s more\n' "$(printf '%s\n' "$all_tests" | head -n 50)" "$((total - 50))")
+            else
+              failed_tests="$all_tests"
+            fi
+          else
+            failed_tests="(none - failed before pytest completed or timed out; see run log)"
+          fi
+
+          summary=$(printf 'Failed jobs:\n%s\n\nFailing tests:\n%s' "$failed_jobs" "$failed_tests")
+
+          gh label create "$label" \
+            --description "Weekly Python compatibility CI failure" \
+            --color "d93f0b" \
+            --force
+
+          issue=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
+
+          if [ -n "$issue" ]; then
+            last=$(gh issue view "$issue" --json body,comments \
+              --jq '[.body] + [.comments[] | select(.author.login == "github-actions") | .body] | last')
+            prev=$(printf '%s\n' "$last" | tr -d '\r' | sed -n '/^```$/,/^```$/p' | sed '1d;$d')
+            if [ "$summary" = "$prev" ]; then
+              echo "Same failures as last report on #$issue; skipping comment."
+              exit 0
+            fi
+            gh issue comment "$issue" --body "$(printf 'Still failing: %s\n\nSummary:\n```\n%s\n```' "$RUN_URL" "$summary")"
+          else
+            gh issue create \
+              --title "Weekly Python compatibility CI is failing" \
+              --label "$label" \
+              --body "$(printf 'Run: %s\n\nSummary:\n```\n%s\n```' "$RUN_URL" "$summary")"
+          fi
+
+  resolve:
+    name: Close tracking issue
+    needs: [cpu_tests, tf_free_cpu_tests, gpu_tests, tf_free_gpu_tests]
+    if: |
+      github.repository == 'keras-team/keras-hub' &&
+      github.ref == 'refs/heads/master' &&
+      needs.cpu_tests.result == 'success' &&
+      needs.tf_free_cpu_tests.result == 'success' &&
+      needs.gpu_tests.result == 'success' &&
+      needs.tf_free_gpu_tests.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Close open tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issue=$(gh issue list \
+            --label "ci-weekly-python" \
+            --author "app/github-actions" \
+            --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "Passing again: $RUN_URL"
+          fi
