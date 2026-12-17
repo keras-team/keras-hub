@@ -215,7 +215,19 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
             ),
             expected["decoder_token_ids"],
         )
-        with self.assertRaises(tf.errors.InvalidArgumentError):
+        self.assertAllEqual(
+            fn_dynamic(
+                {
+                    "audio": tf.zeros([2, 1600, 1]),
+                    "text": tf.constant(["quick", "quick"]),
+                }
+            ),
+            expected["decoder_token_ids"],
+        )
+        with self.assertRaisesRegex(
+            tf.errors.InvalidArgumentError,
+            "Batch size mismatch between audio and text prompts.",
+        ):
             fn_dynamic(
                 {
                     "audio": tf.zeros([2, 1600, 1]),
@@ -234,7 +246,10 @@ class MoonshineAudioToTextPreprocessorTest(TestCase):
         def fn_static3(x):
             return preprocessor.generate_preprocess(x)["decoder_token_ids"]
 
-        with self.assertRaises(tf.errors.InvalidArgumentError):
+        with self.assertRaisesRegex(
+            tf.errors.InvalidArgumentError,
+            "Batch size mismatch between audio and text prompts.",
+        ):
             fn_static3(
                 {
                     "audio": tf.zeros([2, 1600, 1]),

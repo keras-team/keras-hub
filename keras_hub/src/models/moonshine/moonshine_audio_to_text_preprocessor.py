@@ -261,16 +261,20 @@ class MoonshineAudioToTextPreprocessor(AudioToTextPreprocessor):
                     if isinstance(audio_batch_size, int)
                     else tf.shape(x["audio"])[0]
                 )
-                decoder_text = tf.broadcast_to(
-                    decoder_text, [tf_audio_batch_size]
-                )
-                tf.debugging.assert_equal(
-                    tf.shape(decoder_text)[0],
+                text_size = tf.size(decoder_text)
+                check = tf.debugging.assert_equal(
+                    tf.where(
+                        tf.equal(text_size, 1), tf_audio_batch_size, text_size
+                    ),
                     tf_audio_batch_size,
                     message=(
                         "Batch size mismatch between audio and text prompts."
                     ),
                 )
+                with tf.control_dependencies([] if check is None else [check]):
+                    decoder_text = tf.broadcast_to(
+                        decoder_text, [tf_audio_batch_size]
+                    )
             else:
                 if isinstance(decoder_text, (str, bytes)):
                     decoder_text = [decoder_text] * audio_batch_size

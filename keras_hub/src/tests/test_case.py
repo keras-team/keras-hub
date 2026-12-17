@@ -19,6 +19,7 @@ from keras.src.testing import TestCase as KerasTestCase
 
 from keras_hub.src.models.retinanet.feature_pyramid import FeaturePyramid
 from keras_hub.src.tokenizers.tokenizer import Tokenizer
+from keras_hub.src.utils.tensor_utils import convert_to_numpy
 from keras_hub.src.utils.tensor_utils import is_float_dtype
 from keras_hub.src.utils.tensor_utils import tf
 
@@ -840,7 +841,7 @@ class TestCase(KerasTestCase):
         if tf is None:
             return
 
-        np_inputs = {k: ops.convert_to_numpy(v) for k, v in input_data.items()}
+        np_inputs = {k: convert_to_numpy(v) for k, v in input_data.items()}
         tf_inputs = {k: tf.constant(v) for k, v in np_inputs.items()}
         self.assertEqual(
             convert_to_comparible_type(
