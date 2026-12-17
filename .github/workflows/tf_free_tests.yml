@@ -30,7 +30,7 @@ jobs:
         shard: [1, 2, 3, 4]
 
     container:
-      image: python:3.11-slim
+      image: python:3.12-slim
 
     runs-on: linux-x86-n4-16
     timeout-minutes: ${{ inputs.timeout }}
@@ -76,7 +76,7 @@ jobs:
         shard: [1, 2, 3, 4]
 
     container:
-      image: python:3.11-slim
+      image: python:3.12-slim
 
     runs-on: linux-x86-g2-32-l4-1gpu
     timeout-minutes: ${{ inputs.timeout }}
@@ -99,7 +99,7 @@ jobs:
         pip install -r requirements-tf-free.txt --progress-bar off --timeout 1000
         rm requirements-tf-free.txt
         pip uninstall -y keras
-        pip install huggingface_hub keras-nightly --no-cache-dir --progress-bar off
+        pip install keras-nightly --no-cache-dir --progress-bar off
         pip install --no-deps -e "." --progress-bar off
     - name: Check that TensorFlow is not installed
       run: |
