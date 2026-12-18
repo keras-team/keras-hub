@@ -1,4 +1,5 @@
 import copy
+import os
 
 import keras
 import numpy as np
@@ -14,6 +15,7 @@ from keras_hub.src.models.gemma3.gemma3_causal_lm_preprocessor import (
 from keras_hub.src.models.gemma3.gemma3_image_converter import (
     Gemma3ImageConverter,
 )
+from keras_hub.src.models.gemma3.gemma3_tokenizer import Gemma3Tokenizer
 from keras_hub.src.models.gemma3.gemma3_vision_encoder import (
     Gemma3VisionEncoder,
 )
@@ -201,6 +203,59 @@ class Gemma3CausalLMTest(TestCase, parameterized.TestCase):
             outputs["padding_mask"],
             ops.ones_like(outputs["token_ids"], dtype="bool"),
         )
+
+    @parameterized.named_parameters(
+        ("text_and_vision", "text_and_vision"), ("text_only", "text_only")
+    )
+    def test_from_preset_with_legacy_is_vision_model(self, modality_type):
+        # Some uploaded presets (e.g. MedGemma) were saved with the legacy
+        # `is_vision_model` tokenizer key instead of `has_vision_tokens`.
+        tokenizer = Gemma3Tokenizer(
+            proto=os.path.join(
+                self.get_test_data_dir(), "gemma3_test_vocab.spm"
+            )
+        )
+        if modality_type == "text_and_vision":
+            backbone, image_converter = self.backbone, self.image_converter
+        else:
+            backbone, image_converter = self.text_backbone, None
+        backbone_config = backbone.get_config()
+        backbone_config["vocabulary_size"] = tokenizer.vocabulary_size()
+        preprocessor = Gemma3CausalLMPreprocessor(
+            tokenizer=tokenizer,
+            image_converter=image_converter,
+            sequence_length=20,
+            max_images_per_prompt=0 if image_converter is None else 2,
+            num_vision_tokens_per_image=0 if image_converter is None else 4,
+        )
+        causal_lm = Gemma3CausalLM(
+            backbone=Gemma3Backbone.from_config(backbone_config),
+            preprocessor=preprocessor,
+        )
+
+        preset_dir = self.get_temp_dir()
+        causal_lm.save_to_preset(preset_dir)
+        for filename in ("tokenizer.json", "preprocessor.json", "task.json"):
+            path = os.path.join(preset_dir, filename)
+            with open(path) as f:
+                content = f.read()
+            self.assertIn('"has_vision_tokens"', content)
+            with open(path, "w") as f:
+                f.write(
+                    content.replace('"has_vision_tokens"', '"is_vision_model"')
+                )
+
+        loaded_tokenizer = Gemma3Tokenizer.from_preset(preset_dir)
+        self.assertTrue(loaded_tokenizer.has_vision_tokens)
+        loaded_preprocessor = Gemma3CausalLMPreprocessor.from_preset(preset_dir)
+        self.assertTrue(loaded_preprocessor.tokenizer.has_vision_tokens)
+        loaded_lm = Gemma3CausalLM.from_preset(preset_dir)
+        self.assertTrue(loaded_lm.preprocessor.tokenizer.has_vision_tokens)
+        # Weights keep the float32 dtype they were saved with.
+        for weight in loaded_lm.backbone.weights:
+            self.assertEqual(weight.dtype, "float32")
+        output = loaded_lm.generate("the quick", max_length=8)
+        self.assertIsInstance(output, str)
 
     @parameterized.named_parameters(
         ("text_and_vision", "text_and_vision"), ("text_only", "text_only")

@@ -35,6 +35,9 @@ class Gemma3Tokenizer(SentencePieceTokenizer):
             `bytes` object with a serialized SentencePiece proto. See the
             [SentencePiece repository](https://github.com/google/sentencepiece)
             for more details on the format.
+        has_vision_tokens: bool. If `True`, register the special image
+            tokens used by vision models. Set to `False` for text-only
+            vocabularies. Defaults to `True`.
 
     Examples:
 
@@ -77,9 +80,26 @@ class Gemma3Tokenizer(SentencePieceTokenizer):
 
     backbone_cls = Gemma3Backbone
 
-    def __init__(self, proto, has_vision_tokens=True, **kwargs):
-        # Add special tokens.
+    def __init__(self, proto, has_vision_tokens=None, **kwargs):
+        # Some uploaded presets (e.g. MedGemma) were saved with the legacy
+        # `is_vision_model` argument. Accept it as an alias.
+        is_vision_model = kwargs.pop("is_vision_model", None)
+        if is_vision_model is not None:
+            if (
+                has_vision_tokens is not None
+                and has_vision_tokens != is_vision_model
+            ):
+                raise ValueError(
+                    "`has_vision_tokens` and `is_vision_model` must match "
+                    "when both are passed. Received: "
+                    f"has_vision_tokens={has_vision_tokens}, "
+                    f"is_vision_model={is_vision_model}"
+                )
+            has_vision_tokens = is_vision_model
+        if has_vision_tokens is None:
+            has_vision_tokens = True
 
+        # Add special tokens.
         self.has_vision_tokens = has_vision_tokens
         # The usual tokens.
         self._add_special_token("<bos>", "start_token")

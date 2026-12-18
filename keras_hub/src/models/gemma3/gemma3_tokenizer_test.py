@@ -1,12 +1,13 @@
 import os
 
 import pytest
+from absl.testing import parameterized
 
 from keras_hub.src.models.gemma3.gemma3_tokenizer import Gemma3Tokenizer
 from keras_hub.src.tests.test_case import TestCase
 
 
-class Gemma3TokenizerTest(TestCase):
+class Gemma3TokenizerTest(TestCase, parameterized.TestCase):
     def setUp(self):
         self.init_kwargs = {
             # Generated using create_gemma3_test_proto.py
@@ -37,6 +38,42 @@ class Gemma3TokenizerTest(TestCase):
                 proto=os.path.join(
                     self.get_test_data_dir(), "no_special_token_vocab.spm"
                 )
+            )
+
+    def test_text_only_tokenizer(self):
+        tokenizer = Gemma3Tokenizer(**self.init_kwargs, has_vision_tokens=False)
+        self.assertFalse(tokenizer.has_vision_tokens)
+        self.assertEqual(tokenizer.start_of_image_token_id, -1)
+        self.assertEqual(tokenizer.image_placeholder_token_id, -1)
+        self.assertEqual(tokenizer.end_of_image_token_id, -1)
+
+    @parameterized.named_parameters(
+        ("vision", True),
+        ("text_only", False),
+    )
+    def test_legacy_is_vision_model_config(self, is_vision_model):
+        # Some saved presets (e.g. MedGemma) use the legacy `is_vision_model`
+        # key instead of `has_vision_tokens`.
+        config = Gemma3Tokenizer(**self.init_kwargs).get_config()
+        del config["has_vision_tokens"]
+        config["is_vision_model"] = is_vision_model
+
+        tokenizer = Gemma3Tokenizer.from_config(config)
+        self.assertEqual(tokenizer.has_vision_tokens, is_vision_model)
+        self.assertEqual(
+            tokenizer.start_of_image_token_id != -1, is_vision_model
+        )
+        # Re-serializing only writes the current argument name.
+        new_config = tokenizer.get_config()
+        self.assertEqual(new_config["has_vision_tokens"], is_vision_model)
+        self.assertNotIn("is_vision_model", new_config)
+
+    def test_errors_conflicting_vision_args(self):
+        with self.assertRaisesRegex(ValueError, "must match"):
+            Gemma3Tokenizer(
+                **self.init_kwargs,
+                has_vision_tokens=False,
+                is_vision_model=True,
             )
 
     @pytest.mark.kaggle_key_required
