@@ -312,7 +312,12 @@ class Qwen3VLCausalLMTest(TestCase):
         token_ids[0, PROMPT_LENGTH] = 7
         position_ids = ops.transpose(prompt["position_ids"], (0, 2, 1))
         embeddings, updates = causal_lm._embed_prompt(
-            token_ids, features, deepstack, prompt["vision_indices"]
+            token_ids,
+            {
+                "vision_embeddings": features,
+                "deepstack_features": deepstack,
+                "vision_indices": prompt["vision_indices"],
+            },
         )
         _, cache = causal_lm._build_cache(
             token_ids,
@@ -454,6 +459,30 @@ class Qwen3VLCausalLMTest(TestCase):
         self.assertAllClose(
             causal_lm.score(x, padding_mask=mask), expected, atol=1e-5
         )
+
+    def test_score_kwargs_match_dict(self):
+        causal_lm = Qwen3VLCausalLM(**self.init_kwargs)
+        x = self.preprocessor.generate_preprocess(
+            [" airplane at airport", " airplane"]
+        )
+        self.assertAllClose(causal_lm.score(**x), causal_lm.score(x), atol=1e-5)
+
+    def test_score_unknown_kwarg_raises(self):
+        causal_lm = Qwen3VLCausalLM(**self.init_kwargs)
+        with self.assertRaisesRegex(TypeError, "'foo'"):
+            causal_lm.score(self.input_data["token_ids"], foo=1)
+
+    def test_score_scoring_mode_typo_raises(self):
+        causal_lm = Qwen3VLCausalLM(**self.init_kwargs)
+        with self.assertRaisesRegex(TypeError, "'scoring_mod'"):
+            causal_lm.score(self.input_data["token_ids"], scoring_mod="loss")
+
+    def test_score_none_kwarg_does_not_overwrite_dict(self):
+        causal_lm = self._multimodal_model()
+        prompt = self._multimodal_prompt()
+        expected = causal_lm.score(dict(prompt))
+        scores = causal_lm.score(dict(prompt), pixel_values=None)
+        self.assertAllClose(scores, expected)
 
     def test_score_multimodal_matches_forward(self):
         causal_lm = self._multimodal_model()

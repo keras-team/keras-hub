@@ -7,6 +7,8 @@ import keras
 import pytest
 from absl.testing import parameterized
 
+from keras_hub.src.layers.preprocessing.image_converter import ImageConverter
+from keras_hub.src.layers.preprocessing.video_converter import VideoConverter
 from keras_hub.src.models.albert.albert_text_classifier import (
     AlbertTextClassifier,
 )
@@ -302,3 +304,112 @@ class PresetUtilsTest(TestCase):
         self.assertEqual(
             copy_url, "gs://bucket/model/assets/tokenizer/vocabulary.txt"
         )
+
+
+class SavePreprocessorTest(TestCase):
+    def _save(self, preprocessor):
+        preset_dir = os.path.join(self.get_temp_dir(), "preset")
+        preprocessor.save_to_preset(preset_dir)
+        return preset_dir
+
+    def test_flat_preprocessor_writes_no_converters(self):
+        preprocessor = Preprocessor()
+        files = os.listdir(self._save(preprocessor))
+        self.assertNotIn("image_converter.json", files)
+        self.assertNotIn("video_converter.json", files)
+        self.assertNotIn("audio_converter.json", files)
+
+    def test_top_level_image_converter_wins_over_nested(self):
+        # Top level 16x16 must win over the 32x32 nested in video converter.
+        preprocessor = Preprocessor()
+        preprocessor.image_converter = ImageConverter(image_size=(16, 16))
+        preprocessor.video_converter = VideoConverter(image_size=(32, 32))
+        preset_dir = self._save(preprocessor)
+        with open(os.path.join(preset_dir, "image_converter.json")) as f:
+            config = json.load(f)
+        self.assertEqual(config["config"]["image_size"], [16, 16])
+        self.assertIn("video_converter.json", os.listdir(preset_dir))
+
+    def test_video_only_preprocessor_writes_no_image_converter(self):
+        preprocessor = Preprocessor()
+        preprocessor.video_converter = VideoConverter(image_size=(32, 32))
+        files = os.listdir(self._save(preprocessor))
+        self.assertIn("video_converter.json", files)
+        self.assertNotIn("image_converter.json", files)
+
+    def test_image_only_preprocessor_writes_image_converter(self):
+        preprocessor = Preprocessor()
+        preprocessor.image_converter = ImageConverter(image_size=(16, 16))
+        files = os.listdir(self._save(preprocessor))
+        self.assertIn("image_converter.json", files)
+        self.assertNotIn("video_converter.json", files)
+
+    def test_shared_image_converter_both_assignment_orders(self):
+        def build(order):
+            video_converter = VideoConverter(image_size=(32, 32))
+            shared = video_converter.image_converter
+            preprocessor = Preprocessor()
+            if order == "video_first":
+                preprocessor.video_converter = video_converter
+                preprocessor.image_converter = shared
+            else:
+                preprocessor.image_converter = shared
+                preprocessor.video_converter = video_converter
+            return preprocessor
+
+        def read_config(preset_dir, filename):
+            with open(os.path.join(preset_dir, filename)) as f:
+                config = json.load(f)
+            config["config"].pop("name", None)
+            return config
+
+        file_sets = {}
+        image_configs = {}
+        video_configs = {}
+        for order in ("image_first", "video_first"):
+            preset_dir = self._save(build(order))
+            file_sets[order] = set(os.listdir(preset_dir))
+            self.assertIn("image_converter.json", file_sets[order])
+            self.assertIn("video_converter.json", file_sets[order])
+            image_configs[order] = read_config(
+                preset_dir, "image_converter.json"
+            )
+            video_configs[order] = read_config(
+                preset_dir, "video_converter.json"
+            )
+        self.assertEqual(file_sets["image_first"], file_sets["video_first"])
+        self.assertEqual(
+            image_configs["image_first"], image_configs["video_first"]
+        )
+        self.assertEqual(
+            video_configs["image_first"], video_configs["video_first"]
+        )
+
+    def test_nested_preprocessor_saves_its_own_converters(self):
+        # A nested preprocessor still saves its own converters: inner's
+        # video converter must appear, and its nested image converter must
+        # not overwrite outer's own (16x16 over the video converter's 32x32).
+
+        def build(order):
+            outer = Preprocessor()
+            inner = Preprocessor()
+            inner.video_converter = VideoConverter(image_size=(32, 32))
+            if order == "inner_first":
+                outer.inner = inner
+                outer.image_converter = ImageConverter(image_size=(16, 16))
+            else:
+                outer.image_converter = ImageConverter(image_size=(16, 16))
+                outer.inner = inner
+            return outer
+
+        for order in ("inner_first", "converter_first"):
+            preset_dir = self._save(build(order))
+            files = os.listdir(preset_dir)
+            self.assertIn("image_converter.json", files)
+            self.assertIn("video_converter.json", files)
+            with open(os.path.join(preset_dir, "image_converter.json")) as f:
+                image_config = json.load(f)
+            self.assertEqual(image_config["config"]["image_size"], [16, 16])
+            with open(os.path.join(preset_dir, "video_converter.json")) as f:
+                video_config = json.load(f)
+            self.assertEqual(video_config["config"]["image_size"], [32, 32])
