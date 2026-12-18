@@ -54,6 +54,7 @@ from keras_hub.src.utils.transformers import convert_smolvlm2
 from keras_hub.src.utils.transformers import convert_swin_transformer
 from keras_hub.src.utils.transformers import convert_t5gemma
 from keras_hub.src.utils.transformers import convert_t5gemma2
+from keras_hub.src.utils.transformers import convert_tipsv2
 from keras_hub.src.utils.transformers import convert_unlimited_ocr
 from keras_hub.src.utils.transformers import convert_vit
 from keras_hub.src.utils.transformers import convert_whisper
@@ -166,6 +167,8 @@ class TransformersPresetLoader(PresetLoader):
             self.converter = convert_t5gemma
         elif model_type == "t5gemma2":
             self.converter = convert_t5gemma2
+        elif model_type == "tipsv2":
+            self.converter = convert_tipsv2
         elif model_type == "unlimited_ocr":
             self.converter = convert_unlimited_ocr
         elif model_type == "whisper":
