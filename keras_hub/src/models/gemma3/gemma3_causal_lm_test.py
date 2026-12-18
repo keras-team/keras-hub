@@ -208,7 +208,7 @@ class Gemma3CausalLMTest(TestCase, parameterized.TestCase):
         ("text_and_vision", "text_and_vision"), ("text_only", "text_only")
     )
     def test_from_preset_with_legacy_is_vision_model(self, modality_type):
-        # Some uploaded presets (e.g. MedGemma) were saved with the legacy
+        # Some uploaded presets (e.g. MedGemma) were saved with a non-standard
         # `is_vision_model` tokenizer key instead of `has_vision_tokens`.
         tokenizer = Gemma3Tokenizer(
             proto=os.path.join(
@@ -247,6 +247,11 @@ class Gemma3CausalLMTest(TestCase, parameterized.TestCase):
 
         loaded_tokenizer = Gemma3Tokenizer.from_preset(preset_dir)
         self.assertTrue(loaded_tokenizer.has_vision_tokens)
+        # An explicit `has_vision_tokens` overrides the saved key.
+        override_tokenizer = Gemma3Tokenizer.from_preset(
+            preset_dir, has_vision_tokens=False
+        )
+        self.assertFalse(override_tokenizer.has_vision_tokens)
         loaded_preprocessor = Gemma3CausalLMPreprocessor.from_preset(preset_dir)
         self.assertTrue(loaded_preprocessor.tokenizer.has_vision_tokens)
         loaded_lm = Gemma3CausalLM.from_preset(preset_dir)

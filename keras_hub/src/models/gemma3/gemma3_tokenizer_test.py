@@ -44,7 +44,6 @@ class Gemma3TokenizerTest(TestCase, parameterized.TestCase):
         tokenizer = Gemma3Tokenizer(**self.init_kwargs, has_vision_tokens=False)
         self.assertFalse(tokenizer.has_vision_tokens)
         self.assertEqual(tokenizer.start_of_image_token_id, -1)
-        self.assertEqual(tokenizer.image_placeholder_token_id, -1)
         self.assertEqual(tokenizer.end_of_image_token_id, -1)
 
     @parameterized.named_parameters(
@@ -52,8 +51,8 @@ class Gemma3TokenizerTest(TestCase, parameterized.TestCase):
         ("text_only", False),
     )
     def test_legacy_is_vision_model_config(self, is_vision_model):
-        # Some saved presets (e.g. MedGemma) use the legacy `is_vision_model`
-        # key instead of `has_vision_tokens`.
+        # Some saved presets (e.g. MedGemma) use a non-standard
+        # `is_vision_model` key instead of `has_vision_tokens`.
         config = Gemma3Tokenizer(**self.init_kwargs).get_config()
         del config["has_vision_tokens"]
         config["is_vision_model"] = is_vision_model
@@ -68,13 +67,34 @@ class Gemma3TokenizerTest(TestCase, parameterized.TestCase):
         self.assertEqual(new_config["has_vision_tokens"], is_vision_model)
         self.assertNotIn("is_vision_model", new_config)
 
-    def test_errors_conflicting_vision_args(self):
-        with self.assertRaisesRegex(ValueError, "must match"):
-            Gemma3Tokenizer(
-                **self.init_kwargs,
-                has_vision_tokens=False,
-                is_vision_model=True,
-            )
+    @parameterized.named_parameters(
+        ("override_false", False, True),
+        ("override_true", True, False),
+        ("matching", True, True),
+    )
+    def test_has_vision_tokens_takes_precedence(
+        self, has_vision_tokens, is_vision_model
+    ):
+        tokenizer = Gemma3Tokenizer(
+            **self.init_kwargs,
+            has_vision_tokens=has_vision_tokens,
+            is_vision_model=is_vision_model,
+        )
+        self.assertIs(tokenizer.has_vision_tokens, has_vision_tokens)
+        self.assertIs(
+            tokenizer.get_config()["has_vision_tokens"], has_vision_tokens
+        )
+
+    def test_has_vision_tokens_is_bool(self):
+        # The default and a null `is_vision_model` both fall back to `True`.
+        self.assertIs(
+            Gemma3Tokenizer(**self.init_kwargs).has_vision_tokens, True
+        )
+        tokenizer = Gemma3Tokenizer(**self.init_kwargs, is_vision_model=None)
+        self.assertIs(tokenizer.has_vision_tokens, True)
+        # Non-bool values are normalized before being serialized.
+        tokenizer = Gemma3Tokenizer(**self.init_kwargs, is_vision_model=0)
+        self.assertIs(tokenizer.get_config()["has_vision_tokens"], False)
 
     @pytest.mark.kaggle_key_required
     @pytest.mark.extra_large

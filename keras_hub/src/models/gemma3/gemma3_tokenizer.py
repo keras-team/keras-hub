@@ -37,7 +37,7 @@ class Gemma3Tokenizer(SentencePieceTokenizer):
             for more details on the format.
         has_vision_tokens: bool. If `True`, register the special image
             tokens used by vision models. Set to `False` for text-only
-            vocabularies. Defaults to `True`.
+            vocabularies. Defaults to `None`, which means `True`.
 
     Examples:
 
@@ -81,23 +81,16 @@ class Gemma3Tokenizer(SentencePieceTokenizer):
     backbone_cls = Gemma3Backbone
 
     def __init__(self, proto, has_vision_tokens=None, **kwargs):
-        # Some uploaded presets (e.g. MedGemma) were saved with the legacy
-        # `is_vision_model` argument. Accept it as an alias.
+        # Some uploaded presets (e.g. MedGemma) were saved with a non-standard
+        # `is_vision_model` key instead of `has_vision_tokens`. Use it only as
+        # a fallback, so an explicit `has_vision_tokens` (e.g. passed to
+        # `from_preset()`) always takes precedence.
         is_vision_model = kwargs.pop("is_vision_model", None)
-        if is_vision_model is not None:
-            if (
-                has_vision_tokens is not None
-                and has_vision_tokens != is_vision_model
-            ):
-                raise ValueError(
-                    "`has_vision_tokens` and `is_vision_model` must match "
-                    "when both are passed. Received: "
-                    f"has_vision_tokens={has_vision_tokens}, "
-                    f"is_vision_model={is_vision_model}"
-                )
+        if has_vision_tokens is None:
             has_vision_tokens = is_vision_model
         if has_vision_tokens is None:
             has_vision_tokens = True
+        has_vision_tokens = bool(has_vision_tokens)
 
         # Add special tokens.
         self.has_vision_tokens = has_vision_tokens
