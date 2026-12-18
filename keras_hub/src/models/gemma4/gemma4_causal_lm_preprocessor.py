@@ -157,6 +157,25 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
     audio_converter_cls = Gemma4AudioConverter
     video_converter_cls = Gemma4VideoConverter
 
+    def _check_tf_installed(self):
+        assert_tf_installed("Gemma4CausalLMPreprocessor")
+
+    def _format_text_only_position_ids(self, position_ids, batched):
+        return position_ids
+
+    def _prepare_postprocess_inputs(self, x):
+        return (
+            keras.ops.convert_to_numpy(x["token_ids"]),
+            keras.ops.convert_to_numpy(x["padding_mask"]),
+        )
+
+    def _get_postprocess_strip_ids(self):
+        ids_to_strip = list(self.tokenizer.special_token_ids)
+        # Do not strip the SoI token — it is provided by the user.
+        if self.tokenizer.start_of_image_token_id in ids_to_strip:
+            ids_to_strip.remove(self.tokenizer.start_of_image_token_id)
+        return ids_to_strip
+
     def __init__(
         self,
         tokenizer,
@@ -176,7 +195,7 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         video_fps=24.0,
         **kwargs,
     ):
-        assert_tf_installed("Gemma4CausalLMPreprocessor")
+        self._check_tf_installed()
         super().__init__(
             tokenizer=tokenizer,
             sequence_length=sequence_length,
@@ -260,7 +279,9 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         )
         self.built = True
 
-    def _get_vision_indices(self, vision_mask, max_tokens=None):
+    def _get_vision_indices(
+        self, vision_mask, max_tokens=None, expected_vision_tokens=None
+    ):
         """Computes indices given vision mask, and pads with 0.
 
         Args:
@@ -270,8 +291,12 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
                 length, ensuring a static second dimension across all batches
                 (required for XLA compilation and consistent batching).
                 When ``None``, pads to the maximum actual count in the batch.
+            expected_vision_tokens: Optional expected token count per sample
+                to validate against truncation.
         """
-        batch_size, sequence_length = vision_mask.shape
+        sequence_length = vision_mask.shape[1]
+        if sequence_length is None:
+            sequence_length = tf.shape(vision_mask)[1]
 
         vision_mask_flattened = tf.reshape(vision_mask, [-1])
         vision_indices = tf.where(vision_mask_flattened)[..., 0]
@@ -280,6 +305,28 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         row_lengths = tf.math.reduce_sum(
             tf.cast(vision_mask, dtype=vision_indices.dtype), axis=1
         )
+
+        if expected_vision_tokens is not None:
+            if hasattr(row_lengths, "numpy") and hasattr(
+                expected_vision_tokens, "numpy"
+            ):
+                if np.any(row_lengths.numpy() < expected_vision_tokens.numpy()):
+                    raise ValueError(
+                        "Image placeholders were truncated. "
+                        "Please raise `sequence_length`."
+                    )
+            assert_op = tf.debugging.Assert(
+                tf.reduce_all(
+                    row_lengths
+                    >= tf.cast(expected_vision_tokens, row_lengths.dtype)
+                ),
+                [
+                    "Image placeholders were truncated. "
+                    "Please raise `sequence_length`."
+                ],
+            )
+            with tf.control_dependencies([assert_op]):
+                row_lengths = tf.identity(row_lengths)
 
         batched_vision_indices = tf.RaggedTensor.from_row_lengths(
             values=vision_indices,
@@ -302,7 +349,14 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
 
         # Pad to `max_tokens` when specified (fixed capacity for all batches),
         # otherwise pad to the maximum actual count in this batch.
-        pad_shape = [None, max_tokens] if max_tokens is not None else None
+        if max_tokens is None:
+            pad_shape = None
+        elif isinstance(max_tokens, int):
+            pad_shape = [None, max_tokens]
+        else:
+            pad_shape = tf.stack(
+                [tf.shape(vision_mask)[0], tf.cast(max_tokens, tf.int32)]
+            )
         batched_vision_indices = batched_vision_indices.to_tensor(
             default_value=0,
             shape=pad_shape,
@@ -346,6 +400,70 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         )
         return batched_audio_indices
 
+    def _image_patch_dim(self):
+        if self.image_converter is not None:
+            return 3 * self.image_converter.patch_size**2
+        return 48
+
+    def _max_vision_tokens(self, vision_mask, has_videos=False):
+        if self.video_converter is not None:
+            return (
+                self.num_frames_per_video * self.video_converter.max_soft_tokens
+            )
+        if self.image_converter is not None:
+            return self.max_images_per_prompt * self.num_vision_tokens_per_image
+        return None
+
+    def _audio_output_lengths(self, row_lengths, stride):
+        return tf.cast(row_lengths // stride, tf.int32)
+
+    def _validate_multimodal_inputs(self, images, videos):
+        pass
+
+    def _prepare_vision_and_expand_prompts(
+        self,
+        prompts,
+        images,
+        videos,
+        pixel_values,
+        pixel_position_ids,
+        batched,
+    ):
+        if self.image_converter is not None:
+            num_tokens = self.num_vision_tokens_per_image
+            img_pattern = re.escape(self.image_placeholder)
+            prompts = tf.strings.regex_replace(
+                prompts,
+                img_pattern,
+                f"{self.start_of_image_token}"
+                + self.image_placeholder * num_tokens
+                + f"{self.end_of_image_token}",
+            )
+        if self.video_converter is not None:
+            prompts = self._expand_video_prompt(prompts, videos)
+        return prompts, pixel_values, pixel_position_ids, None
+
+    def _expand_audio_prompt(
+        self, prompts, audio, audio_mel, audio_mel_mask, batched
+    ):
+        exact_tokens = None
+        if audio is not None and audio_mel is None:
+            audio_mel, audio_mel_mask = self._preprocess_audio(audio, batched)
+            output_lengths = tf.reduce_sum(audio_mel_mask, axis=[1, 2])
+            exact_tokens = (output_lengths + 3) // 4
+            num_audio_tokens = tf.maximum(tf.reduce_max(exact_tokens), 1)
+            repeated = tf.repeat(self.audio_placeholder, num_audio_tokens)
+            joined = tf.strings.reduce_join(repeated, axis=0)
+            replacement = tf.strings.join(
+                [self.start_of_audio_token, joined, self.end_of_audio_token]
+            )
+        else:
+            replacement = self.audio_placeholder
+        prompts = tf.strings.regex_replace(
+            prompts, re.escape(self.audio_placeholder), replacement
+        )
+        return prompts, audio_mel, audio_mel_mask, exact_tokens
+
     def _format_output(
         self,
         token_ids,
@@ -361,6 +479,8 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         return_labels=False,
         text_only_input=False,
         batched=False,
+        expected_vision_tokens=None,
+        has_videos=False,
     ):
         if return_labels:
             # Target `y` will be the next token.
@@ -394,33 +514,17 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
                 dtype=tf.int32,
             )
         else:
-            # Pad to a fixed capacity so all batches have the same shape.
-            # For images: max_images_per_prompt × tokens_per_image.
-            # For videos: num_frames × max_soft_tokens from the converter
-            #   (authoritative upper bound; avoids dependence on the separate
-            #   `num_vision_tokens_per_frame` fallback parameter).
-            if self.video_converter is not None:
-                max_vision_tokens = (
-                    self.num_frames_per_video
-                    * self.video_converter.max_soft_tokens
-                )
-            elif self.image_converter is not None:
-                max_vision_tokens = (
-                    self.max_images_per_prompt
-                    * self.num_vision_tokens_per_image
-                )
-            else:
-                max_vision_tokens = None
+            max_vision_tokens = self._max_vision_tokens(
+                vision_mask, has_videos=has_videos
+            )
             vision_indices = self._get_vision_indices(
-                vision_mask=vision_mask, max_tokens=max_vision_tokens
+                vision_mask=vision_mask,
+                max_tokens=max_vision_tokens,
+                expected_vision_tokens=expected_vision_tokens,
             )
 
         if pixel_values is None:
-            patch_dim = (
-                3 * self.image_converter.patch_size**2
-                if self.image_converter is not None
-                else 48
-            )
+            patch_dim = self._image_patch_dim()
             pixel_values = tf.zeros(
                 (batch_size, 0, 1, patch_dim), dtype="float32"
             )
@@ -560,7 +664,7 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
                 original_images_shape[0],
                 original_images_shape[1],
                 -1,
-                self.image_converter.patch_size**2 * 3,
+                self._image_patch_dim(),
             ],
         )
         pixel_position_ids = tf.reshape(
@@ -610,7 +714,7 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         row_lengths = audio.row_lengths()
         # Compute Mel output lengths: stride or max step coords triggers
         stride = self.audio_converter.stride
-        output_lengths = tf.cast(row_lengths // stride, tf.int32)
+        output_lengths = self._audio_output_lengths(row_lengths, stride)
 
         mask = tf.sequence_mask(
             output_lengths, maxlen=tf.shape(mel)[2], dtype=tf.int32
@@ -808,18 +912,22 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         sequence_length = sequence_length or self.sequence_length
 
         # === Input extraction and validation ===
-        prompts, responses = x["prompts"], x["responses"]
-        tf.debugging.assert_shapes([(prompts, ("N",)), (responses, ("N",))])
+        prompts = x["prompts"]
+        responses = x.get("responses", None)
+        if responses is not None:
+            tf.debugging.assert_shapes([(prompts, ("N",)), (responses, ("N",))])
 
         batched = True
         if isinstance(prompts, str):
             batched = False
             prompts = [prompts]
-            responses = [responses]
+            if responses is not None:
+                responses = [responses]
         if isinstance(prompts, tf.Tensor) and len(prompts.shape) == 0:
             batched = False
             prompts = tf.expand_dims(prompts, axis=0)
-            responses = tf.expand_dims(responses, axis=0)
+            if responses is not None:
+                responses = tf.expand_dims(responses, axis=0)
 
         pixel_values = x.get("pixel_values", None)
         pixel_position_ids = x.get("pixel_position_ids", None)
@@ -835,60 +943,35 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
                 "The initialized preprocessor/model is text-only, but "
                 "`audio` is not `None`."
             )
+        self._validate_multimodal_inputs(images, videos)
 
-        if self.image_converter is not None:
-            num_tokens = self.num_vision_tokens_per_image
-            img_pattern = re.escape(self.image_placeholder)
-            prompts = tf.strings.regex_replace(
-                prompts,
-                img_pattern,
-                f"{self.start_of_image_token}"
-                + self.image_placeholder * num_tokens
-                + f"{self.end_of_image_token}",
-            )
-
-        if self.video_converter is not None:
-            prompts = self._expand_video_prompt(prompts, videos)
+        (
+            prompts,
+            pixel_values,
+            pixel_position_ids,
+            expected_vision_tokens,
+        ) = self._prepare_vision_and_expand_prompts(
+            prompts, images, videos, pixel_values, pixel_position_ids, batched
+        )
 
         if self.audio_converter is not None:
-            if audio is not None and audio_mel is None:
-                audio_mel, audio_mel_mask = self._preprocess_audio(
-                    audio, batched
-                )
-                output_lengths = tf.reduce_sum(audio_mel_mask, axis=[1, 2])
-                exact_tokens = (output_lengths + 3) // 4
-                num_audio_tokens = tf.reduce_max(exact_tokens)
-                num_audio_tokens = tf.maximum(num_audio_tokens, 1)
-
-                repeated_placeholders = tf.repeat(
-                    self.audio_placeholder, num_audio_tokens
-                )
-                joined_placeholders = tf.strings.reduce_join(
-                    repeated_placeholders, axis=0
-                )
-                replacement = tf.strings.join(
-                    [
-                        self.start_of_audio_token,
-                        joined_placeholders,
-                        self.end_of_audio_token,
-                    ]
-                )
-            else:
-                replacement = self.audio_placeholder
-
-            prompts = tf.strings.regex_replace(
-                prompts,
-                re.escape(self.audio_placeholder),
-                replacement,
+            prompts, audio_mel, audio_mel_mask, _ = self._expand_audio_prompt(
+                prompts, audio, audio_mel, audio_mel_mask, batched
             )
 
         # Tokenise the inputs.
         prompts = self.tokenizer(prompts)
-        responses = self.tokenizer(responses)
+        if responses is not None:
+            responses = self.tokenizer(responses)
+            segments = (prompts, responses)
+        else:
+            segments = (prompts,)
 
+        return_labels = responses is not None
+        pack_len = sequence_length + 1 if return_labels else sequence_length
         token_ids, segment_ids = self.packer(
-            (prompts, responses),
-            sequence_length=sequence_length + 1,
+            segments,
+            sequence_length=pack_len,
             add_start_value=self.add_start_token,
             add_end_value=self.add_end_token,
         )
@@ -910,16 +993,18 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
                 tf.cast(is_placeholder, tf.int32), axis=1
             )
 
-            # Max frames needed: 4 * num_placeholders
-            max_frames = tf.reduce_max(num_placeholders) * 4
+            sub = getattr(self.audio_converter, "audio_subsampling_factor", 4)
+            # Max frames needed: sub * num_placeholders
+            max_frames = tf.reduce_max(num_placeholders) * sub
 
             # Clip audio_mel to max_frames
             audio_mel = audio_mel[:, :, :max_frames, :]
             audio_mel_mask = audio_mel_mask[:, :, :max_frames]
 
             # Dynamically clip unused placeholders to remove the gap!
-            # Use ceil division to match audio encoder subsampling (stride 4)
-            exact_tokens = (tf.reduce_sum(audio_mel_mask, axis=[1, 2]) + 3) // 4
+            exact_tokens = (
+                tf.reduce_sum(audio_mel_mask, axis=[1, 2]) + sub - 1
+            ) // sub
 
             placeholder_counts = tf.cumsum(
                 tf.cast(is_placeholder, tf.int32), axis=1
@@ -960,37 +1045,55 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
 
         # === Text-only Model ===
         if self.text_only_model:
-            seq_len = tf.shape(token_ids)[1] - 1
+            if return_labels:
+                t_out = token_ids[..., :-1]
+                p_out = padding_mask[..., :-1]
+                y = token_ids[..., 1:]
+                sample_weight = response_mask[..., 1:]
+                if not batched:
+                    y = tf.squeeze(y, axis=0)
+                    sample_weight = tf.squeeze(sample_weight, axis=0)
+            else:
+                t_out = token_ids
+                p_out = padding_mask
+            seq_len = tf.shape(t_out)[1]
             pos_ids = tf.range(seq_len, dtype=tf.int32)[tf.newaxis, :]
-            pos_ids = tf.tile(pos_ids, [tf.shape(token_ids)[0], 1])
-            x = {
-                "token_ids": token_ids[..., :-1],
-                "padding_mask": padding_mask[..., :-1],
-                "position_ids": pos_ids,
+            pos_ids = tf.tile(pos_ids, [tf.shape(t_out)[0], 1])
+            x_out = {
+                "token_ids": t_out,
+                "padding_mask": p_out,
+                "position_ids": self._format_text_only_position_ids(
+                    pos_ids, batched
+                ),
             }
-            y = token_ids[..., 1:]
-            sample_weight = response_mask[..., 1:]
-
             if not batched:
-                x["token_ids"] = tf.squeeze(x["token_ids"], axis=0)
-                x["padding_mask"] = tf.squeeze(x["padding_mask"], axis=0)
-                y = tf.squeeze(y, axis=0)
-                sample_weight = tf.squeeze(sample_weight, axis=0)
+                x_out["token_ids"] = tf.squeeze(x_out["token_ids"], axis=0)
+                x_out["padding_mask"] = tf.squeeze(
+                    x_out["padding_mask"], axis=0
+                )
 
-            return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
+            if y is not None:
+                return keras.utils.pack_x_y_sample_weight(
+                    x_out, y, sample_weight
+                )
+            return x_out
 
         batch_size = tf.shape(token_ids)[0]
+        has_videos = False
 
         # === Vision & Audio processing ===
         if images is not None and self.image_converter is not None:
-            vision_dict = self._preprocess_images(images, batched)
-            pixel_values = vision_dict["pixel_values"]
-            pixel_position_ids = vision_dict["pixel_position_ids"]
+            if pixel_values is None:
+                vision_dict = self._preprocess_images(images, batched)
+                pixel_values = vision_dict["pixel_values"]
+                pixel_position_ids = vision_dict["pixel_position_ids"]
             vision_mask = token_ids == self.tokenizer.image_placeholder_id
         elif videos is not None and self.video_converter is not None:
-            videos_dict = self._preprocess_videos(videos, batched)
-            pixel_values = videos_dict["pixel_values"]
-            pixel_position_ids = videos_dict["pixel_position_ids"]
+            has_videos = True
+            if pixel_values is None:
+                videos_dict = self._preprocess_videos(videos, batched)
+                pixel_values = videos_dict["pixel_values"]
+                pixel_position_ids = videos_dict["pixel_position_ids"]
             vision_mask = token_ids == self.tokenizer.video_placeholder_id
         elif pixel_values is not None:
             pixel_values = (
@@ -1004,7 +1107,7 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
             vision_mask = token_ids == self.tokenizer.image_placeholder_id
         else:
             if self.image_converter is not None:
-                patch_dim = self.image_converter.patch_size**2 * 3
+                patch_dim = self._image_patch_dim()
                 pixel_values = tf.ones(
                     [batch_size, 0, 0, patch_dim], dtype="float32"
                 )
@@ -1018,7 +1121,7 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
 
         # Audio variables are now pre-computed and clipped above if needed.
 
-        return self._format_output(
+        outputs = self._format_output(
             pixel_values=pixel_values,
             pixel_position_ids=pixel_position_ids,
             token_ids=token_ids,
@@ -1029,10 +1132,15 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
             audio_mel_mask=audio_mel_mask,
             audio_indices=audio_indices,
             audio_mask=audio_mask,
-            return_labels=True,
+            return_labels=return_labels,
             text_only_input=False,
             batched=batched,
+            expected_vision_tokens=expected_vision_tokens,
+            has_videos=has_videos,
         )
+        if not return_labels and y is not None:
+            return keras.utils.pack_x_y_sample_weight(outputs, y, sample_weight)
+        return outputs
 
     @preprocessing_function
     def generate_preprocess(
@@ -1080,57 +1188,25 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
                 "The initialized preprocessor/model is text-only, but "
                 "`images`/`pixel_values` or `audio` is not `None`."
             )
+        self._validate_multimodal_inputs(images, videos)
 
-        if self.image_converter is not None:
-            num_tokens = self.num_vision_tokens_per_image
-            img_pattern = re.escape(self.image_placeholder)
-            prompts = tf.strings.regex_replace(
-                prompts,
-                img_pattern,
-                f"{self.start_of_image_token}"
-                + self.image_placeholder * num_tokens
-                + f"{self.end_of_image_token}",
-            )
-
-        if self.video_converter is not None:
-            prompts = self._expand_video_prompt(prompts, videos)
+        (
+            prompts,
+            pixel_values,
+            pixel_position_ids,
+            expected_vision_tokens,
+        ) = self._prepare_vision_and_expand_prompts(
+            prompts, images, videos, pixel_values, pixel_position_ids, batched
+        )
 
         audio_mel = None
         audio_mel_mask = None
-        replacement = self.audio_placeholder
-
-        if audio is not None and self.audio_converter is not None:
-            audio_mel, audio_mel_mask = self._preprocess_audio(audio, batched)
-            # audio_mel_mask is (B, 1, Seq)
-            output_lengths = tf.reduce_sum(audio_mel_mask, axis=[1, 2])
-            exact_tokens = (output_lengths + 3) // 4
-
-            num_audio_tokens = tf.reduce_max(exact_tokens)
-            num_audio_tokens = tf.maximum(num_audio_tokens, 1)
-
-            repeated_placeholders = tf.repeat(
-                self.audio_placeholder, num_audio_tokens
-            )
-            joined_placeholders = tf.strings.reduce_join(
-                repeated_placeholders, axis=0
-            )
-
-            replacement = tf.strings.join(
-                [
-                    self.start_of_audio_token,
-                    joined_placeholders,
-                    self.end_of_audio_token,
-                ]
-            )
-
+        exact_tokens = None
         if self.audio_converter is not None:
-            # Replace a single <|audio|> placeholder with the full expanded
-            # sequence: <|audio><|audio|>*N<audio|>. Mirrors how image
-            # expansion works (user writes <|image|>, gets wrapped).
-            prompts = tf.strings.regex_replace(
-                prompts,
-                re.escape(self.audio_placeholder),
-                replacement,
+            prompts, audio_mel, audio_mel_mask, exact_tokens = (
+                self._expand_audio_prompt(
+                    prompts, audio, audio_mel, audio_mel_mask, batched
+                )
             )
 
         prompts = self.tokenizer(prompts)
@@ -1164,17 +1240,21 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
             }
 
         batch_size = tf.shape(token_ids)[0]
+        has_videos = False
 
         # === Vision & Audio processing ===
         if images is not None and self.image_converter is not None:
-            vision_dict = self._preprocess_images(images, batched)
-            pixel_values = vision_dict["pixel_values"]
-            pixel_position_ids = vision_dict["pixel_position_ids"]
+            if pixel_values is None:
+                vision_dict = self._preprocess_images(images, batched)
+                pixel_values = vision_dict["pixel_values"]
+                pixel_position_ids = vision_dict["pixel_position_ids"]
             vision_mask = token_ids == self.tokenizer.image_placeholder_id
         elif videos is not None and self.video_converter is not None:
-            videos_dict = self._preprocess_videos(videos, batched)
-            pixel_values = videos_dict["pixel_values"]
-            pixel_position_ids = videos_dict["pixel_position_ids"]
+            has_videos = True
+            if pixel_values is None:
+                videos_dict = self._preprocess_videos(videos, batched)
+                pixel_values = videos_dict["pixel_values"]
+                pixel_position_ids = videos_dict["pixel_position_ids"]
             vision_mask = token_ids == self.tokenizer.video_placeholder_id
         elif pixel_values is not None:
             pixel_values = (
@@ -1188,7 +1268,7 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
             vision_mask = token_ids == self.tokenizer.image_placeholder_id
         else:
             if self.image_converter is not None:
-                patch_dim = self.image_converter.patch_size**2 * 3
+                patch_dim = self._image_patch_dim()
                 pixel_values = tf.ones(
                     [batch_size, 0, 0, patch_dim], dtype="float32"
                 )
@@ -1273,6 +1353,8 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
             return_labels=False,
             text_only_input=False,
             batched=batched,
+            expected_vision_tokens=expected_vision_tokens,
+            has_videos=has_videos,
         )
 
     def get_config(self):
@@ -1326,13 +1408,8 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         if not self.built:
             self.build(None)
 
-        token_ids = keras.ops.convert_to_numpy(x["token_ids"])
-        padding_mask = keras.ops.convert_to_numpy(x["padding_mask"])
-        ids_to_strip = self.tokenizer.special_token_ids
-
-        # Do not strip the SoI token — it is provided by the user.
-        if self.tokenizer.start_of_image_token_id in ids_to_strip:
-            ids_to_strip.remove(self.tokenizer.start_of_image_token_id)
+        token_ids, padding_mask = self._prepare_postprocess_inputs(x)
+        ids_to_strip = self._get_postprocess_strip_ids()
 
         # Ensure audio soft tokens are stripped even when the tokenizer was
         # loaded without has_audio_tokens=True (audio_placeholder_id == -1).

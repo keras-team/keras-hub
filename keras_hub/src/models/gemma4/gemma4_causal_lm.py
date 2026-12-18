@@ -249,6 +249,8 @@ class Gemma4CausalLM(CausalLM):
         audio_indices=None,
         audio_mask=None,
         cache_update_mask=None,
+        vision_valid_mask=None,
+        audio_valid_mask=None,
     ):
         """Forward pass of `Gemma4CausalLM` with cache.
 
@@ -283,6 +285,14 @@ class Gemma4CausalLM(CausalLM):
                 `(batch_size, 1)`. Controls which cache positions are updated
                 during decoding (used to skip positions already filled by the
                 prompt).
+            vision_valid_mask: an optional bool Tensor with shape
+                `(batch_size, num_images, num_vision_tokens_per_image)`.
+                Valid (non-padding) vision slots to compact before
+                interleaving. `None` keeps the uncompacted behaviour.
+            audio_valid_mask: an optional bool Tensor with shape
+                `(batch_size, num_clips, audio_sequence_length)`. Valid
+                (non-padding) audio slots to compact before interleaving.
+                `None` keeps the uncompacted behaviour.
 
         Returns:
             A (logits, hidden_states, cache) tuple. Where `logits` is the
@@ -300,11 +310,14 @@ class Gemma4CausalLM(CausalLM):
             scaled_img_embeddings = img_embeddings * ops.cast(
                 float(self.backbone.hidden_dim) ** -0.5, img_embeddings.dtype
             )
-            x = self.backbone.interleave_embeddings(
-                image_embeddings=scaled_img_embeddings,
-                text_embeddings=text_embeddings,
-                vision_indices=vision_indices,
-            )
+            interleave_kwargs = {
+                "image_embeddings": scaled_img_embeddings,
+                "text_embeddings": text_embeddings,
+                "vision_indices": vision_indices,
+            }
+            if vision_valid_mask is not None:
+                interleave_kwargs["valid_mask"] = vision_valid_mask
+            x = self.backbone.interleave_embeddings(**interleave_kwargs)
         else:
             x = text_embeddings
 
@@ -317,6 +330,7 @@ class Gemma4CausalLM(CausalLM):
                 image_embeddings=scaled_audio_embeddings,
                 text_embeddings=x,
                 vision_indices=audio_indices,
+                valid_mask=audio_valid_mask,
             )
 
         # Per-layer token embeddings; vision/audio positions use pad_token_id
@@ -409,6 +423,8 @@ class Gemma4CausalLM(CausalLM):
         audio_embeddings=None,
         audio_indices=None,
         audio_mask=None,
+        vision_valid_mask=None,
+        audio_valid_mask=None,
     ):
         """Build an empty cache for use with `call_with_cache()`."""
         batch_size = ops.shape(token_ids)[0]
@@ -439,6 +455,8 @@ class Gemma4CausalLM(CausalLM):
             audio_indices=audio_indices,
             audio_mask=audio_mask,
             cache_update_mask=None,
+            vision_valid_mask=vision_valid_mask,
+            audio_valid_mask=audio_valid_mask,
         )
         return hidden_states, cache
 
@@ -511,10 +529,14 @@ class Gemma4CausalLM(CausalLM):
                     "pixel_position_ids": pixel_position_ids,
                 }
             )
+            vision_valid_mask = self.backbone._get_vision_valid_mask(
+                pixel_position_ids
+            )
         else:
             img_embeddings = None
             vision_mask = None
             vision_indices = None
+            vision_valid_mask = None
 
         # Determine if we have actual audio clips to process.
         # audio_mel is (B, num_clips, T, feat) when batched, or
@@ -541,10 +563,14 @@ class Gemma4CausalLM(CausalLM):
             audio_embeddings = self.backbone.audio_encoder(
                 audio_mel, audio_mel_mask
             )
+            audio_valid_mask = self.backbone._get_audio_valid_mask(
+                audio_mel_mask
+            )
         else:
             audio_embeddings = None
             audio_indices = None
             audio_mask = None
+            audio_valid_mask = None
 
         # Create and seed cache with a single forward pass.
         hidden_states, cache = self._build_cache(
@@ -556,6 +582,8 @@ class Gemma4CausalLM(CausalLM):
             audio_embeddings=audio_embeddings,
             audio_indices=audio_indices,
             audio_mask=audio_mask,
+            vision_valid_mask=vision_valid_mask,
+            audio_valid_mask=audio_valid_mask,
         )
 
         # Compute the lengths of all user-inputted token ids.

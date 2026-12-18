@@ -461,6 +461,14 @@ class Gemma4TextDecoderBlock(keras.layers.Layer):
 
         return causal_mask
 
+    def _apply_dense_ffw(self, normalized_x):
+        # HOTFIX: Replacing EinsumDense with direct matmul to bypass graph
+        # tracer bugs.
+        x1 = ops.matmul(normalized_x, self.gating_ffw.kernel)
+        x2 = ops.matmul(normalized_x, self.gating_ffw_2.kernel)
+        x = keras.activations.gelu(x1, approximate=True) * x2
+        return ops.matmul(x, self.ffw_linear.kernel)
+
     def call(
         self,
         x,
@@ -535,13 +543,8 @@ class Gemma4TextDecoderBlock(keras.layers.Layer):
         if self.enable_moe_block:
             # === Parallel Dense + MoE paths (26b-a4b architecture) ===
             # Dense path: pre_ffw_norm → dense MLP → post_ffw_norm_dense
-            # HOTFIX: use direct matmul (same as the non-MoE path) to bypass
-            # EinsumDense graph tracer bugs.
             normalized_x = self.pre_ffw_norm(x)
-            x1 = ops.matmul(normalized_x, self.gating_ffw.kernel)
-            x2 = ops.matmul(normalized_x, self.gating_ffw_2.kernel)
-            dense_out = keras.activations.gelu(x1, approximate=True) * x2
-            dense_out = ops.matmul(dense_out, self.ffw_linear.kernel)
+            dense_out = self._apply_dense_ffw(normalized_x)
             dense_out = self.post_ffw_norm_dense(dense_out)
 
             # MoE path: router uses raw x; expert bank uses pre_ffw_norm_moe(x)
@@ -562,14 +565,8 @@ class Gemma4TextDecoderBlock(keras.layers.Layer):
             x = dense_out + moe_out
         else:
             # === Standard dense FFW path ===
-            # HOTFIX: Replacing EinsumDense with direct matmul to bypass graph
-            # tracer bugs.
             normalized_x = self.pre_ffw_norm(x)
-            x1 = ops.matmul(normalized_x, self.gating_ffw.kernel)
-            x2 = ops.matmul(normalized_x, self.gating_ffw_2.kernel)
-
-            x = keras.activations.gelu(x1, approximate=True) * x2
-            x = ops.matmul(x, self.ffw_linear.kernel)
+            x = self._apply_dense_ffw(normalized_x)
 
         # Post-FFW norm (shared; always applied in Gemma4).
         x = self.post_ffw_norm(x)

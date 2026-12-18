@@ -176,7 +176,13 @@ class Gemma4InterleaveEmbeddings(keras.layers.Layer):
         super().__init__(dtype=dtype, **kwargs)
         self.num_vision_tokens_per_image = num_vision_tokens_per_image
 
-    def call(self, image_embeddings, text_embeddings, vision_indices):
+    def call(
+        self,
+        image_embeddings,
+        text_embeddings,
+        vision_indices,
+        valid_mask=None,
+    ):
         """
         Integrates image embeddings into a text embedding sequence.
 
@@ -192,6 +198,12 @@ class Gemma4InterleaveEmbeddings(keras.layers.Layer):
                 `image_embeddings`. Shape:
                 `(batch_size,
                 num_images_per_prompt * num_vision_tokens_per_image)`.
+            valid_mask: optional bool tensor of shape
+                `(batch_size, num_images_per_prompt,
+                num_vision_tokens_per_image)`. When provided, valid (non-pad)
+                image embeddings are stably compacted to the front before
+                scattering so padding slots from earlier images do not scatter
+                onto subsequent image token positions.
 
         Returns:
             Tensor of shape `(batch_size, seq_length, embedding_dim)`
@@ -233,20 +245,41 @@ class Gemma4InterleaveEmbeddings(keras.layers.Layer):
         num_actual = valid_vision_indices.shape[1]
         if num_actual is None:  # fallback when shape is not static
             num_actual = ops.shape(valid_vision_indices)[1]
-        # For video, each frame might produce more tokens than needed.
-        # We must slice EACH frame to the correct number of tokens before
-        # flattening!
-        # `num_actual` is the total number of valid soft tokens across all
-        # images. With no images `num_actual` is 0, so clamping the divisor
-        # keeps the quotient 0 without dividing by zero.
-        num_patches_per_image = num_actual // clamp_dim_to_at_least_one(
-            max_images
-        )
-        sliced_img = image_embeddings[:, :, :num_patches_per_image, :]
-        flat_image_embeddings = ops.reshape(
-            sliced_img,
-            (-1, embedding_dim),
-        )
+        if valid_mask is not None:
+            total_slots = max_images * num_patches
+            img_flat = ops.reshape(
+                image_embeddings, (batch_size, total_slots, embedding_dim)
+            )
+            valid_flat = ops.reshape(
+                ops.cast(valid_mask, "bool"), (batch_size, total_slots)
+            )
+            slot_idx = ops.expand_dims(
+                ops.arange(total_slots, dtype="int32"), axis=0
+            )
+            sort_keys = ops.where(valid_flat, slot_idx, slot_idx + total_slots)
+            order = ops.argsort(sort_keys, axis=-1)
+            compacted = ops.take_along_axis(
+                img_flat, ops.expand_dims(order, axis=-1), axis=1
+            )
+            flat_image_embeddings = ops.reshape(
+                compacted[:, :num_actual, :],
+                (-1, embedding_dim),
+            )
+        else:
+            # For video, each frame might produce more tokens than needed.
+            # We must slice EACH frame to the correct number of tokens before
+            # flattening!
+            # `num_actual` is the total number of valid soft tokens across all
+            # images. With no images `num_actual` is 0, so clamping the divisor
+            # keeps the quotient 0 without dividing by zero.
+            num_patches_per_image = num_actual // clamp_dim_to_at_least_one(
+                max_images
+            )
+            sliced_img = image_embeddings[:, :, :num_patches_per_image, :]
+            flat_image_embeddings = ops.reshape(
+                sliced_img,
+                (-1, embedding_dim),
+            )
         vision_indices = ops.add(valid_vision_indices, to_add)
 
         vision_indices_shape = ops.shape(vision_indices)
@@ -291,6 +324,7 @@ class Gemma4InterleaveEmbeddings(keras.layers.Layer):
         image_embeddings_shape,
         text_embeddings_shape,
         vision_indices_shape=None,
+        valid_mask_shape=None,
     ):
         # Output has the same shape as `text_embeddings`.
         return text_embeddings_shape
