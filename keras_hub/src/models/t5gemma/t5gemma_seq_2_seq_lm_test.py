@@ -86,7 +86,9 @@ class T5GemmaSeq2SeqLMTest(TestCase):
         output = causal_lm.generate(inputs)
         self.assertTrue("the quick" in output)
         # Int tensor input.
-        prompt_ids = self.preprocessor.generate_preprocess(inputs)
+        prompt_ids = self.preprocessor.generate_preprocess(
+            {k: [v] for k, v in inputs.items()}
+        )
         causal_lm.preprocessor = None
         outputs = causal_lm.generate(prompt_ids, stop_token_ids=None)
         # Assert prompt is in output in token id space.

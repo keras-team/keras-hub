@@ -19,6 +19,7 @@ from keras.src.testing import TestCase as KerasTestCase
 
 from keras_hub.src.models.retinanet.feature_pyramid import FeaturePyramid
 from keras_hub.src.tokenizers.tokenizer import Tokenizer
+from keras_hub.src.utils.tensor_utils import convert_to_numpy
 from keras_hub.src.utils.tensor_utils import is_float_dtype
 from keras_hub.src.utils.tensor_utils import tf
 
@@ -829,6 +830,48 @@ class TestCase(KerasTestCase):
         grain_output, _, _ = keras.utils.unpack_x_y_sample_weight(grain_output)
         self.assertEqual(np.shape(grain_output[token_id_key])[-1], 17)
         return direct_output
+
+    def run_generate_postprocess_tf_test(
+        self, preprocessor, input_data, expected_output
+    ):
+        """Check `generate_postprocess` eagerly, in `tf.function`/`tf.data`."""
+        self.assertEqual(
+            preprocessor.generate_postprocess(input_data), expected_output
+        )
+        if tf is None:
+            return
+
+        np_inputs = {k: convert_to_numpy(v) for k, v in input_data.items()}
+        tf_inputs = {k: tf.constant(v) for k, v in np_inputs.items()}
+        self.assertEqual(
+            convert_to_comparible_type(
+                preprocessor.generate_postprocess(tf_inputs)
+            ),
+            expected_output,
+        )
+
+        @tf.function
+        def postprocess_fn(x):
+            return preprocessor.generate_postprocess(x)
+
+        self.assertEqual(
+            convert_to_comparible_type(postprocess_fn(tf_inputs)),
+            expected_output,
+        )
+
+        if isinstance(expected_output, str):
+            ds = tf.data.Dataset.from_tensors(np_inputs).map(
+                preprocessor.generate_postprocess
+            )
+        else:
+            ds = (
+                tf.data.Dataset.from_tensor_slices(np_inputs)
+                .batch(len(expected_output))
+                .map(preprocessor.generate_postprocess)
+            )
+        self.assertEqual(
+            convert_to_comparible_type(next(iter(ds))), expected_output
+        )
 
     def run_serialization_test(self, instance):
         """Check idempotency of serialize/deserialize.
@@ -1723,6 +1766,28 @@ class TestCase(KerasTestCase):
             outputs["padding_mask"][:, :num_prompt_tokens],
             prompt_ids["padding_mask"][:, :num_prompt_tokens],
         )
+
+    def assert_generate_does_not_mutate_inputs(
+        self, task, inputs, **generate_kwargs
+    ):
+        """Assert `task.generate(inputs)` leaves a caller-owned dict intact."""
+        original = dict(inputs)
+        list_snapshots = {
+            key: list(value)
+            for key, value in inputs.items()
+            if isinstance(value, list)
+        }
+        output = task.generate(inputs, **generate_kwargs)
+        self.assertEqual(set(inputs.keys()), set(original.keys()))
+        for key, value in original.items():
+            self.assertIs(inputs[key], value)
+            if key in list_snapshots:
+                self.assertEqual(len(inputs[key]), len(list_snapshots[key]))
+                for current_item, orig_item in zip(
+                    inputs[key], list_snapshots[key]
+                ):
+                    self.assertIs(current_item, orig_item)
+        return output
 
     def run_generate_compilation_test(self, cls, init_kwargs, prompt):
         """Check the generate function is reused until `compile` is called.
