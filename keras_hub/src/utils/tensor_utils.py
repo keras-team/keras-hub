@@ -4,6 +4,7 @@ import functools
 import inspect
 import math
 import re
+import string
 import threading
 import unicodedata
 
@@ -581,6 +582,62 @@ def restore_outer_shape(outputs, outer_shape):
                 outputs[i : i + dim] for i in range(0, len(outputs), dim)
             ]
     return outputs
+
+
+_ASCII_LOWER_TABLE = str.maketrans(
+    string.ascii_uppercase, string.ascii_lowercase
+)
+
+
+def ascii_lower_python_strings(inputs, transform=None):
+    """Apply ASCII-only lowercasing (matching `tf.strings.lower`)."""
+    flat, batched, outer_shape = canonicalize_python_string_inputs(inputs)
+    if transform is None:
+        result = [s.translate(_ASCII_LOWER_TABLE) for s in flat]
+    else:
+        result = [transform(s.translate(_ASCII_LOWER_TABLE)) for s in flat]
+    if not batched:
+        return result[0]
+    if outer_shape is not None:
+        result = restore_outer_shape(result, outer_shape)
+    return result
+
+
+def convert_preprocessing_numeric(value):
+    """Convert numeric companion inputs using TF conversion when installed."""
+    if tf is None:
+        return value
+    return convert_preprocessing_outputs(convert_preprocessing_inputs(value))
+
+
+def prepare_python_text_inputs(
+    prompts, tokenizer, normalize, reject_empty=False
+):
+    """Handle TF-installed empty/tuple policies on Python preprocessor paths.
+
+    Returns `(prompts, use_tf_call)`. When `use_tf_call` is True, the caller
+    should delegate to `_call_tf` (independently forced tokenizer on an empty
+    batch).
+    """
+    if tf is None or in_no_convert_scope():
+        return prompts, False
+    is_empty_seq = isinstance(prompts, (list, tuple)) and not prompts
+    is_empty = is_empty_seq or getattr(prompts, "shape", None) == (0,)
+    if is_empty and tokenizer._use_tf_workflow():
+        return prompts, True
+    if (
+        not normalize
+        and isinstance(prompts, tuple)
+        and prompts
+        and not tokenizer._use_tf_workflow()
+    ):
+        raise ValueError("Expected a scalar string or a list of strings.")
+    if is_empty_seq:
+        if isinstance(prompts, list):
+            prompts = convert_preprocessing_numeric(prompts)
+        if normalize and (isinstance(prompts, tf.Tensor) or reject_empty):
+            raise ValueError("Expected string prompts.")
+    return prompts, False
 
 
 def canonicalize_python_token_inputs(inputs):
