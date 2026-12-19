@@ -74,6 +74,58 @@ def _write_tekken_file(dir_path):
 
 
 class TestTask(TestCase):
+    def test_weights_keep_checkpoint_precision(self):
+        safetensors_numpy = pytest.importorskip("safetensors.numpy")
+        hidden, inter, heads, kv_heads, vocab = 32, 64, 4, 2, 64
+        head_dim = hidden // heads
+        rng = np.random.default_rng(0)
+
+        def weight(*shape):
+            return rng.normal(scale=0.02, size=shape).astype("float32")
+
+        tensors = {
+            "model.embed_tokens.weight": weight(vocab, hidden),
+            "lm_head.weight": weight(vocab, hidden),
+            "model.norm.weight": weight(hidden),
+            "model.layers.0.input_layernorm.weight": weight(hidden),
+            "model.layers.0.post_attention_layernorm.weight": weight(hidden),
+            "model.layers.0.self_attn.q_proj.weight": weight(hidden, hidden),
+            "model.layers.0.self_attn.k_proj.weight": weight(
+                kv_heads * head_dim, hidden
+            ),
+            "model.layers.0.self_attn.v_proj.weight": weight(
+                kv_heads * head_dim, hidden
+            ),
+            "model.layers.0.self_attn.o_proj.weight": weight(hidden, hidden),
+            "model.layers.0.mlp.gate_proj.weight": weight(inter, hidden),
+            "model.layers.0.mlp.up_proj.weight": weight(inter, hidden),
+            "model.layers.0.mlp.down_proj.weight": weight(hidden, inter),
+        }
+        config = {
+            "model_type": "mistral",
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "sliding_window": 8,
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            safetensors_numpy.save_file(
+                tensors, os.path.join(temp_dir, "model.safetensors")
+            )
+            with open(os.path.join(temp_dir, "config.json"), "w") as f:
+                json.dump(config, f)
+            backbone = MistralBackbone.from_preset(temp_dir)
+        # float32 checkpoint weights must not be rounded to float16.
+        self.assertAllEqual(
+            ops.convert_to_numpy(backbone.token_embedding.embeddings),
+            tensors["model.embed_tokens.weight"],
+        )
+
     @pytest.mark.extra_large
     def test_convert_tiny_preset(self):
         model = MistralCausalLM.from_preset("hf://cosmo3769/tiny-mistral-test")
