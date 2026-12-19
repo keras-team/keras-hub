@@ -151,6 +151,13 @@ class Qwen3VLImageConverterTest(TestCase):
         outputs = self.converter(np.zeros((48, 64, 3), "uint8"))
         self.assertAllClose(outputs["patches"], -np.ones((192, 2, 4, 4, 3)))
 
+    def test_float_resize_clips(self):
+        image = np.zeros((16, 16, 3), dtype="float32")
+        image[:, 8:] = 255
+        patches = self.converter(image)["patches"]
+        self.assertAllClose(ops.min(patches), -1.0, atol=1e-6, rtol=0)
+        self.assertAllClose(ops.max(patches), 1.0, atol=1e-6, rtol=0)
+
     def test_merge_block_order(self):
         # Without resizing, each patch holds its raster index as its value.
         converter = Qwen3VLImageConverter(

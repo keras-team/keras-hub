@@ -9,20 +9,25 @@ from keras_hub.src.layers.modeling.rotary_embedding import RotaryEmbedding
 
 
 @functools.lru_cache(maxsize=None)
-def _channel_selector(mrope_section):
+def _channel_selector(mrope_section, interleaved):
     # One-hot `(3, half_dim)` picking the T, H or W channel for each
     # frequency, as plain Python floats so it is safe to share across traces.
-    half_dim = sum(mrope_section)
-    channel = [0] * half_dim
-    for dim in (1, 2):
-        for index in range(dim, min(mrope_section[dim] * 3, half_dim), 3):
-            channel[index] = dim
+    if interleaved:
+        half_dim = sum(mrope_section)
+        channel = [0] * half_dim
+        for dim in (1, 2):
+            for index in range(dim, min(mrope_section[dim] * 3, half_dim), 3):
+                channel[index] = dim
+    else:
+        channel = [
+            dim for dim, count in enumerate(mrope_section) for _ in range(count)
+        ]
     return tuple(tuple(float(c == dim) for c in channel) for dim in range(3))
 
 
 @keras_hub_export("keras_hub.layers.MultimodalRotaryEmbedding")
 class MultimodalRotaryEmbedding(RotaryEmbedding):
-    """Interleaved multimodal rotary position embedding (M-RoPE).
+    """Multimodal rotary position embedding (M-RoPE).
 
     M-RoPE gives every token three positions, temporal, height and width,
     instead of one. Each rotary frequency takes its angle from one of the
@@ -31,6 +36,9 @@ class MultimodalRotaryEmbedding(RotaryEmbedding):
     `i % 3 == 1` and `i < 3 * mrope_section[1]`, W when `i % 3 == 2` and
     `i < 3 * mrope_section[2]`, and T otherwise. Text tokens have the same
     value on all three channels, which reduces to standard RoPE.
+
+    With `interleaved=False`, each channel instead takes a contiguous
+    section of frequencies in T, H, W order.
 
     The cos and sin tables only depend on the positions, so a model can
     build them once with `compute_embeddings()` and pass them to every
@@ -50,6 +58,8 @@ class MultimodalRotaryEmbedding(RotaryEmbedding):
         attention_scaling: float. A factor applied to the cos and sin
             tables. With `rope_type="yarn"`, the YaRN temperature is applied
             on top of it. Defaults to `1.0`.
+        interleaved: bool. Whether to interleave the position channels over
+            the frequencies. Defaults to `True`.
         **kwargs: other keyword arguments passed to `RotaryEmbedding`,
             including `rope_type`, `name` and `dtype`.
 
@@ -96,6 +106,7 @@ class MultimodalRotaryEmbedding(RotaryEmbedding):
         max_wavelength=10000,
         scaling_factor=1.0,
         attention_scaling=1.0,
+        interleaved=True,
         **kwargs,
     ):
         super().__init__(
@@ -120,8 +131,11 @@ class MultimodalRotaryEmbedding(RotaryEmbedding):
                 "`mrope_section` entries must be positive integers. "
                 f"Received: mrope_section={mrope_section}"
             )
-        mrope_section = tuple(mrope_section)
-        counts = [int(sum(row)) for row in _channel_selector(mrope_section)]
+        mrope_section = tuple(int(n) for n in mrope_section)
+        counts = [
+            int(sum(row))
+            for row in _channel_selector(mrope_section, interleaved)
+        ]
         if counts != list(mrope_section):
             raise ValueError(
                 "`mrope_section` does not fit the interleaved T, H, W "
@@ -129,6 +143,7 @@ class MultimodalRotaryEmbedding(RotaryEmbedding):
                 f"channels. Received: mrope_section={mrope_section}"
             )
         self.mrope_section = tuple(mrope_section)
+        self.interleaved = interleaved
         self.attention_scaling = attention_scaling
         self.rotary_dim = 2 * sum(self.mrope_section)
 
@@ -170,7 +185,8 @@ class MultimodalRotaryEmbedding(RotaryEmbedding):
         # `(batch, 3, seq, half_dim)`, then pick one channel per frequency.
         freqs = positions[..., None] * inverse_freq
         selector = ops.convert_to_tensor(
-            _channel_selector(self.mrope_section), dtype="float32"
+            _channel_selector(self.mrope_section, self.interleaved),
+            dtype="float32",
         )
         freqs = ops.sum(freqs * selector[None, :, None, :], axis=1)
         embedding = ops.concatenate([freqs, freqs], axis=-1)
@@ -244,6 +260,7 @@ class MultimodalRotaryEmbedding(RotaryEmbedding):
             {
                 "mrope_section": self.mrope_section,
                 "attention_scaling": self.attention_scaling,
+                "interleaved": self.interleaved,
             }
         )
         return config
