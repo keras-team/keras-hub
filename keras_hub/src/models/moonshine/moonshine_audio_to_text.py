@@ -360,9 +360,9 @@ class MoonshineAudioToText(AudioToText):
             end_locations = any_equal(
                 decoder_token_ids,
                 stop_token_ids,
-                decoder_token_ids == self.preprocessor.tokenizer.pad_token_id
-                if self.preprocessor is not None
-                else False,
+                keras.ops.logical_not(
+                    keras.ops.cast(decoder_padding_mask, "bool")
+                ),
             )
             end_locations = keras.ops.cast(end_locations, "int32")
             cumsum = keras.ops.cumsum(end_locations, axis=-1)

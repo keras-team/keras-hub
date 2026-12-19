@@ -1,7 +1,5 @@
 import os
-from unittest.mock import patch
 
-import keras
 import pytest
 
 from keras_hub.src.models.t5gemma.t5gemma_backbone import T5GemmaBackbone
@@ -77,66 +75,24 @@ class T5GemmaSeq2SeqLMTest(TestCase):
         )
 
     def test_generate(self):
-        causal_lm = T5GemmaSeq2SeqLM(**self.init_kwargs)
-        # String inputs.
-        inputs = {
-            "encoder_text": "the quick brown fox",
-            "decoder_text": "the quick",
-        }
-        output = causal_lm.generate(inputs)
-        self.assertTrue("the quick" in output)
-        # Int tensor input.
-        prompt_ids = self.preprocessor.generate_preprocess(
-            {k: [v] for k, v in inputs.items()}
-        )
-        causal_lm.preprocessor = None
-        outputs = causal_lm.generate(prompt_ids, stop_token_ids=None)
-        # Assert prompt is in output in token id space.
-        self.assertAllEqual(
-            outputs["decoder_token_ids"][:, :3],
-            prompt_ids["decoder_token_ids"][:, :3],
-        )
-        self.assertAllEqual(
-            outputs["decoder_padding_mask"][:, :3],
-            prompt_ids["decoder_padding_mask"][:, :3],
+        self.run_generate_test(
+            cls=T5GemmaSeq2SeqLM,
+            init_kwargs=self.init_kwargs,
+            prompt={
+                "encoder_text": "the quick brown fox",
+                "decoder_text": "the quick",
+            },
         )
 
     def test_early_stopping(self):
-        causal_lm = T5GemmaSeq2SeqLM(**self.init_kwargs)
-        call_decoder_with_cache = causal_lm.call_decoder_with_cache
-
-        def wrapper(*args, **kwargs):
-            """Modify output logits to always favor end_token_id"""
-            (
-                logits,
-                hidden_states,
-                cache,
-            ) = call_decoder_with_cache(*args, **kwargs)
-            index = self.preprocessor.tokenizer.end_token_id
-            update = (
-                keras.ops.ones(
-                    (keras.ops.shape(logits)[0], 1, 1), dtype=logits.dtype
-                )
-                * 1.0e9
-            )
-            logits = keras.ops.slice_update(logits, (0, 0, index), update)
-            return (
-                logits,
-                hidden_states,
-                cache,
-            )
-
-        with patch.object(causal_lm, "call_decoder_with_cache", wraps=wrapper):
-            inputs = {
-                "encoder_text": [
-                    "the quick brown fox",
-                    "the earth is round",
-                ],
+        self.run_early_stopping_test(
+            cls=T5GemmaSeq2SeqLM,
+            init_kwargs=self.init_kwargs,
+            prompt={
+                "encoder_text": ["the quick brown fox", "the earth is round"],
                 "decoder_text": ["the quick", "the earth"],
-            }
-            output = causal_lm.generate(inputs)
-            # We should immediately abort and output the prompt.
-            self.assertEqual(inputs["decoder_text"], output)
+            },
+        )
 
     def test_generate_compilation(self):
         self.run_generate_compilation_test(

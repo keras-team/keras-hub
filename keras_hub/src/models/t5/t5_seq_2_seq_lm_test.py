@@ -1,5 +1,4 @@
 import os
-from unittest.mock import patch
 
 import pytest
 from keras import ops
@@ -53,31 +52,22 @@ class T5Seq2SeqLMTest(TestCase):
         )
 
     def test_generate(self):
-        # String input.
-        inputs = {
-            "encoder_text": "the quick brown fox",
-            "decoder_text": "the earth",
-        }
+        self.run_generate_test(
+            cls=T5Seq2SeqLM,
+            init_kwargs=self.init_kwargs,
+            prompt={
+                "encoder_text": "the quick brown fox",
+                "decoder_text": "the earth",
+            },
+        )
         seq_2_seq_lm = T5Seq2SeqLM(**self.init_kwargs)
-        output = seq_2_seq_lm.generate(inputs)
-        self.assertTrue("the earth" in output)
-        # String tensor input.
         self.assertIsInstance(seq_2_seq_lm.generate("the quick brown fox"), str)
 
-        # Int tensor input.
-        seq_2_seq_lm.preprocessor = None
-        preprocessed_batch = self.preprocessor.generate_preprocess(
-            {k: [v] for k, v in inputs.items()}
-        )
-        outputs = seq_2_seq_lm.generate(preprocessed_batch, stop_token_ids=None)
-        # Assert prompt is in output in token id space.
-        self.assertAllEqual(
-            outputs["decoder_token_ids"][:, :3],
-            preprocessed_batch["decoder_token_ids"][:, :3],
-        )
-        self.assertAllEqual(
-            outputs["decoder_padding_mask"][:, :3],
-            preprocessed_batch["decoder_padding_mask"][:, :3],
+    def test_generate_compilation(self):
+        self.run_generate_compilation_test(
+            cls=T5Seq2SeqLM,
+            init_kwargs=self.init_kwargs,
+            prompt="the quick brown fox",
         )
 
     def test_cached_decoding_matches_uncached_forward_pass(self):
@@ -123,38 +113,14 @@ class T5Seq2SeqLMTest(TestCase):
             )
 
     def test_early_stopping(self):
-        seq_2_seq_lm = T5Seq2SeqLM(**self.init_kwargs)
-        call_decoder_with_cache = seq_2_seq_lm.call_decoder_with_cache
-
-        def wrapper(*args, **kwargs):
-            """Modify output logits to always favor end_token_id"""
-            (
-                logits,
-                hidden_states,
-                self_attention_cache,
-                cross_attention_cache,
-            ) = call_decoder_with_cache(*args, **kwargs)
-            index = self.tokenizer.end_token_id
-            update = ops.ones_like(logits)[:, :, index] * 1.0e9
-            update = ops.expand_dims(update, axis=-1)
-            logits = ops.slice_update(logits, (0, 0, index), update)
-            return (
-                logits,
-                hidden_states,
-                self_attention_cache,
-                cross_attention_cache,
-            )
-
-        with patch.object(
-            seq_2_seq_lm, "call_decoder_with_cache", wraps=wrapper
-        ):
-            inputs = {
-                "encoder_text": ["the quick brown fox", "the quick brown fox"],
+        self.run_early_stopping_test(
+            cls=T5Seq2SeqLM,
+            init_kwargs=self.init_kwargs,
+            prompt={
+                "encoder_text": ["the quick brown fox"] * 2,
                 "decoder_text": ["the earth", "the"],
-            }
-            output = seq_2_seq_lm.generate(inputs)
-            # We should immediately abort and output the prompt.
-            self.assertAllEqual(inputs["decoder_text"], output)
+            },
+        )
 
     def test_beam_search(self):
         seq_2_seq_lm = T5Seq2SeqLM(**self.init_kwargs)
