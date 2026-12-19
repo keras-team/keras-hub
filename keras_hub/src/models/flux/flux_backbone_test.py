@@ -4,6 +4,7 @@ from keras import ops
 
 from keras_hub.src.models.clip.clip_text_encoder import CLIPTextEncoder
 from keras_hub.src.models.flux.flux_backbone import FluxBackbone
+from keras_hub.src.models.stable_diffusion_3.t5_encoder import T5Encoder
 from keras_hub.src.models.vae.vae_backbone import VAEBackbone
 from keras_hub.src.tests.test_case import TestCase
 
@@ -151,3 +152,83 @@ class FluxDynamicShapeTest(TestCase):
             }
         )
         self.assertEqual(tuple(ops.shape(output)), (1, image_length, 64))
+
+
+class FluxBackboneComponentsTest(TestCase):
+    """The CLIP-L and T5 text encoders and the VAE `FluxTextToImage` uses."""
+
+    def setUp(self):
+        self.clip_l = CLIPTextEncoder(
+            10, 16, 16, 1, 2, 32, max_sequence_length=8, name="clip_l"
+        )
+        self.t5 = T5Encoder(
+            vocabulary_size=10,
+            num_layers=1,
+            num_heads=2,
+            hidden_dim=24,
+            intermediate_dim=32,
+            key_value_dim=8,
+            dropout=0.0,
+            tie_embedding_weights=True,
+            name="t5",
+        )
+        self.vae = VAEBackbone(
+            [32, 32], [1, 1], [32, 32], [1, 1], sample_channels=8, name="vae"
+        )
+        self.init_kwargs = {
+            "input_channels": 16,
+            "hidden_size": 32,
+            "mlp_ratio": 2.0,
+            "num_heads": 2,
+            "depth": 1,
+            "depth_single_blocks": 1,
+            "axes_dim": [4, 6, 6],
+            "theta": 10_000,
+            "use_bias": True,
+            "text_shape": (None, 24),
+            "y_shape": (16,),
+            "image_shape": (32, 32, 3),
+            "clip_l": self.clip_l,
+            "t5": self.t5,
+            "vae": self.vae,
+            "shift": 3.0,
+            "use_dynamic_shifting": True,
+        }
+
+    def test_components_are_part_of_the_backbone(self):
+        backbone = FluxBackbone(**self.init_kwargs)
+        weight_ids = {id(weight) for weight in backbone.weights}
+        for model in (self.clip_l, self.t5, self.vae):
+            for weight in model.weights:
+                self.assertIn(id(weight), weight_ids)
+
+    def test_serialization(self):
+        backbone = FluxBackbone(**self.init_kwargs)
+        self.run_serialization_test(backbone)
+        restored = FluxBackbone.from_config(backbone.get_config())
+        self.assertIsInstance(restored.t5, T5Encoder)
+        self.assertEqual(restored.image_shape, (32, 32, 3))
+        self.assertEqual(restored.shift, 3.0)
+        self.assertTrue(restored.use_dynamic_shifting)
+
+    def test_dtype_reaches_components(self):
+        config = FluxBackbone(**self.init_kwargs).get_config()
+        restored = FluxBackbone.from_config({**config, "dtype": "bfloat16"})
+        for model in (restored.clip_l, restored.t5, restored.vae):
+            self.assertEqual(model.dtype_policy.name, "bfloat16")
+
+    def test_invalid_components(self):
+        with self.assertRaisesRegex(ValueError, "`clip_l`"):
+            FluxBackbone(**{**self.init_kwargs, "y_shape": (32,)})
+        with self.assertRaisesRegex(ValueError, "`t5`"):
+            FluxBackbone(**{**self.init_kwargs, "text_shape": (None, 32)})
+        with self.assertRaisesRegex(ValueError, "latent channels"):
+            FluxBackbone(
+                **{
+                    **self.init_kwargs,
+                    "input_channels": 32,
+                    "latent_shape": None,
+                }
+            )
+        with self.assertRaisesRegex(ValueError, "image_shape"):
+            FluxBackbone(**{**self.init_kwargs, "image_shape": (30, 32, 3)})

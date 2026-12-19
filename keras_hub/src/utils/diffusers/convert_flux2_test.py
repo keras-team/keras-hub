@@ -498,15 +498,15 @@ class ConvertFlux2PipelineTest(TestCase):
             for weight in model.weights:
                 self.assertEqual(weight.dtype, "bfloat16")
 
-    def test_flux1_repo_has_no_task(self):
+    def test_flux1_transformer_only_repo_has_no_task(self):
         preset_dir = self.get_temp_dir()
         from keras_hub.src.utils.diffusers.convert_flux_test import (
             save_tiny_flux,
         )
 
         save_tiny_flux(preset_dir)
-        # `convert_flux` defines no `convert_tokenizer` hook.
-        with self.assertRaisesRegex(ValueError, "only load the backbone"):
+        # The repo has no tokenizers to build the preprocessor from.
+        with self.assertRaisesRegex(ValueError, "no `tokenizer` component"):
             TextToImage.from_preset(preset_dir)
 
 

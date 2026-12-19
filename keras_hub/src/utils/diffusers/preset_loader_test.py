@@ -1,5 +1,6 @@
 import json
 import os
+import types
 from unittest import mock
 
 import numpy as np
@@ -408,8 +409,15 @@ class DiffusersPresetLoaderTest(TestCase):
                 self.assertIn(id(weight), weight_ids)
 
     def test_converter_without_hooks_only_loads_the_backbone(self):
-        # `convert_flux` defines neither `load_components` nor
-        # `convert_tokenizer`.
+        # A converter that defines neither `load_components` nor
+        # `convert_tokenizer` nor `convert_preprocessor`.
+        from keras_hub.src.utils.diffusers import convert_flux
+
+        converter = types.SimpleNamespace(
+            backbone_cls=convert_flux.backbone_cls,
+            convert_backbone_config=convert_flux.convert_backbone_config,
+            convert_weights=convert_flux.convert_weights,
+        )
         preset_dir = self.get_temp_dir()
         write_json(
             preset_dir,
@@ -422,12 +430,35 @@ class DiffusersPresetLoaderTest(TestCase):
         write_json(
             preset_dir, "transformer/config.json", FLUX_TRANSFORMER_CONFIG
         )
-        backbone = Backbone.from_preset(preset_dir, load_weights=False)
-        self.assertIsInstance(backbone, FluxBackbone)
-        with self.assertRaisesRegex(
-            ValueError, "only load the backbone.*`FluxPipeline`"
+        with mock.patch(
+            "keras_hub.src.utils.diffusers.preset_loader.convert_flux",
+            converter,
         ):
+            backbone = Backbone.from_preset(preset_dir, load_weights=False)
+            self.assertIsInstance(backbone, FluxBackbone)
+            with self.assertRaisesRegex(
+                ValueError, "only load the backbone.*`FluxPipeline`"
+            ):
+                TextToImage.from_preset(preset_dir, load_weights=False)
+            loader = preset_utils.get_preset_loader(preset_dir)
+            with self.assertRaisesRegex(ValueError, "only load the backbone"):
+                loader.load_tokenizer(Qwen3Tokenizer)
+
+    def test_flux1_task_needs_both_tokenizers(self):
+        # `convert_flux` builds the preprocessor from `tokenizer` (CLIP) and
+        # `tokenizer_2` (T5).
+        preset_dir = self.get_temp_dir()
+        write_json(
+            preset_dir,
+            "model_index.json",
+            {
+                "_class_name": "FluxPipeline",
+                "tokenizer": ["transformers", "CLIPTokenizer"],
+                "transformer": ["diffusers", "FluxTransformer2DModel"],
+            },
+        )
+        write_json(
+            preset_dir, "transformer/config.json", FLUX_TRANSFORMER_CONFIG
+        )
+        with self.assertRaisesRegex(ValueError, "no `tokenizer_2` component"):
             TextToImage.from_preset(preset_dir, load_weights=False)
-        loader = preset_utils.get_preset_loader(preset_dir)
-        with self.assertRaisesRegex(ValueError, "only load the backbone"):
-            loader.load_tokenizer(Qwen3Tokenizer)
