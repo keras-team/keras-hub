@@ -13,6 +13,9 @@ from keras_hub.src.models.metaclip_2.metaclip_2_tokenizer import (
     MetaCLIP2Tokenizer,
 )
 from keras_hub.src.tests.preprocessing_test_utils import (
+    assert_empty_integer_prompts,
+)
+from keras_hub.src.tests.preprocessing_test_utils import (
     assert_enabled_tuple_and_installed_tensors,
 )
 from keras_hub.src.tests.preprocessing_test_utils import (
@@ -96,16 +99,52 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
         if tf is not None:
             with self.assertRaises(ValueError):
                 no_lower({"prompts": ("a", "b"), "images": None})
+            assert_empty_integer_prompts(
+                self,
+                preprocessor,
+                [0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            )
+            self.assertAllEqual(
+                preprocessor(
+                    {
+                        "prompts": (
+                            tf.constant("the quick"),
+                            tf.constant("brown fox"),
+                        ),
+                        "images": None,
+                    }
+                )["token_ids"],
+                preprocessor(
+                    {"prompts": ["the quick", "brown fox"], "images": None}
+                )["token_ids"],
+            )
 
+        self.assertAllEqual(
+            preprocessor(
+                {
+                    "prompts": [
+                        np.array("THE QUICK"),
+                        np.array("BROWN FOX"),
+                    ],
+                    "images": None,
+                }
+            )["token_ids"],
+            preprocessor(
+                {"prompts": ["the quick", "brown fox"], "images": None}
+            )["token_ids"],
+        )
         assert_enabled_tuple_and_installed_tensors(
             self,
             MetaCLIP2CausalLMPreprocessor,
             self.init_kwargs,
             ["THE QUICK", "BROWN FOX"],
-            np.zeros((2, 32, 32, 3), dtype="float32"),
+            np.arange(2 * 32 * 32 * 3, dtype="float32").reshape(2, 32, 32, 3),
         )
         assert_tf_workflow_routing(
-            MetaCLIP2CausalLMPreprocessor, self.init_kwargs, self.input_data
+            self,
+            MetaCLIP2CausalLMPreprocessor,
+            self.init_kwargs,
+            self.input_data,
         )
 
     def test_start_end_tokens(self):

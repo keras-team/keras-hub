@@ -609,6 +609,14 @@ class CanonicalizePythonInputsTest(TestCase):
         self.assertEqual(ascii_lower_python_strings("ABC\x00DEF"), "abc\x00def")
         self.assertEqual(ascii_lower_python_strings(b"HELLO"), "hello")
         self.assertEqual(ascii_lower_python_strings(np.str_("HELLO")), "hello")
+        self.assertEqual(
+            ascii_lower_python_strings([np.array("A"), np.array(b"B")]),
+            ["a", "b"],
+        )
+        self.assertEqual(
+            ascii_lower_python_strings((np.array("A"), np.array("B"))),
+            ["a", "b"],
+        )
         self.assertEqual(ascii_lower_python_strings(["A", b"B"]), ["a", "b"])
         self.assertEqual(ascii_lower_python_strings(("A", "B")), ["a", "b"])
         self.assertEqual(ascii_lower_python_strings(np.array("HI")), "hi")
@@ -651,6 +659,10 @@ class CanonicalizePythonInputsTest(TestCase):
         self.assertEqual(
             ascii_lower_python_strings(tf.ragged.constant([["A", "B"], ["C"]])),
             [["a", "b"], ["c"]],
+        )
+        self.assertEqual(
+            ascii_lower_python_strings((tf.constant("A"), tf.constant("B"))),
+            ["a", "b"],
         )
 
     def test_token_inputs(self):

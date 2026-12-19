@@ -13,6 +13,8 @@ from keras_hub.src.models.siglip.siglip_image_converter import (
 from keras_hub.src.models.siglip.siglip_tokenizer import SigLIPTokenizer
 from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
 from keras_hub.src.utils.tensor_utils import convert_preprocessing_numeric
+from keras_hub.src.utils.tensor_utils import in_no_convert_scope
+from keras_hub.src.utils.tensor_utils import is_string_dtype
 from keras_hub.src.utils.tensor_utils import prepare_python_text_inputs
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import try_import_tensorflow
@@ -166,6 +168,29 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
         return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
 
     def _call_python(self, x, y=None, sample_weight=None, sequence_length=None):
+        is_custom = (
+            type(self).canonicalize_inputs
+            is not SigLIPPreprocessor.canonicalize_inputs
+        )
+        if (
+            tf is not None
+            and self.canonicalize_text
+            and not in_no_convert_scope()
+        ):
+            if is_custom:
+                return self._call_tf(
+                    x,
+                    y=y,
+                    sample_weight=sample_weight,
+                    sequence_length=sequence_length,
+                )
+            text = x["prompts"]
+            if (
+                keras.ops.is_tensor(text)
+                and tuple(text.shape) == (0,)
+                and not is_string_dtype(text.dtype)
+            ):
+                raise ValueError("Expected string prompts.")
         prompts, use_tf = prepare_python_text_inputs(
             x["prompts"],
             self.tokenizer,
@@ -180,23 +205,23 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
                 sequence_length=sequence_length,
             )
         if self.canonicalize_text:
-            prompts = self._canonicalize_inputs_python(prompts)
-        images = x["images"]
-        if self.image_converter is None:
-            images = convert_preprocessing_numeric(images)
+            prompts = (
+                self.canonicalize_inputs(prompts)
+                if is_custom
+                else self._canonicalize_inputs_python(prompts)
+            )
+        images, y, sample_weight = convert_preprocessing_numeric(
+            (x["images"], y, sample_weight)
+        )
         return self._tokenize_and_pack(
-            prompts,
-            images,
-            convert_preprocessing_numeric(y),
-            convert_preprocessing_numeric(sample_weight),
-            sequence_length,
+            prompts, images, y, sample_weight, sequence_length
         )
 
     @preprocessing_function
     def _call_tf(self, x, y=None, sample_weight=None, sequence_length=None):
         prompts = x["prompts"]
         if self.canonicalize_text:
-            prompts = self._canonicalize_inputs_tf(prompts)
+            prompts = self.canonicalize_inputs(prompts)
         return self._tokenize_and_pack(
             prompts, x["images"], y, sample_weight, sequence_length
         )

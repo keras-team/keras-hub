@@ -143,15 +143,11 @@ class MetaCLIP2CausalLMPreprocessor(CausalLMPreprocessor):
             )
         if self.to_lower:
             prompts = ascii_lower_python_strings(prompts)
-        images = x["images"]
-        if self.image_converter is None:
-            images = convert_preprocessing_numeric(images)
+        images, y, sample_weight = convert_preprocessing_numeric(
+            (x["images"], y, sample_weight)
+        )
         return self._tokenize_and_pack(
-            prompts,
-            images,
-            convert_preprocessing_numeric(y),
-            convert_preprocessing_numeric(sample_weight),
-            sequence_length,
+            prompts, images, y, sample_weight, sequence_length
         )
 
     @preprocessing_function

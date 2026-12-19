@@ -5,6 +5,9 @@ from keras_hub.src.models.clip.clip_image_converter import CLIPImageConverter
 from keras_hub.src.models.clip.clip_preprocessor import CLIPPreprocessor
 from keras_hub.src.models.clip.clip_tokenizer import CLIPTokenizer
 from keras_hub.src.tests.preprocessing_test_utils import (
+    assert_empty_integer_prompts,
+)
+from keras_hub.src.tests.preprocessing_test_utils import (
     assert_enabled_tuple_and_installed_tensors,
 )
 from keras_hub.src.tests.preprocessing_test_utils import (
@@ -157,6 +160,9 @@ class CLIPPreprocessorTest(TestCase):
             if not no_lower.tokenizer._use_tf_workflow():
                 with self.assertRaises(ValueError):
                     no_lower({"prompts": ("a", "b"), "images": None})
+                assert_empty_integer_prompts(
+                    self, preprocessor, [1, 0, 0, 0, 0, 0, 0, 0]
+                )
             else:
                 for flag in (True, False):
                     forced = CLIPPreprocessor(**self.init_kwargs, to_lower=flag)
@@ -164,12 +170,35 @@ class CLIPPreprocessorTest(TestCase):
                         "prompts": np.array([], dtype=np.str_),
                         "images": None,
                     }
+                    empty_out = forced(empty_in, sequence_length=5)
                     self.assertAllEqual(
-                        forced(empty_in, sequence_length=5)["token_ids"],
+                        empty_out["token_ids"],
                         forced._call_tf(empty_in, sequence_length=5)[
                             "token_ids"
                         ],
                     )
+                    self.assertAllEqual(
+                        empty_out["padding_mask"],
+                        forced._call_tf(empty_in, sequence_length=5)[
+                            "padding_mask"
+                        ],
+                    )
+                    bad_out = forced({"prompts": b"A\xffB", "images": None})
+                    self.assertAllEqual(
+                        bad_out["token_ids"], [1, -1, -1, -1, 0, 0, 0, 0]
+                    )
+            self.assertAllEqual(
+                preprocessor(
+                    {
+                        "prompts": (
+                            tf.constant(" airplane"),
+                            tf.constant(" airport"),
+                        ),
+                        "images": None,
+                    }
+                )["token_ids"],
+                [[1, 4, 14, 0, 0, 0, 0, 0], [1, 4, 16, 0, 0, 0, 0, 0]],
+            )
             self.assertAllEqual(
                 no_lower({"prompts": b" airplane", "images": None})[
                     "token_ids"
@@ -189,15 +218,27 @@ class CLIPPreprocessorTest(TestCase):
                 [[1, 4, 14, 0, 0, 0, 0, 0], [1, 4, 16, 0, 0, 0, 0, 0]],
             )
 
+        self.assertAllEqual(
+            preprocessor(
+                {
+                    "prompts": [
+                        np.array(" airplane"),
+                        np.array(" airport"),
+                    ],
+                    "images": None,
+                }
+            )["token_ids"],
+            [[1, 4, 14, 0, 0, 0, 0, 0], [1, 4, 16, 0, 0, 0, 0, 0]],
+        )
         assert_enabled_tuple_and_installed_tensors(
             self,
             CLIPPreprocessor,
             self.init_kwargs,
             [" AIRPLANE", " AIRPORT"],
-            np.zeros((2, 32, 32, 3), dtype="float32"),
+            np.arange(2 * 32 * 32 * 3, dtype="float32").reshape(2, 32, 32, 3),
         )
         assert_tf_workflow_routing(
-            CLIPPreprocessor, self.init_kwargs, self.input_data
+            self, CLIPPreprocessor, self.init_kwargs, self.input_data
         )
 
     @pytest.mark.kaggle_key_required

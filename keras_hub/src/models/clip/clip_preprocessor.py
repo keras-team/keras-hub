@@ -9,6 +9,7 @@ from keras_hub.src.models.clip.clip_tokenizer import CLIPTokenizer
 from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
 from keras_hub.src.utils.tensor_utils import canonicalize_python_string_inputs
 from keras_hub.src.utils.tensor_utils import convert_preprocessing_numeric
+from keras_hub.src.utils.tensor_utils import in_no_convert_scope
 from keras_hub.src.utils.tensor_utils import prepare_python_text_inputs
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import try_import_tensorflow
@@ -138,30 +139,40 @@ class CLIPPreprocessor(CausalLMPreprocessor):
                 sample_weight=sample_weight,
                 sequence_length=sequence_length,
             )
-        if (
-            not self.to_lower
-            and tf is not None
-            and (
-                isinstance(prompts, bytes)
-                or (
-                    isinstance(prompts, list)
-                    and any(isinstance(t, bytes) for t in prompts)
+        try:
+            if (
+                not self.to_lower
+                and tf is not None
+                and (
+                    isinstance(prompts, bytes)
+                    or (
+                        isinstance(prompts, list)
+                        and any(isinstance(t, bytes) for t in prompts)
+                    )
                 )
-            )
-        ):
-            items, batch, _ = canonicalize_python_string_inputs(prompts)
-            prompts = items if batch else items[0]
-        if self.to_lower:
-            prompts = ascii_lower_python_strings(prompts)
-        images = x["images"]
-        if self.image_converter is None:
-            images = convert_preprocessing_numeric(images)
+            ):
+                items, batch, _ = canonicalize_python_string_inputs(prompts)
+                prompts = items if batch else items[0]
+            if self.to_lower:
+                prompts = ascii_lower_python_strings(prompts)
+        except UnicodeDecodeError:
+            if (
+                tf is not None
+                and not in_no_convert_scope()
+                and self.tokenizer._use_tf_workflow()
+            ):
+                return self._call_tf(
+                    x,
+                    y=y,
+                    sample_weight=sample_weight,
+                    sequence_length=sequence_length,
+                )
+            raise
+        images, y, sample_weight = convert_preprocessing_numeric(
+            (x["images"], y, sample_weight)
+        )
         return self._tokenize_and_pack(
-            prompts,
-            images,
-            convert_preprocessing_numeric(y),
-            convert_preprocessing_numeric(sample_weight),
-            sequence_length,
+            prompts, images, y, sample_weight, sequence_length
         )
 
     @preprocessing_function

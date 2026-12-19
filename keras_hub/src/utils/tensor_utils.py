@@ -591,6 +591,20 @@ _ASCII_LOWER_TABLE = str.maketrans(
 
 def ascii_lower_python_strings(inputs, transform=None):
     """Apply ASCII-only lowercasing (matching `tf.strings.lower`)."""
+    if isinstance(inputs, (list, tuple)) and inputs:
+        if (
+            tf is not None
+            and isinstance(inputs, tuple)
+            and all(
+                isinstance(x, tf.Tensor) and x.shape.rank == 0 for x in inputs
+            )
+        ):
+            inputs = tf.convert_to_tensor(inputs)
+        elif all(
+            isinstance(x, np.ndarray) and x.ndim == 0 and x.dtype.kind in "SU"
+            for x in inputs
+        ):
+            inputs = [x.item() for x in inputs]
     flat, batched, outer_shape = canonicalize_python_string_inputs(inputs)
     if transform is None:
         result = [s.translate(_ASCII_LOWER_TABLE) for s in flat]
@@ -622,6 +636,15 @@ def prepare_python_text_inputs(
     if tf is None or in_no_convert_scope():
         return prompts, False
     is_empty_seq = isinstance(prompts, (list, tuple)) and not prompts
+    is_empty_numeric = (
+        isinstance(prompts, np.ndarray)
+        and prompts.shape == (0,)
+        and prompts.dtype.kind not in "SUO"
+    ) or (
+        isinstance(prompts, tf.Tensor)
+        and prompts.shape == (0,)
+        and prompts.dtype != tf.string
+    )
     is_empty = is_empty_seq or getattr(prompts, "shape", None) == (0,)
     if is_empty and tokenizer._use_tf_workflow():
         return prompts, True
@@ -632,8 +655,8 @@ def prepare_python_text_inputs(
         and not tokenizer._use_tf_workflow()
     ):
         raise ValueError("Expected a scalar string or a list of strings.")
-    if is_empty_seq:
-        if isinstance(prompts, list):
+    if is_empty_seq or is_empty_numeric:
+        if not isinstance(prompts, tuple):
             prompts = convert_preprocessing_numeric(prompts)
         if normalize and (isinstance(prompts, tf.Tensor) or reject_empty):
             raise ValueError("Expected string prompts.")

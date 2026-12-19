@@ -3,6 +3,7 @@ import string
 
 import numpy as np
 import pytest
+from keras import ops
 
 from keras_hub.src.models.siglip.siglip_image_converter import (
     SigLIPImageConverter,
@@ -106,7 +107,7 @@ class SigLIPPreprocessorTest(TestCase):
             SigLIPPreprocessor,
             self.init_kwargs,
             ["THE QUICK!", "BROWN FOX!"],
-            np.zeros((2, 32, 32, 3), dtype="float32"),
+            np.arange(2 * 32 * 32 * 3, dtype="float32").reshape(2, 32, 32, 3),
         )
 
         if tf is None:
@@ -119,10 +120,53 @@ class SigLIPPreprocessorTest(TestCase):
             no_conv = SigLIPPreprocessor(
                 **dict(self.init_kwargs, image_converter=None)
             )
-            with self.assertRaises(ValueError):
-                no_conv({"prompts": [], "images": None})
+            for empty in (
+                [],
+                np.array([], dtype="int32"),
+                tf.constant([], dtype=tf.int32),
+                ops.zeros((0,), "int32"),
+            ):
+                with self.assertRaises(ValueError):
+                    no_conv({"prompts": empty, "images": None})
             with self.assertRaises(ValueError):
                 no_canon({"prompts": ("a", "b"), "images": raw["images"]})
+            expected_ids = no_conv({"prompts": "the quick", "images": None})[
+                "token_ids"
+            ]
+
+            class CustomSigLIP(SigLIPPreprocessor):
+                def canonicalize_inputs(self, inputs):
+                    return tf.constant("the quick")
+
+            class RankSigLIP(SigLIPPreprocessor):
+                def canonicalize_inputs(self, inputs):
+                    return inputs[0] if inputs.shape.rank else inputs
+
+            custom = CustomSigLIP(
+                **dict(self.init_kwargs, image_converter=None)
+            )
+            self.assertAllEqual(
+                custom({"prompts": "A", "images": None})["token_ids"],
+                expected_ids,
+            )
+            traced_custom = tf.function(
+                lambda s: custom({"prompts": s, "images": None})["token_ids"]
+            )
+            self.assertAllEqual(traced_custom(tf.constant("A")), expected_ids)
+            rank_custom = RankSigLIP(
+                **dict(self.init_kwargs, image_converter=None)
+            )
+            rank_ids = [3, 2, 2, 2, 2, 2, 2, 2]
+            self.assertAllEqual(
+                rank_custom({"prompts": ["A"], "images": None})["token_ids"],
+                rank_ids,
+            )
+            traced_rank = tf.function(
+                lambda s: rank_custom({"prompts": s, "images": None})[
+                    "token_ids"
+                ]
+            )
+            self.assertAllEqual(traced_rank(tf.constant(["A"])), rank_ids)
             direct = preprocessor.canonicalize_inputs(raw_prompts)
             self.assertIsInstance(direct, tf.Tensor)
             self.assertEqual(direct.dtype, tf.string)
@@ -134,7 +178,7 @@ class SigLIPPreprocessorTest(TestCase):
             with self.assertRaises(ValueError):
                 preprocessor.canonicalize_inputs([["a", "b"], ["c"]])
             assert_tf_workflow_routing(
-                SigLIPPreprocessor, self.init_kwargs, self.input_data
+                self, SigLIPPreprocessor, self.init_kwargs, self.input_data
             )
 
     @pytest.mark.kaggle_key_required
