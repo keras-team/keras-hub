@@ -1,4 +1,4 @@
-"""Randomness helpers for TensorFlow-free preprocessing layers.
+"""Helpers for random preprocessing layers with optional TensorFlow support.
 
 Grain runs preprocessing inside worker processes and pickles the layer into
 each of them. Any random state stored on the layer is therefore *copied*, not
@@ -103,3 +103,28 @@ def record_rng(seed, tokens):
     return np.random.default_rng(
         [operator.index(seed) & _SEED_MASK, stable_hash(tokens)]
     )
+
+
+def use_tf_for_augmentation(use_tf_workflow, tf_available, skip_fn, rng):
+    """Keep `skip_fn` on the TensorFlow path when TensorFlow is available."""
+    use_tf = use_tf_workflow or (tf_available and skip_fn is not None)
+    if use_tf and rng is not None:
+        raise ValueError(
+            "`rng` is only supported on the pure python code path, "
+            "but this layer is running on the TensorFlow code path. "
+            "This happens when `skip_fn` is set or when the layer is "
+            "called inside a `tf.function` such as `tf.data.Dataset."
+            "map`. Use `skip_py_fn` instead of `skip_fn`, and Grain "
+            "instead of `tf.data`, to pass an `rng`."
+        )
+    return use_tf
+
+
+def get_augmentation_candidates(tokens, skip_set, skip_fn, skip_py_fn):
+    """Return indices eligible for deletion or swapping on the Python path."""
+    if skip_set is not None:
+        return [i for i, token in enumerate(tokens) if token not in skip_set]
+    predicate = skip_fn if skip_fn is not None else skip_py_fn
+    if predicate is not None:
+        return [i for i, token in enumerate(tokens) if not predicate(token)]
+    return list(range(len(tokens)))

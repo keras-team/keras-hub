@@ -4,8 +4,9 @@ from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.layers.preprocessing.preprocessing_layer import (
     PreprocessingLayer,
 )
+from keras_hub.src.utils.random_utils import get_augmentation_candidates
 from keras_hub.src.utils.random_utils import record_rng
-from keras_hub.src.utils.tensor_utils import assert_tf_installed
+from keras_hub.src.utils.random_utils import use_tf_for_augmentation
 from keras_hub.src.utils.tensor_utils import canonicalize_python_inputs
 from keras_hub.src.utils.tensor_utils import convert_to_ragged_batch
 from keras_hub.src.utils.tensor_utils import is_int_dtype
@@ -44,19 +45,15 @@ class RandomSwap(PreprocessingLayer):
             with another random token.
         max_swaps: The maximum number of swaps to be performed.
         skip_list: A list of token values that should not be considered
-            candidates for deletion.
-        skip_fn: A function that takes as input a scalar tensor token and
-            returns as output a scalar tensor True/False value. A value of
-            True indicates that the token should not be considered a
-            candidate for deletion. This function must be tracable--it
-            should consist of tensorflow operations. Setting this forces the
-            layer onto the TensorFlow code path, which cannot run in a Grain
-            worker; prefer `skip_py_fn`.
-        skip_py_fn: A function that takes as input a python token value and
-            returns as output `True` or `False`. A value of True
-            indicates that should not be considered a candidate for deletion.
-            Unlike the `skip_fn` argument, this argument need not be
-            tracable--it can be any python function.
+            candidates for swapping.
+        skip_fn: A function returning `True` for tokens to leave in place.
+            With TensorFlow installed, this selects the TensorFlow path and
+            must be a traceable function mapping a scalar tensor to a scalar
+            boolean tensor. Without TensorFlow, it receives the same token
+            values as `skip_py_fn` and must return a boolean.
+        skip_py_fn: A Python function returning `True` for tokens to leave in
+            place. Use this instead of `skip_fn` to receive Python values even
+            when TensorFlow is installed, for example in Grain or with `rng`.
         seed: A seed for the random number generator.
 
     Call arguments:
@@ -96,16 +93,9 @@ class RandomSwap(PreprocessingLayer):
     ['I Hey like', 'Keras Tensorflow and']
 
     Usage with skip_fn.
-    >>> def skip_fn(word):
-    ...     return tf.strings.regex_full_match(word, r"[I, a].*")
-    >>> keras.utils.set_random_seed(1337)
-    >>> x = ["Hey I like", "Keras and Tensorflow"]
-    >>> x = list(map(lambda x: x.split(), x))
-    >>> augmenter = keras_hub.layers.RandomSwap(rate=0.9, max_swaps=3,
-    ...     skip_fn=skip_fn, seed=11)
-    >>> y = augmenter(x)
-    >>> list(map(lambda y: " ".join(y), y))
-    ['like I Hey', 'Keras and Tensorflow']
+    >>> augmenter = keras_hub.layers.RandomSwap(
+    ...     rate=0.9, skip_fn=lambda word: word == "I", seed=11)
+    >>> assert augmenter(["Hey", "I", "like"])[1] == "I"
 
     Usage with skip_py_fn.
     >>> def skip_py_fn(word):
@@ -176,11 +166,6 @@ class RandomSwap(PreprocessingLayer):
                 "Exactly one of skip_list, skip_fn, skip_py_fn must be "
                 "provided."
             )
-        if self.skip_fn is not None:
-            # `skip_fn` consists of TensorFlow ops, so the layer can only run
-            # on the TensorFlow path. Check up front rather than failing
-            # cryptically on first call.
-            assert_tf_installed(f"{self.__class__.__name__} with `skip_fn`")
 
         self._skip_set = (
             {
@@ -291,14 +276,6 @@ class RandomSwap(PreprocessingLayer):
             swapped = tf.squeeze(swapped, axis=0)
         return swapped
 
-    def _skip_mask_python(self, tokens):
-        """Return a bool per token, `True` if it cannot be swapped."""
-        if self._skip_set is not None:
-            return [token in self._skip_set for token in tokens]
-        if self.skip_py_fn is not None:
-            return [bool(self.skip_py_fn(token)) for token in tokens]
-        return [False] * len(tokens)
-
     def _call_python(self, inputs, rng=None):
         inputs, batched = canonicalize_python_inputs(inputs)
 
@@ -310,11 +287,9 @@ class RandomSwap(PreprocessingLayer):
                 for token in row
             ]
             row_rng = rng if rng is not None else record_rng(self.seed, row)
-            candidates = [
-                index
-                for index, skip in enumerate(self._skip_mask_python(row))
-                if not skip
-            ]
+            candidates = get_augmentation_candidates(
+                row, self._skip_set, self.skip_fn, self.skip_py_fn
+            )
             num_to_select = int(row_rng.binomial(len(candidates), self.rate))
             if self.max_swaps is not None:
                 num_to_select = min(num_to_select, self.max_swaps)
@@ -336,19 +311,9 @@ class RandomSwap(PreprocessingLayer):
         return outputs
 
     def call(self, inputs, rng=None):
-        # `skip_fn` is documented to consist of TensorFlow ops, so a layer
-        # configured with it can only run on the TensorFlow path.
-        use_tf = self._use_tf_workflow() or self.skip_fn is not None
-        if use_tf:
-            if rng is not None:
-                raise ValueError(
-                    "`rng` is only supported on the pure python code path, "
-                    "but this layer is running on the TensorFlow code path. "
-                    "This happens when `skip_fn` is set or when the layer is "
-                    "called inside a `tf.function` such as `tf.data.Dataset."
-                    "map`. Use `skip_py_fn` instead of `skip_fn`, and Grain "
-                    "instead of `tf.data`, to pass an `rng`."
-                )
+        if use_tf_for_augmentation(
+            self._use_tf_workflow(), tf is not None, self.skip_fn, rng
+        ):
             return self._call_tf(inputs)
         return self._call_python(inputs, rng=rng)
 

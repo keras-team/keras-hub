@@ -1,5 +1,4 @@
 import sys
-from unittest import mock
 
 import grain
 import keras
@@ -9,7 +8,6 @@ from absl import flags
 
 from keras_hub.src.layers.preprocessing.random_deletion import RandomDeletion
 from keras_hub.src.tests.test_case import TestCase
-from keras_hub.src.utils import tensor_utils
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -258,12 +256,38 @@ class RandomDeletionTest(TestCase):
                 self.assertGreaterEqual(len(out_row), len(row) - 1)
                 self.assertEqual(out_row, [t for t in row if t in out_row])
 
-    def test_skip_fn_requires_tensorflow(self):
-        # `skip_fn` forces the TensorFlow path, so the layer asserts at
-        # construction rather than failing cryptically on first call.
+    def test_skip_fn_deletion(self):
         def skip_fn(word):
-            return tf.equal(word, "like")
+            if tf is None:
+                self.assertIsInstance(word, str)
+                return word.startswith(("like", "Tensorflow"))
+            self.assertIsInstance(word, tf.Tensor)
+            self.assertEqual(word.shape.rank, 0)
+            return (word == "like") | (word == "Tensorflow")
 
-        with mock.patch.object(tensor_utils, "tf", None):
-            with self.assertRaisesRegex(ImportError, "requires `tensorflow`"):
-                RandomDeletion(rate=0.5, max_deletions=1, skip_fn=skip_fn)
+        inputs = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
+        kwargs = dict(rate=1.0, max_deletions=2, seed=42)
+        augmenter = RandomDeletion(skip_fn=skip_fn, **kwargs)
+        expected = [["like"], ["Tensorflow"]]
+        self.assertEqual(augmenter(inputs), expected)
+        if tf is None:
+            control = RandomDeletion(skip_py_fn=skip_fn, **kwargs)
+            self.assertEqual(augmenter(inputs), control(inputs))
+            self.assertEqual(augmenter(["Hey", b"like"]), ["like"])
+            dataset = grain.MapDataset.source(inputs).map(augmenter)
+            self.assertEqual(list(dataset), expected)
+
+            rows = [
+                "I like to use Keras for deep learning".split(),
+                "Tensorflow is a useful backend".split(),
+            ]
+            partial = RandomDeletion(rate=0.5, seed=42, skip_fn=skip_fn)
+            reference = RandomDeletion(rate=0.5, seed=42, skip_py_fn=skip_fn)
+            supplied = np.random.default_rng(19)
+            replay = np.random.default_rng(19)
+            output = partial(rows, rng=supplied)
+            self.assertEqual(output, reference(rows, rng=replay))
+            self.assertEqual(supplied.random(), replay.random())
+            self.assertIn("like", output[0])
+            self.assertIn("Tensorflow", output[1])
+            self.assertLess(sum(map(len, output)), sum(map(len, rows)))

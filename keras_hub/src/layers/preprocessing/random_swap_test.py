@@ -1,5 +1,4 @@
 import sys
-from unittest import mock
 
 import grain
 import keras
@@ -9,7 +8,6 @@ from absl import flags
 
 from keras_hub.src.layers.preprocessing.random_swap import RandomSwap
 from keras_hub.src.tests.test_case import TestCase
-from keras_hub.src.utils import tensor_utils
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -274,12 +272,34 @@ class RandomSwapTest(TestCase):
                 # must permute each row without adding or losing tokens.
                 self.assertEqual(sorted(out_row), sorted(row))
 
-    def test_skip_fn_requires_tensorflow(self):
-        # `skip_fn` forces the TensorFlow path, so the layer asserts at
-        # construction rather than failing cryptically on first call.
-        def skip_fn(word):
-            return tf.equal(word, "like")
+    def test_skip_fn_swap(self):
+        def protect(token):
+            if tf is not None:
+                self.assertEqual(token.dtype, tf.string)
+                self.assertEqual(token.shape.rank, 0)
+                return (token == "like") | (token == "Tensorflow")
+            return token in ("like", "Tensorflow", 0)
 
-        with mock.patch.object(tensor_utils, "tf", None):
-            with self.assertRaisesRegex(ImportError, "requires `tensorflow`"):
-                RandomSwap(rate=0.5, max_swaps=1, skip_fn=skip_fn)
+        rows = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
+        kwargs = dict(rate=0.9, max_swaps=3, seed=11 if tf is not None else 3)
+        augmenter = RandomSwap(skip_fn=protect, **kwargs)
+        output = augmenter(rows)
+        self.assertEqual(output[0], ["I", "Hey", "like"])
+        if tf is not None:
+            self.assertEqual(output[1], rows[1])
+            return
+
+        control = RandomSwap(skip_py_fn=protect, **kwargs)
+        self.assertEqual(output[1], ["and", "Keras", "Tensorflow"])
+        self.assertEqual(output, control(rows))
+
+        ids = [[1, 0, 2, 3], [0, 4], [0]]
+        rng = np.random.default_rng(19)
+        reference_rng = np.random.default_rng(19)
+        swapped = augmenter(ids, rng=rng)
+        self.assertNotEqual(
+            rng.bit_generator.state, reference_rng.bit_generator.state
+        )
+        self.assertEqual(swapped, control(ids, rng=reference_rng))
+        self.assertEqual(swapped[0][1], 0)
+        self.assertEqual(rng.random(), reference_rng.random())
