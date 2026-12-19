@@ -1,3 +1,6 @@
+import re
+import string
+
 import keras
 
 from keras_hub.src.api_export import keras_hub_export
@@ -8,13 +11,17 @@ from keras_hub.src.models.siglip.siglip_image_converter import (
     SigLIPImageConverter,
 )
 from keras_hub.src.models.siglip.siglip_tokenizer import SigLIPTokenizer
-from keras_hub.src.utils.tensor_utils import assert_tf_installed
+from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
+from keras_hub.src.utils.tensor_utils import convert_preprocessing_numeric
+from keras_hub.src.utils.tensor_utils import prepare_python_text_inputs
 from keras_hub.src.utils.tensor_utils import preprocessing_function
+from keras_hub.src.utils.tensor_utils import try_import_tensorflow
 
-try:
-    import tensorflow as tf
-except ImportError:
-    tf = None
+tf = try_import_tensorflow()
+
+_PUNCTUATION_TABLE = str.maketrans("", "", string.punctuation)
+_RE2_WHITESPACE_RE = re.compile(r"[ \t\n\f\r]+")
+_TF_STRIP_CHARS = " \t\n\x0b\x0c\r"
 
 
 @keras_hub_export("keras_hub.models.SigLIPPreprocessor")
@@ -106,8 +113,15 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
         )
         self.built = True
 
-    def canonicalize_inputs(self, inputs):
-        assert_tf_installed("SigLIPPreprocessor with canonicalize_text=True")
+    def _canonicalize_inputs_python(self, inputs):
+        return ascii_lower_python_strings(
+            inputs,
+            transform=lambda s: _RE2_WHITESPACE_RE.sub(
+                " ", s.translate(_PUNCTUATION_TABLE)
+            ).strip(_TF_STRIP_CHARS),
+        )
+
+    def _canonicalize_inputs_tf(self, inputs):
         # Ref: https://github.com/google-research/big_vision/blob/main/big_vision/evaluators/proj/image_text/prompt_engineering.py
         inputs = tf.convert_to_tensor(inputs)
         # Do lower case.
@@ -125,18 +139,15 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
         inputs = tf.strings.strip(inputs)
         return inputs
 
-    @preprocessing_function
-    def call(
-        self,
-        x,
-        y=None,
-        sample_weight=None,
-        sequence_length=None,
+    def canonicalize_inputs(self, inputs):
+        if tf is not None:
+            return self._canonicalize_inputs_tf(inputs)
+        return self._canonicalize_inputs_python(inputs)
+
+    def _tokenize_and_pack(
+        self, prompts, images, y, sample_weight, sequence_length
     ):
         sequence_length = sequence_length or self.sequence_length
-        images, prompts = x["images"], x["prompts"]
-        if self.canonicalize_text:
-            prompts = self.canonicalize_inputs(prompts)
         prompts = self.tokenizer(prompts)
         if self.image_converter:
             images = self.image_converter(images)
@@ -153,6 +164,42 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
             "images": images,
         }
         return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
+
+    def _call_python(self, x, y=None, sample_weight=None, sequence_length=None):
+        prompts, use_tf = prepare_python_text_inputs(
+            x["prompts"],
+            self.tokenizer,
+            self.canonicalize_text,
+            reject_empty=True,
+        )
+        if use_tf:
+            return self._call_tf(
+                x,
+                y=y,
+                sample_weight=sample_weight,
+                sequence_length=sequence_length,
+            )
+        if self.canonicalize_text:
+            prompts = self._canonicalize_inputs_python(prompts)
+        images = x["images"]
+        if self.image_converter is None:
+            images = convert_preprocessing_numeric(images)
+        return self._tokenize_and_pack(
+            prompts,
+            images,
+            convert_preprocessing_numeric(y),
+            convert_preprocessing_numeric(sample_weight),
+            sequence_length,
+        )
+
+    @preprocessing_function
+    def _call_tf(self, x, y=None, sample_weight=None, sequence_length=None):
+        prompts = x["prompts"]
+        if self.canonicalize_text:
+            prompts = self._canonicalize_inputs_tf(prompts)
+        return self._tokenize_and_pack(
+            prompts, x["images"], y, sample_weight, sequence_length
+        )
 
     def get_config(self):
         config = super().get_config()
