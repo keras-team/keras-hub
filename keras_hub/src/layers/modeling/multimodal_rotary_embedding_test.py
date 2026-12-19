@@ -7,9 +7,14 @@ from keras_hub.src.layers.modeling.multimodal_rotary_embedding import (
 )
 from keras_hub.src.layers.modeling.rotary_embedding import RotaryEmbedding
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.keras_utils import running_on_gpu
 
 HEAD_DIM = 16
 SECTION = (4, 2, 2)
+
+
+def _atol():
+    return 5e-3 if running_on_gpu() else 1e-5
 
 
 class MultimodalRotaryEmbeddingTest(TestCase):
@@ -108,6 +113,36 @@ class MultimodalRotaryEmbeddingTest(TestCase):
         emb = np.concatenate([freqs, freqs], axis=-1)
         self.assertAllClose(cos[:, :, 0], np.cos(emb))
         self.assertAllClose(sin[:, :, 0], np.sin(emb))
+
+    def test_contiguous_channels(self):
+        for section in ((2, 3, 3), (16, 24, 24)):
+            with self.assertRaisesRegex(ValueError, "interleaved"):
+                MultimodalRotaryEmbedding(section)
+            layer = MultimodalRotaryEmbedding(section, interleaved=False)
+            self.assertEqual(layer.mrope_section, section)
+
+        layer = MultimodalRotaryEmbedding(
+            (2, 3, 3), max_wavelength=1, interleaved=False
+        )
+        restored = MultimodalRotaryEmbedding.from_config(layer.get_config())
+        self.assertEqual(restored.get_config(), layer.get_config())
+        positions = np.array([[[0], [1], [2]]], dtype="int32")
+        angles = [0, 0, 1, 1, 1, 2, 2, 2] * 2
+        cos, sin = restored.compute_embeddings(positions)
+        self.assertAllClose(cos[0, 0, 0], np.cos(angles), atol=_atol())
+        self.assertAllClose(sin[0, 0, 0], np.sin(angles), atol=_atol())
+
+    def test_legacy_config_keeps_interleaved_channels(self):
+        layer = MultimodalRotaryEmbedding((4, 2, 2), max_wavelength=1)
+        config = layer.get_config()
+        config.pop("interleaved")
+        restored = MultimodalRotaryEmbedding.from_config(config)
+        positions = np.array([[[0], [1], [2]]], dtype="int32")
+        angles = [0, 1, 2, 0, 1, 2, 0, 0] * 2
+        for rotary in (layer, restored):
+            cos, sin = rotary.compute_embeddings(positions)
+            self.assertAllClose(cos[0, 0, 0], np.cos(angles), atol=_atol())
+            self.assertAllClose(sin[0, 0, 0], np.sin(angles), atol=_atol())
 
     def test_precomputed_tables_match(self):
         layer = MultimodalRotaryEmbedding(SECTION)

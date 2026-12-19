@@ -60,6 +60,9 @@ class Qwen3VLVisionAttention(keras.layers.Layer):
         rotated = ops.concatenate([-x[..., half:], x[..., :half]], axis=-1)
         return ops.cast(x * cos + rotated * sin, dtype)
 
+    def _normalize_qk(self, q, k):
+        return q, k
+
     def call(self, x, cos, sin, frame_id, frame_mask=None):
         """Run attention.
 
@@ -79,6 +82,7 @@ class Qwen3VLVisionAttention(keras.layers.Layer):
             self.qkv(x), (shape[0], shape[1], 3, self.num_heads, self.head_dim)
         )
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+        q, k = self._normalize_qk(q, k)
         q = self._apply_rotary(q, cos, sin)
         k = self._apply_rotary(k, cos, sin)
         # The frame mask is `(chunk, seq)` rather than `(seq, seq)`: queries
@@ -201,18 +205,28 @@ class Qwen3VLVisionBlock(keras.layers.Layer):
         self.num_heads = num_heads
         self.intermediate_size = intermediate_size
         self.layer_norm_epsilon = layer_norm_epsilon
-        self.norm1 = keras.layers.LayerNormalization(
-            epsilon=layer_norm_epsilon, dtype=self.dtype_policy, name="norm1"
+        self.norm1 = self._make_layer_norm("norm1")
+        self.norm2 = self._make_layer_norm("norm2")
+        self.attn = self._make_self_attention()
+        self.mlp = self._make_mlp()
+
+    def _make_layer_norm(self, name):
+        return keras.layers.LayerNormalization(
+            epsilon=self.layer_norm_epsilon, dtype=self.dtype_policy, name=name
         )
-        self.norm2 = keras.layers.LayerNormalization(
-            epsilon=layer_norm_epsilon, dtype=self.dtype_policy, name="norm2"
+
+    def _make_self_attention(self):
+        return Qwen3VLVisionAttention(
+            self.hidden_size,
+            self.num_heads,
+            dtype=self.dtype_policy,
+            name="attn",
         )
-        self.attn = Qwen3VLVisionAttention(
-            hidden_size, num_heads, dtype=self.dtype_policy, name="attn"
-        )
-        self.mlp = Qwen3_5VisionMLP(
-            hidden_size,
-            intermediate_size,
+
+    def _make_mlp(self):
+        return Qwen3_5VisionMLP(
+            self.hidden_size,
+            self.intermediate_size,
             dtype=self.dtype_policy,
             name="mlp",
         )

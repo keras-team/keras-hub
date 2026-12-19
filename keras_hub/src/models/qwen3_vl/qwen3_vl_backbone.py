@@ -130,7 +130,7 @@ class Qwen3VLBackbone(Backbone):
             name="token_embedding",
         )
         # Builds the rotary tables once per call, shared by every layer.
-        self.rotary_embedding = MultimodalRotaryEmbedding(
+        self.rotary_embedding = self._make_rotary_embedding(
             mrope_section=mrope_section,
             max_wavelength=rope_max_wavelength,
             dtype=dtype,
@@ -138,7 +138,7 @@ class Qwen3VLBackbone(Backbone):
         )
         self.transformer_layers = []
         for i in range(num_layers):
-            layer = Qwen3VLTransformerDecoder(
+            layer = self._make_decoder_layer(
                 intermediate_dim=intermediate_dim,
                 head_dim=head_dim,
                 num_query_heads=num_query_heads,
@@ -166,11 +166,6 @@ class Qwen3VLBackbone(Backbone):
                 hidden_dim=hidden_dim,
                 dtype=dtype,
                 name="interleave_embeddings",
-            )
-            self.deepstack_inject = Qwen3VLDeepStackInject(
-                hidden_dim=hidden_dim,
-                dtype=dtype,
-                name="deepstack_inject",
             )
 
         # === Functional Model ===
@@ -221,6 +216,12 @@ class Qwen3VLBackbone(Backbone):
                     "image_grid_thw": image_grid_thw_input,
                 }
             )
+            if deepstack_features:
+                self.deepstack_inject = Qwen3VLDeepStackInject(
+                    hidden_dim=hidden_dim,
+                    dtype=dtype,
+                    name="deepstack_inject",
+                )
             x = self.interleave_embeddings(
                 image_embeddings=image_embeddings,
                 text_embeddings=x,
@@ -266,6 +267,14 @@ class Qwen3VLBackbone(Backbone):
         self.tie_word_embeddings = tie_word_embeddings
         self.mrope_section = mrope_section
         self.text_only_model = text_only_model
+
+    def _make_rotary_embedding(self, **kwargs):
+        """Create the rotary embedding layer."""
+        return MultimodalRotaryEmbedding(**kwargs)
+
+    def _make_decoder_layer(self, **kwargs):
+        """Create one transformer decoder layer."""
+        return Qwen3VLTransformerDecoder(**kwargs)
 
     def __call__(self, inputs, *args, **kwargs):
         return super().__call__(self._fill_inputs(inputs), *args, **kwargs)
