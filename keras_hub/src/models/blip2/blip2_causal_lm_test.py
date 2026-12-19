@@ -1,8 +1,5 @@
-from unittest.mock import patch
-
 import numpy as np
 import pytest
-from keras import ops
 
 from keras_hub.src.models.blip2.blip2_backbone import BLIP2Backbone
 from keras_hub.src.models.blip2.blip2_causal_lm import BLIP2CausalLM
@@ -143,31 +140,23 @@ class BLIP2CausalLMTest(TestCase):
         )
 
     def test_generate_compilation(self):
+        self.run_generate_compilation_test(
+            cls=BLIP2CausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt=self.input_data,
+        )
+
+    def test_generate_with_top_k(self):
         causal_lm = BLIP2CausalLM(**self.init_kwargs)
-        # Check generate with default compile
-        causal_lm.generate(self.input_data)
-        # Check generate with custom sampler
         causal_lm.compile(sampler="top_k")
         causal_lm.generate(self.input_data)
 
     def test_early_stopping(self):
-        causal_lm = BLIP2CausalLM(**self.init_kwargs)
-
-        call_with_cache = causal_lm.call_with_cache
-
-        def wrapper(*args, **kwargs):
-            """Modify output logits to always favor end_token_id"""
-            logits, hidden_states, cache = call_with_cache(*args, **kwargs)
-            index = self.preprocessor.tokenizer.end_token_id
-            update = ops.ones_like(logits)[:, :, index] * 1.0e9
-            update = ops.expand_dims(update, axis=-1)
-            logits = ops.slice_update(logits, (0, 0, index), update)
-            return logits, hidden_states, cache
-
-        with patch.object(causal_lm, "call_with_cache", wraps=wrapper):
-            prompt = {"text": ["t", "t"], "images": self.input_data["images"]}
-            output = causal_lm.generate(prompt)
-            self.assertEqual(["t", "t"], output)
+        self.run_early_stopping_test(
+            cls=BLIP2CausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt={"text": ["t", "t"], "images": self.input_data["images"]},
+        )
 
     def test_text_early_stopping(self):
         self.run_early_stopping_test(
