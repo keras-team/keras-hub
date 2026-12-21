@@ -1,25 +1,19 @@
 import os
 import string
+from unittest import mock
 
 import numpy as np
 import pytest
-from keras import ops
 
 from keras_hub.src.models.siglip.siglip_image_converter import (
     SigLIPImageConverter,
 )
 from keras_hub.src.models.siglip.siglip_preprocessor import SigLIPPreprocessor
 from keras_hub.src.models.siglip.siglip_tokenizer import SigLIPTokenizer
-from keras_hub.src.tests.preprocessing_test_utils import (
-    assert_enabled_tuple_and_installed_tensors,
-)
-from keras_hub.src.tests.preprocessing_test_utils import (
-    assert_tf_workflow_routing,
-)
-from keras_hub.src.tests.preprocessing_test_utils import (
-    capture_tokenizer_prompts,
-)
+from keras_hub.src.tests import image_text_preprocessor_test_utils
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils import tensor_utils
+from keras_hub.src.utils.tensor_utils import no_convert_scope
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -60,6 +54,7 @@ class SigLIPPreprocessorTest(TestCase):
         )
 
     def test_canonicalize_text(self):
+        layer = SigLIPPreprocessor(tokenizer=self.tokenizer, sequence_length=8)
         # Do upper case and add punctuations in the inputs.
         # The outputs must be identical to the inputs without them.
         input_data = self.input_data.copy()
@@ -77,7 +72,20 @@ class SigLIPPreprocessorTest(TestCase):
             },
         )
 
-        preprocessor = SigLIPPreprocessor(**self.init_kwargs)
+        self.assert_custom_canonicalization()
+        no_canon = SigLIPPreprocessor(
+            tokenizer=self.tokenizer, sequence_length=8, canonicalize_text=False
+        )
+        image_text_preprocessor_test_utils.assert_prompt_and_numeric_inputs(
+            self,
+            SigLIPPreprocessor,
+            self.init_kwargs,
+            ["THE QUICK!", "BROWN FOX!"],
+            disabled=no_canon,
+        )
+        self.assert_canonicalize_inputs(layer, no_canon)
+
+    def assert_canonicalize_inputs(self, preprocessor, no_canon):
         raw_prompts = [
             "  A    B\t\n\f\rC  ",
             "\x0bA\x0b\x0bB\x0b",
@@ -93,22 +101,15 @@ class SigLIPPreprocessorTest(TestCase):
             "cafÉ",
         ]
         raw = {"prompts": raw_prompts, "images": self.input_data["images"]}
-        seen, _ = capture_tokenizer_prompts(self, preprocessor, [raw])
+        seen, _ = image_text_preprocessor_test_utils.capture_tokenizer_prompts(
+            self, preprocessor, [raw]
+        )
         self.assertEqual(seen, [expected])
 
-        no_canon = SigLIPPreprocessor(
-            **self.init_kwargs, canonicalize_text=False
+        seen, _ = image_text_preprocessor_test_utils.capture_tokenizer_prompts(
+            self, no_canon, [raw]
         )
-        seen, _ = capture_tokenizer_prompts(self, no_canon, [raw])
         self.assertEqual(seen, [raw_prompts])
-
-        assert_enabled_tuple_and_installed_tensors(
-            self,
-            SigLIPPreprocessor,
-            self.init_kwargs,
-            ["THE QUICK!", "BROWN FOX!"],
-            np.arange(2 * 32 * 32 * 3, dtype="float32").reshape(2, 32, 32, 3),
-        )
 
         if tf is None:
             self.assertEqual(
@@ -117,56 +118,6 @@ class SigLIPPreprocessorTest(TestCase):
             self.assertEqual(preprocessor.canonicalize_inputs("CAFÉ!"), "cafÉ")
             self.assertEqual(preprocessor.canonicalize_inputs([]), [])
         else:
-            no_conv = SigLIPPreprocessor(
-                **dict(self.init_kwargs, image_converter=None)
-            )
-            for empty in (
-                [],
-                np.array([], dtype="int32"),
-                tf.constant([], dtype=tf.int32),
-                ops.zeros((0,), "int32"),
-            ):
-                with self.assertRaises(ValueError):
-                    no_conv({"prompts": empty, "images": None})
-            with self.assertRaises(ValueError):
-                no_canon({"prompts": ("a", "b"), "images": raw["images"]})
-            expected_ids = no_conv({"prompts": "the quick", "images": None})[
-                "token_ids"
-            ]
-
-            class CustomSigLIP(SigLIPPreprocessor):
-                def canonicalize_inputs(self, inputs):
-                    return tf.constant("the quick")
-
-            class RankSigLIP(SigLIPPreprocessor):
-                def canonicalize_inputs(self, inputs):
-                    return inputs[0] if inputs.shape.rank else inputs
-
-            custom = CustomSigLIP(
-                **dict(self.init_kwargs, image_converter=None)
-            )
-            self.assertAllEqual(
-                custom({"prompts": "A", "images": None})["token_ids"],
-                expected_ids,
-            )
-            traced_custom = tf.function(
-                lambda s: custom({"prompts": s, "images": None})["token_ids"]
-            )
-            self.assertAllEqual(traced_custom(tf.constant("A")), expected_ids)
-            rank_custom = RankSigLIP(
-                **dict(self.init_kwargs, image_converter=None)
-            )
-            rank_ids = [3, 2, 2, 2, 2, 2, 2, 2]
-            self.assertAllEqual(
-                rank_custom({"prompts": ["A"], "images": None})["token_ids"],
-                rank_ids,
-            )
-            traced_rank = tf.function(
-                lambda s: rank_custom({"prompts": s, "images": None})[
-                    "token_ids"
-                ]
-            )
-            self.assertAllEqual(traced_rank(tf.constant(["A"])), rank_ids)
             direct = preprocessor.canonicalize_inputs(raw_prompts)
             self.assertIsInstance(direct, tf.Tensor)
             self.assertEqual(direct.dtype, tf.string)
@@ -177,9 +128,128 @@ class SigLIPPreprocessorTest(TestCase):
                 preprocessor.canonicalize_inputs([])
             with self.assertRaises(ValueError):
                 preprocessor.canonicalize_inputs([["a", "b"], ["c"]])
-            assert_tf_workflow_routing(
-                self, SigLIPPreprocessor, self.init_kwargs, self.input_data
+
+    def assert_custom_canonicalization(self):
+        class CustomSigLIP(SigLIPPreprocessor):
+            def canonicalize_inputs(self, inputs):
+                return "the quick" if tf is None else tf.constant("the quick")
+
+        class PythonSigLIP(SigLIPPreprocessor):
+            def canonicalize_inputs(self, inputs):
+                return inputs.lower()
+
+        class RankSigLIP(SigLIPPreprocessor):
+            def canonicalize_inputs(self, inputs):
+                return inputs[0] if inputs.shape.rank else inputs
+
+        kwargs = dict(self.init_kwargs, image_converter=None)
+        custom = CustomSigLIP(**kwargs)
+        ids = [4, 9, 2, 2, 2, 2, 2, 2]
+        self.assertAllEqual(
+            custom({"prompts": "A", "images": None})["token_ids"], ids
+        )
+        base = SigLIPPreprocessor(**kwargs)
+        with mock.patch.object(
+            base, "canonicalize_inputs", side_effect=lambda x: "the quick"
+        ) as spy:
+            patched = base({"prompts": "A", "images": None})["token_ids"]
+        spy.assert_called_once()
+        self.assertAllEqual(patched, ids)
+        override_calls = []
+
+        def custom_fn(inputs):
+            override_calls.append(inputs)
+            return "the quick"
+
+        base.canonicalize_inputs = custom_fn
+        self.assertAllEqual(
+            base({"prompts": "A", "images": None})["token_ids"], ids
+        )
+        self.assertLen(override_calls, 1)
+        raw = {"prompts": "THE QUICK", "images": None}
+        if tf is None:
+            python = PythonSigLIP(**kwargs)
+            self.assertAllEqual(python(raw)["token_ids"], ids)
+            return
+        # Master contract: custom overrides receive tf.Tensors when TF is
+        # installed.
+        self.assertIsInstance(override_calls[0], tf.Tensor)
+        subclass_seen = []
+
+        class RecordingSigLIP(SigLIPPreprocessor):
+            def canonicalize_inputs(self, inputs):
+                subclass_seen.append(inputs)
+                return tf.constant("the quick")
+
+        recording = RecordingSigLIP(**kwargs)
+        self.assertAllEqual(recording(raw)["token_ids"], ids)
+        self.assertIsInstance(subclass_seen[0], tf.Tensor)
+        rank = RankSigLIP(**kwargs)
+        rank_ids = [3, 2, 2, 2, 2, 2, 2, 2]
+        self.assertAllEqual(
+            rank({"prompts": ["A"], "images": None})["token_ids"], rank_ids
+        )
+        for layer, prompts, expected in (
+            (custom, "A", ids),
+            (rank, ["A"], rank_ids),
+        ):
+            traced = tf.function(
+                lambda s: layer({"prompts": s, "images": None})["token_ids"]
             )
+            self.assertAllEqual(traced(tf.constant(prompts)), expected)
+
+    def test_scoped_empty_prompts(self):
+        layer = SigLIPPreprocessor(tokenizer=self.tokenizer, sequence_length=8)
+        with (
+            no_convert_scope(),
+            mock.patch.object(
+                layer, "_call_tf", wraps=layer._call_tf
+            ) as call_tf,
+            mock.patch.object(
+                tensor_utils,
+                "convert_preprocessing_inputs",
+                wraps=tensor_utils.convert_preprocessing_inputs,
+            ) as convert,
+        ):
+            image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
+                self, layer
+            )
+            valid = layer({"prompts": "THE QUICK", "images": None})
+            self.assertAllEqual(valid["token_ids"], [4, 9] + [2] * 6)
+            self.assertAllEqual(valid["padding_mask"], [1, 1, 1] + [0] * 5)
+            call_tf.assert_not_called()
+            convert.assert_not_called()
+
+    def test_tokenizer_routing(self):
+        regular = SigLIPPreprocessor(tokenizer=self.tokenizer)
+        image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
+            self, regular
+        )
+        image_text_preprocessor_test_utils.assert_invalid_bytes(self, regular)
+        image_text_preprocessor_test_utils.assert_none_images_converter_call(
+            self, SigLIPPreprocessor, self.init_kwargs, "the quick"
+        )
+        if tf is not None:
+            forced = SigLIPPreprocessor(
+                SigLIPTokenizer(
+                    self.tokenizer.proto, _allow_python_workflow=False
+                ),
+                sequence_length=8,
+            )
+            image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
+                self, forced
+            )
+            ids = [3] + [2] * 7
+            image_text_preprocessor_test_utils.assert_forced_tokenizer_bytes(
+                self, forced, ids, 2
+            )
+        image_text_preprocessor_test_utils.assert_tf_workflow_routing(
+            self,
+            SigLIPPreprocessor,
+            self.init_kwargs,
+            ["the quick", "brown fox"],
+            disable_norm_kwargs={"canonicalize_text": False},
+        )
 
     @pytest.mark.kaggle_key_required
     @pytest.mark.extra_large

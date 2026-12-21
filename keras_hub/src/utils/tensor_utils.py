@@ -589,78 +589,221 @@ _ASCII_LOWER_TABLE = str.maketrans(
 )
 
 
+def _normalize_python_strings(inputs, fn=None):
+    if isinstance(inputs, (str, bytes)):
+        text = (
+            inputs.decode("utf-8") if isinstance(inputs, bytes) else str(inputs)
+        )
+        return text if fn is None else fn(text)
+    if isinstance(inputs, np.ndarray):
+        if inputs.dtype.kind not in "SUO":
+            raise ValueError(f"Expected string inputs, got {inputs.dtype}.")
+        data = inputs.item() if inputs.ndim == 0 else inputs.tolist()
+        return _normalize_python_strings(data, fn)
+    if tf is not None and isinstance(inputs, (tf.Tensor, tf.RaggedTensor)):
+        if inputs.dtype != tf.string:
+            raise ValueError(f"Expected string inputs, got {inputs.dtype}.")
+        data = (
+            inputs.to_list()
+            if isinstance(inputs, tf.RaggedTensor)
+            else inputs.numpy()
+            if inputs.shape.rank == 0
+            else inputs.numpy().tolist()
+        )
+        return _normalize_python_strings(data, fn)
+    if isinstance(inputs, (list, tuple)):
+        return [_normalize_python_strings(x, fn) for x in inputs]
+    raise ValueError(f"Expected string inputs, received: {inputs}")
+
+
 def ascii_lower_python_strings(inputs, transform=None):
-    """Apply ASCII-only lowercasing (matching `tf.strings.lower`)."""
-    if isinstance(inputs, (list, tuple)) and inputs:
-        if (
-            tf is not None
-            and isinstance(inputs, tuple)
-            and all(
-                isinstance(x, tf.Tensor) and x.shape.rank == 0 for x in inputs
-            )
-        ):
-            inputs = tf.convert_to_tensor(inputs)
-        elif all(
-            isinstance(x, np.ndarray) and x.ndim == 0 and x.dtype.kind in "SU"
-            for x in inputs
-        ):
-            inputs = [x.item() for x in inputs]
-    flat, batched, outer_shape = canonicalize_python_string_inputs(inputs)
-    if transform is None:
-        result = [s.translate(_ASCII_LOWER_TABLE) for s in flat]
-    else:
-        result = [transform(s.translate(_ASCII_LOWER_TABLE)) for s in flat]
-    if not batched:
-        return result[0]
-    if outer_shape is not None:
-        result = restore_outer_shape(result, outer_shape)
-    return result
+    """Apply ASCII-only lowercasing matching `tf.strings.lower`.
+
+    Args:
+        inputs: String, bytes, string array/tensor, or nested sequence thereof.
+        transform: Optional callable applied to each lowercased string.
+
+    Returns:
+        A `str` for scalar inputs or nested `list` of `str`.
+
+    Raises:
+        UnicodeDecodeError: If byte inputs are not valid UTF-8.
+        ValueError: If `inputs` contains non-string values or dtypes.
+    """
+
+    def lower(text):
+        lowered = text.translate(_ASCII_LOWER_TABLE)
+        return lowered if transform is None else transform(lowered)
+
+    return _normalize_python_strings(inputs, lower)
+
+
+def _dense_numeric_shape(value):
+    if isinstance(value, (bool, int, float, complex, np.number, np.bool_)):
+        return (), False
+    if isinstance(value, np.ndarray):
+        return (value.shape, False) if value.dtype.kind in "biufc" else None
+    if tf is not None and isinstance(value, (tf.RaggedTensor, tf.Tensor)):
+        if isinstance(value, tf.RaggedTensor) or value.dtype == tf.string:
+            return None
+        return tuple(value.shape), True
+    if ops.is_tensor(value):
+        if is_string_dtype(value.dtype):
+            return None
+        return tuple(value.shape), True
+    if not isinstance(value, list):
+        return None
+    if not value:
+        return (0,), False
+    shape, has_tensor = None, False
+    for item in value:
+        info = _dense_numeric_shape(item)
+        if info is None or (shape is not None and info[0] != shape):
+            return None
+        shape, has_tensor = info[0], has_tensor or info[1]
+    return (len(value),) + shape, has_tensor
+
+
+def _stack_dense(value, in_grain):
+    if isinstance(value, list):
+        return ops.stack([_stack_dense(v, in_grain) for v in value])
+    is_native = ops.is_tensor(value)
+    if (in_grain and is_native) or (
+        tf is not None and isinstance(value, tf.Tensor) and not is_native
+    ):
+        dtype = (
+            keras.backend.standardize_dtype(value.dtype) if is_native else None
+        )
+        return ops.convert_to_tensor(convert_to_numpy(value), dtype=dtype)
+    return value
+
+
+def _convert_numeric_leaf(value, in_grain, *, convert_arrays):
+    if tf is not None and isinstance(value, (tf.RaggedTensor, tf.Tensor)):
+        if isinstance(value, tf.RaggedTensor) or value.dtype == tf.string:
+            return tensor_to_list(value)
+        if not ops.is_tensor(value):
+            value = convert_to_numpy(value)
+            convert_arrays = True
+    if ops.is_tensor(value):
+        return ops.convert_to_numpy(value) if in_grain else value
+    if not (
+        convert_arrays
+        and isinstance(value, (np.ndarray, np.generic))
+        and value.dtype.kind in "biufc"
+    ):
+        return value
+    if in_grain:
+        # Keep Grain worker conversions on CPU so direct calls avoid GPU ops.
+        with keras.device("cpu"):
+            return ops.convert_to_numpy(ops.convert_to_tensor(value))
+    return ops.convert_to_tensor(value)
+
+
+def _convert_numeric_non_dense(value, in_grain):
+    if isinstance(value, dict):
+        return {
+            k: _convert_numeric_non_dense(v, in_grain) for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        items = [_convert_numeric_non_dense(v, in_grain) for v in value]
+        return tuple(items) if isinstance(value, tuple) else items
+    return _convert_numeric_leaf(value, in_grain, convert_arrays=False)
 
 
 def convert_preprocessing_numeric(value):
-    """Convert numeric companion inputs using TF conversion when installed."""
-    if tf is None:
+    """Convert dense numeric companion inputs for Python preprocessing.
+
+    Args:
+        value: Numeric array/tensor, list, nested dict/tuple, or scalar.
+
+    Returns:
+        Backend tensors eagerly, or Grain-safe NumPy/Python values on CPU.
+    """
+    if in_no_convert_scope() or value is None:
         return value
-    return convert_preprocessing_outputs(convert_preprocessing_inputs(value))
+    if isinstance(value, dict):
+        return {k: convert_preprocessing_numeric(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(convert_preprocessing_numeric(v) for v in value)
+    in_grain = in_grain_data_pipeline()
+    if isinstance(value, list):
+        info = _dense_numeric_shape(value)
+        if info is None:
+            return _convert_numeric_non_dense(value, in_grain)
+        if info[1]:
+            if in_grain:
+                # Stack on CPU in Grain so worker calls avoid GPU ops.
+                with keras.device("cpu"):
+                    return ops.convert_to_numpy(_stack_dense(value, True))
+            return _stack_dense(value, False)
+        array = np.array(value)
+        if array.dtype.kind not in "biufc":
+            return _convert_numeric_non_dense(value, in_grain)
+        value = array.astype(np.int32) if array.dtype == np.int64 else array
+    return _convert_numeric_leaf(value, in_grain, convert_arrays=True)
+
+
+def _is_empty_prompt(prompts):
+    if isinstance(prompts, (list, tuple)):
+        return not prompts or all(_is_empty_prompt(x) for x in prompts)
+    if isinstance(prompts, np.ndarray):
+        return prompts.size == 0
+    if tf is not None and isinstance(prompts, tf.RaggedTensor):
+        flat = prompts.flat_values.shape
+        return prompts.shape[0] == 0 or (
+            flat.rank is not None and 0 in tuple(flat)
+        )
+    if tf is not None and isinstance(prompts, tf.Tensor):
+        return prompts.shape.rank is not None and 0 in tuple(prompts.shape)
+    if ops.is_tensor(prompts):
+        return 0 in tuple(prompts.shape)
+    return False
 
 
 def prepare_python_text_inputs(
-    prompts, tokenizer, normalize, reject_empty=False
+    prompts, tokenizer, normalize, *, normalizer=ascii_lower_python_strings
 ):
-    """Handle TF-installed empty/tuple policies on Python preprocessor paths.
+    """Validate and normalize text prompts for Python preprocessing.
 
-    Returns `(prompts, use_tf_call)`. When `use_tf_call` is True, the caller
-    should delegate to `_call_tf` (independently forced tokenizer on an empty
-    batch).
+    Args:
+        prompts: Text prompt scalar, sequence, array, or tensor.
+        tokenizer: Tokenizer checked via `_use_tf_workflow()` only on UTF-8
+            decode failure.
+        normalize: Apply `normalizer` if `True`; otherwise decode/unwrap only.
+        normalizer: Callable applied when `normalize` is `True`.
+
+    Returns:
+        `(prepared_prompts, use_tf)` where `use_tf` delegates to `_call_tf`.
+
+    Raises:
+        ValueError: If `prompts` is empty or contains non-string values or
+            dtypes.
+        UnicodeDecodeError: If byte inputs are not valid UTF-8 and cannot
+            delegate to `_call_tf`.
     """
-    if tf is None or in_no_convert_scope():
-        return prompts, False
-    is_empty_seq = isinstance(prompts, (list, tuple)) and not prompts
-    is_empty_numeric = (
-        isinstance(prompts, np.ndarray)
-        and prompts.shape == (0,)
-        and prompts.dtype.kind not in "SUO"
-    ) or (
-        isinstance(prompts, tf.Tensor)
-        and prompts.shape == (0,)
-        and prompts.dtype != tf.string
-    )
-    is_empty = is_empty_seq or getattr(prompts, "shape", None) == (0,)
-    if is_empty and tokenizer._use_tf_workflow():
-        return prompts, True
-    if (
-        not normalize
-        and isinstance(prompts, tuple)
-        and prompts
-        and not tokenizer._use_tf_workflow()
-    ):
-        raise ValueError("Expected a scalar string or a list of strings.")
-    if is_empty_seq or is_empty_numeric:
-        if not isinstance(prompts, tuple):
-            prompts = convert_preprocessing_numeric(prompts)
-        if normalize and (isinstance(prompts, tf.Tensor) or reject_empty):
-            raise ValueError("Expected string prompts.")
-    return prompts, False
+    if _is_empty_prompt(prompts):
+        name = type(prompts).__name__
+        if hasattr(prompts, "shape") and hasattr(prompts, "dtype"):
+            detail = (
+                f"{name} (shape={tuple(prompts.shape)}, dtype={prompts.dtype})"
+            )
+        else:
+            detail = name
+        raise ValueError(f"Expected string prompts. Received empty {detail}.")
+    try:
+        fn = normalizer if normalize else _normalize_python_strings
+        return fn(prompts), False
+    except UnicodeDecodeError:
+        use_tf_fn = getattr(tokenizer, "_use_tf_workflow", None)
+        if (
+            tf is not None
+            and not in_no_convert_scope()
+            and callable(use_tf_fn)
+            and use_tf_fn()
+        ):
+            return prompts, True
+        raise
 
 
 def canonicalize_python_token_inputs(inputs):

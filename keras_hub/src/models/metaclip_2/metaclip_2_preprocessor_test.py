@@ -12,18 +12,7 @@ from keras_hub.src.models.metaclip_2.metaclip_2_image_converter import (
 from keras_hub.src.models.metaclip_2.metaclip_2_tokenizer import (
     MetaCLIP2Tokenizer,
 )
-from keras_hub.src.tests.preprocessing_test_utils import (
-    assert_empty_integer_prompts,
-)
-from keras_hub.src.tests.preprocessing_test_utils import (
-    assert_enabled_tuple_and_installed_tensors,
-)
-from keras_hub.src.tests.preprocessing_test_utils import (
-    assert_tf_workflow_routing,
-)
-from keras_hub.src.tests.preprocessing_test_utils import (
-    capture_tokenizer_prompts,
-)
+from keras_hub.src.tests import image_text_preprocessor_test_utils
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.tensor_utils import tf
 
@@ -81,8 +70,10 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
         self.assertEqual(output["token_ids"].shape, (2, 16))
         self.assertAllEqual(output["token_ids"], lower_output["token_ids"])
 
-        seen, (_, y_out, sw_out) = capture_tokenizer_prompts(
-            self, preprocessor, [raw], y=[1, 0], sample_weight=[1.0, 2.0]
+        seen, (_, y_out, sw_out) = (
+            image_text_preprocessor_test_utils.capture_tokenizer_prompts(
+                self, preprocessor, [raw], y=[1, 0], sample_weight=[1.0, 2.0]
+            )
         )
         self.assertEqual(seen, [["the quick brown fox", "cafÉ"]])
         self.assertAllEqual(y_out, [1, 0])
@@ -91,60 +82,53 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
         no_lower = MetaCLIP2CausalLMPreprocessor(
             **self.init_kwargs, to_lower=False
         )
-        seen, res = capture_tokenizer_prompts(
-            self, no_lower, [{"prompts": ["CAFÉ"], "images": None}]
+        seen, res = (
+            image_text_preprocessor_test_utils.capture_tokenizer_prompts(
+                self, no_lower, [{"prompts": ["CAFÉ"], "images": None}]
+            )
         )
         self.assertIsNone(res["images"])
         self.assertEqual(seen, [["CAFÉ"]])
-        if tf is not None:
-            with self.assertRaises(ValueError):
-                no_lower({"prompts": ("a", "b"), "images": None})
-            assert_empty_integer_prompts(
-                self,
-                preprocessor,
-                [0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-            )
-            self.assertAllEqual(
-                preprocessor(
-                    {
-                        "prompts": (
-                            tf.constant("the quick"),
-                            tf.constant("brown fox"),
-                        ),
-                        "images": None,
-                    }
-                )["token_ids"],
-                preprocessor(
-                    {"prompts": ["the quick", "brown fox"], "images": None}
-                )["token_ids"],
-            )
-
-        self.assertAllEqual(
-            preprocessor(
-                {
-                    "prompts": [
-                        np.array("THE QUICK"),
-                        np.array("BROWN FOX"),
-                    ],
-                    "images": None,
-                }
-            )["token_ids"],
-            preprocessor(
-                {"prompts": ["the quick", "brown fox"], "images": None}
-            )["token_ids"],
-        )
-        assert_enabled_tuple_and_installed_tensors(
+        image_text_preprocessor_test_utils.assert_prompt_and_numeric_inputs(
             self,
             MetaCLIP2CausalLMPreprocessor,
             self.init_kwargs,
             ["THE QUICK", "BROWN FOX"],
-            np.arange(2 * 32 * 32 * 3, dtype="float32").reshape(2, 32, 32, 3),
+            disabled=no_lower,
         )
-        assert_tf_workflow_routing(
+
+    def test_tokenizer_routing(self):
+        regular = MetaCLIP2CausalLMPreprocessor(**self.init_kwargs)
+        image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
+            self, regular
+        )
+        image_text_preprocessor_test_utils.assert_invalid_bytes(self, regular)
+        image_text_preprocessor_test_utils.assert_none_images_converter_call(
             self,
             MetaCLIP2CausalLMPreprocessor,
             self.init_kwargs,
-            self.input_data,
+            "the quick brown fox",
+        )
+        if tf is not None:
+            tokenizer = MetaCLIP2Tokenizer(
+                self.tokenizer.proto, _allow_python_workflow=False
+            )
+            forced = MetaCLIP2CausalLMPreprocessor(
+                tokenizer, sequence_length=16
+            )
+            image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
+                self, forced
+            )
+            ids = [0, 2, 2] + [1] * 13
+            image_text_preprocessor_test_utils.assert_forced_tokenizer_bytes(
+                self, forced, ids, 3
+            )
+        image_text_preprocessor_test_utils.assert_tf_workflow_routing(
+            self,
+            MetaCLIP2CausalLMPreprocessor,
+            self.init_kwargs,
+            ["the quick brown fox", "the fox slept"],
+            disable_norm_kwargs={"to_lower": False},
         )
 
     def test_start_end_tokens(self):

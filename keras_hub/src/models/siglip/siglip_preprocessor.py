@@ -1,8 +1,6 @@
 import re
 import string
 
-import keras
-
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
 from keras_hub.src.models.causal_lm_preprocessor import CausalLMPreprocessor
@@ -11,15 +9,17 @@ from keras_hub.src.models.siglip.siglip_image_converter import (
     SigLIPImageConverter,
 )
 from keras_hub.src.models.siglip.siglip_tokenizer import SigLIPTokenizer
+from keras_hub.src.utils.image_text_preprocessor_utils import (
+    call_image_text_python,
+)
+from keras_hub.src.utils.image_text_preprocessor_utils import call_image_text_tf
+from keras_hub.src.utils.image_text_preprocessor_utils import (
+    pack_image_text_inputs,
+)
 from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
-from keras_hub.src.utils.tensor_utils import convert_preprocessing_numeric
 from keras_hub.src.utils.tensor_utils import in_no_convert_scope
-from keras_hub.src.utils.tensor_utils import is_string_dtype
-from keras_hub.src.utils.tensor_utils import prepare_python_text_inputs
 from keras_hub.src.utils.tensor_utils import preprocessing_function
-from keras_hub.src.utils.tensor_utils import try_import_tensorflow
-
-tf = try_import_tensorflow()
+from keras_hub.src.utils.tensor_utils import tf
 
 _PUNCTUATION_TABLE = str.maketrans("", "", string.punctuation)
 _RE2_WHITESPACE_RE = re.compile(r"[ \t\n\f\r]+")
@@ -46,9 +46,10 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
             (converted to lowercase, punctuation removed, and stripped).
 
     Call arguments:
-        x: A dict with `"prompts"` and `"images"` keys, where `"prompts"` is
-            `tf.Tensor` or list of python strings and `"images"` are the image
-            tensors.
+        x: A dict with `"prompts"` and `"images"` keys. `"prompts"` accepts
+            `str`, valid UTF-8 `bytes`, or a `list`, `tuple`, 0-D, or 1-D array
+            or tensor of those; 2-D batches and empty inputs raise
+            `ValueError`. `"images"` are image tensors or `None`.
         y: Label data. Should always be `None` since SigLIP doesn't need the
             label to calculate the loss.
         sample_weight: Label weights.
@@ -142,88 +143,54 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
         return inputs
 
     def canonicalize_inputs(self, inputs):
+        """Lowercase, strip punctuation, and normalize whitespace on prompts.
+
+        Returns a `tf.Tensor` when TensorFlow is installed, or Python strings
+        (a `str` or nested `list` of `str`) otherwise. Subclasses or instances
+        that override this method route through `_call_tf` when TensorFlow is
+        installed (outside `no_convert_scope()`) so overrides keep receiving
+        `tf.Tensor` inputs, and run directly on Python inputs otherwise.
+        """
         if tf is not None:
             return self._canonicalize_inputs_tf(inputs)
         return self._canonicalize_inputs_python(inputs)
 
-    def _tokenize_and_pack(
-        self, prompts, images, y, sample_weight, sequence_length
-    ):
-        sequence_length = sequence_length or self.sequence_length
-        prompts = self.tokenizer(prompts)
-        if self.image_converter:
-            images = self.image_converter(images)
-        token_ids, padding_mask = self.packer(
-            prompts,
-            sequence_length=sequence_length,
-            add_start_value=self.add_start_token,
-            add_end_value=self.add_end_token,
-        )
-        # The last token does not have a next token, so we truncate it out.
-        x = {
-            "token_ids": token_ids,
-            "padding_mask": padding_mask,
-            "images": images,
-        }
-        return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
-
     def _call_python(self, x, y=None, sample_weight=None, sequence_length=None):
-        is_custom = (
-            type(self).canonicalize_inputs
+        has_custom_canonicalizer = self.canonicalize_text and (
+            getattr(self.canonicalize_inputs, "__func__", None)
             is not SigLIPPreprocessor.canonicalize_inputs
         )
-        if (
-            tf is not None
-            and self.canonicalize_text
-            and not in_no_convert_scope()
-        ):
-            if is_custom:
+        if has_custom_canonicalizer:
+            # Preserve tensor inputs for existing overrides. Never retry an
+            # exception raised by a user-supplied canonicalizer.
+            if tf is not None and not in_no_convert_scope():
                 return self._call_tf(
-                    x,
-                    y=y,
-                    sample_weight=sample_weight,
-                    sequence_length=sequence_length,
+                    x, y, sample_weight, sequence_length=sequence_length
                 )
-            text = x["prompts"]
-            if (
-                keras.ops.is_tensor(text)
-                and tuple(text.shape) == (0,)
-                and not is_string_dtype(text.dtype)
-            ):
-                raise ValueError("Expected string prompts.")
-        prompts, use_tf = prepare_python_text_inputs(
-            x["prompts"],
-            self.tokenizer,
-            self.canonicalize_text,
-            reject_empty=True,
-        )
-        if use_tf:
-            return self._call_tf(
-                x,
-                y=y,
-                sample_weight=sample_weight,
-                sequence_length=sequence_length,
+            prompts = self.canonicalize_inputs(x["prompts"])
+            return pack_image_text_inputs(
+                self, prompts, x["images"], y, sample_weight, sequence_length
             )
-        if self.canonicalize_text:
-            prompts = (
-                self.canonicalize_inputs(prompts)
-                if is_custom
-                else self._canonicalize_inputs_python(prompts)
-            )
-        images, y, sample_weight = convert_preprocessing_numeric(
-            (x["images"], y, sample_weight)
-        )
-        return self._tokenize_and_pack(
-            prompts, images, y, sample_weight, sequence_length
+        return call_image_text_python(
+            self,
+            x,
+            y,
+            sample_weight,
+            sequence_length,
+            normalize=self.canonicalize_text,
+            normalizer=self._canonicalize_inputs_python,
         )
 
     @preprocessing_function
     def _call_tf(self, x, y=None, sample_weight=None, sequence_length=None):
-        prompts = x["prompts"]
-        if self.canonicalize_text:
-            prompts = self.canonicalize_inputs(prompts)
-        return self._tokenize_and_pack(
-            prompts, x["images"], y, sample_weight, sequence_length
+        return call_image_text_tf(
+            self,
+            x,
+            y,
+            sample_weight,
+            sequence_length,
+            normalize=self.canonicalize_text,
+            normalizer=self.canonicalize_inputs,
         )
 
     def get_config(self):

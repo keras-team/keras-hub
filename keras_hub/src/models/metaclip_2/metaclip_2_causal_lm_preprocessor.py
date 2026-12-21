@@ -1,5 +1,3 @@
-import keras
-
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
 from keras_hub.src.models.causal_lm_preprocessor import CausalLMPreprocessor
@@ -12,13 +10,11 @@ from keras_hub.src.models.metaclip_2.metaclip_2_image_converter import (
 from keras_hub.src.models.metaclip_2.metaclip_2_tokenizer import (
     MetaCLIP2Tokenizer,
 )
-from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
-from keras_hub.src.utils.tensor_utils import convert_preprocessing_numeric
-from keras_hub.src.utils.tensor_utils import prepare_python_text_inputs
+from keras_hub.src.utils.image_text_preprocessor_utils import (
+    call_image_text_python,
+)
+from keras_hub.src.utils.image_text_preprocessor_utils import call_image_text_tf
 from keras_hub.src.utils.tensor_utils import preprocessing_function
-from keras_hub.src.utils.tensor_utils import try_import_tensorflow
-
-tf = try_import_tensorflow()
 
 
 @keras_hub_export("keras_hub.models.MetaCLIP2CausalLMPreprocessor")
@@ -40,9 +36,10 @@ class MetaCLIP2CausalLMPreprocessor(CausalLMPreprocessor):
         to_lower: bool. Whether to lowercase the inputs.
 
     Call arguments:
-        x: A dict with `"prompts"` and `"images"` keys, where `"prompts"` is
-            `tf.Tensor` or list of python strings and `"images"` are the image
-            tensors.
+        x: A dict with `"prompts"` and `"images"` keys. `"prompts"` accepts
+            `str`, valid UTF-8 `bytes`, or a `list`, `tuple`, 0-D, or 1-D array
+            or tensor of those; 2-D batches and empty inputs raise
+            `ValueError`. `"images"` are image tensors or `None`.
         y: Label data. Should always be `None` since MetaCLIP 2 doesn't need
             labels to calculate the loss.
         sample_weight: Label weights.
@@ -110,53 +107,16 @@ class MetaCLIP2CausalLMPreprocessor(CausalLMPreprocessor):
         )
         self.built = True
 
-    def _tokenize_and_pack(
-        self, prompts, images, y, sample_weight, sequence_length
-    ):
-        sequence_length = sequence_length or self.sequence_length
-        prompts = self.tokenizer(prompts)
-        if images is not None and self.image_converter:
-            images = self.image_converter(images)
-        token_ids, padding_mask = self.packer(
-            prompts,
-            sequence_length=sequence_length,
-            add_start_value=self.add_start_token,
-            add_end_value=self.add_end_token,
-        )
-        x = {
-            "token_ids": token_ids,
-            "padding_mask": padding_mask,
-            "images": images,
-        }
-        return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
-
+    # Kept per class: @preprocessing_function wraps MetaCLIP2 + its normalizer.
     def _call_python(self, x, y=None, sample_weight=None, sequence_length=None):
-        prompts, use_tf = prepare_python_text_inputs(
-            x["prompts"], self.tokenizer, self.to_lower
-        )
-        if use_tf:
-            return self._call_tf(
-                x,
-                y=y,
-                sample_weight=sample_weight,
-                sequence_length=sequence_length,
-            )
-        if self.to_lower:
-            prompts = ascii_lower_python_strings(prompts)
-        images, y, sample_weight = convert_preprocessing_numeric(
-            (x["images"], y, sample_weight)
-        )
-        return self._tokenize_and_pack(
-            prompts, images, y, sample_weight, sequence_length
+        return call_image_text_python(
+            self, x, y, sample_weight, sequence_length, normalize=self.to_lower
         )
 
     @preprocessing_function
     def _call_tf(self, x, y=None, sample_weight=None, sequence_length=None):
-        prompts = x["prompts"]
-        if self.to_lower:
-            prompts = tf.strings.lower(prompts)
-        return self._tokenize_and_pack(
-            prompts, x["images"], y, sample_weight, sequence_length
+        return call_image_text_tf(
+            self, x, y, sample_weight, sequence_length, normalize=self.to_lower
         )
 
     def get_config(self):
