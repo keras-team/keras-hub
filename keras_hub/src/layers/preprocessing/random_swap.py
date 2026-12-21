@@ -95,7 +95,8 @@ class RandomSwap(PreprocessingLayer):
     Usage with skip_fn.
     >>> augmenter = keras_hub.layers.RandomSwap(
     ...     rate=0.9, skip_fn=lambda word: word == "I", seed=11)
-    >>> assert augmenter(["Hey", "I", "like"])[1] == "I"
+    >>> augmenter(["Hey", "I", "like"])[1]
+    'I'
 
     Usage with skip_py_fn.
     >>> def skip_py_fn(word):

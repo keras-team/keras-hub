@@ -106,7 +106,28 @@ def record_rng(seed, tokens):
 
 
 def use_tf_for_augmentation(use_tf_workflow, tf_available, skip_fn, rng):
-    """Keep `skip_fn` on the TensorFlow path when TensorFlow is available."""
+    """Return whether a random augmentation layer runs on the TensorFlow path.
+
+    `skip_fn` keeps the layer on the TensorFlow path when TensorFlow is
+    installed, since it may consist of TensorFlow ops. Without TensorFlow it
+    is called with Python tokens on the Python path instead.
+
+    Args:
+        use_tf_workflow: bool. Whether the layer must use the TensorFlow
+            path, e.g. inside a `tf.function` or `tf.data` pipeline.
+        tf_available: bool. Whether TensorFlow is installed.
+        skip_fn: callable or `None`. The layer's `skip_fn`.
+        rng: `np.random.Generator` or `None`. The generator passed to the
+            call.
+
+    Returns:
+        bool. `True` if the layer should run on the TensorFlow path, `False`
+        if it should run on the Python path.
+
+    Raises:
+        ValueError: If `rng` is passed and the layer runs on the TensorFlow
+            path.
+    """
     use_tf = use_tf_workflow or (tf_available and skip_fn is not None)
     if use_tf and rng is not None:
         raise ValueError(
@@ -121,7 +142,21 @@ def use_tf_for_augmentation(use_tf_workflow, tf_available, skip_fn, rng):
 
 
 def get_augmentation_candidates(tokens, skip_set, skip_fn, skip_py_fn):
-    """Return indices eligible for deletion or swapping on the Python path."""
+    """Return indices eligible for deletion or swapping on the Python path.
+
+    At most one of `skip_set`, `skip_fn` and `skip_py_fn` is expected to be
+    set. If several are, `skip_set` wins, then `skip_fn`.
+
+    Args:
+        tokens: list. The tokens of one row.
+        skip_set: set or `None`. Token values that are never candidates.
+        skip_fn: callable or `None`. Returns `True` for tokens that are not
+            candidates. Called with Python token values.
+        skip_py_fn: callable or `None`. Same as `skip_fn`.
+
+    Returns:
+        list. The indices of the tokens that may be deleted or swapped.
+    """
     if skip_set is not None:
         return [i for i, token in enumerate(tokens) if token not in skip_set]
     predicate = skip_fn if skip_fn is not None else skip_py_fn

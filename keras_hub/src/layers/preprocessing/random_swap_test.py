@@ -1,4 +1,5 @@
 import sys
+from unittest import mock
 
 import grain
 import keras
@@ -6,6 +7,7 @@ import numpy as np
 import pytest
 from absl import flags
 
+from keras_hub.src.layers.preprocessing import random_swap as random_swap_module
 from keras_hub.src.layers.preprocessing.random_swap import RandomSwap
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.tensor_utils import tf
@@ -278,7 +280,8 @@ class RandomSwapTest(TestCase):
                 self.assertEqual(token.dtype, tf.string)
                 self.assertEqual(token.shape.rank, 0)
                 return (token == "like") | (token == "Tensorflow")
-            return token in ("like", "Tensorflow", 0)
+            self.assertIsInstance(token, str)
+            return token in ("like", "Tensorflow")
 
         rows = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
         kwargs = dict(rate=0.9, max_swaps=3, seed=11 if tf is not None else 3)
@@ -287,19 +290,34 @@ class RandomSwapTest(TestCase):
         self.assertEqual(output[0], ["I", "Hey", "like"])
         if tf is not None:
             self.assertEqual(output[1], rows[1])
-            return
+        else:
+            self.assertEqual(output[1], ["and", "Keras", "Tensorflow"])
 
-        control = RandomSwap(skip_py_fn=protect, **kwargs)
-        self.assertEqual(output[1], ["and", "Keras", "Tensorflow"])
-        self.assertEqual(output, control(rows))
+    def test_skip_fn_python_fallback(self):
+        # Without TensorFlow, `skip_fn` runs on the Python path. Patching the
+        # module's `tf` covers that path when TensorFlow is installed too.
+        def protect(token):
+            self.assertIsInstance(token, (str, int, np.integer))
+            return token in ("like", "Tensorflow", 0)
 
-        ids = [[1, 0, 2, 3], [0, 4], [0]]
-        rng = np.random.default_rng(19)
-        reference_rng = np.random.default_rng(19)
-        swapped = augmenter(ids, rng=rng)
-        self.assertNotEqual(
-            rng.bit_generator.state, reference_rng.bit_generator.state
-        )
-        self.assertEqual(swapped, control(ids, rng=reference_rng))
-        self.assertEqual(swapped[0][1], 0)
-        self.assertEqual(rng.random(), reference_rng.random())
+        rows = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
+        kwargs = dict(rate=0.9, max_swaps=3, seed=3)
+        with mock.patch.object(random_swap_module, "tf", None):
+            augmenter = RandomSwap(skip_fn=protect, **kwargs)
+            control = RandomSwap(skip_py_fn=protect, **kwargs)
+            output = augmenter(rows)
+            self.assertEqual(
+                output, [["I", "Hey", "like"], ["and", "Keras", "Tensorflow"]]
+            )
+            self.assertEqual(output, control(rows))
+
+            ids = [[1, 0, 2, 3], [0, 4], [0]]
+            rng = np.random.default_rng(19)
+            reference_rng = np.random.default_rng(19)
+            swapped = augmenter(ids, rng=rng)
+            self.assertNotEqual(
+                rng.bit_generator.state, reference_rng.bit_generator.state
+            )
+            self.assertEqual(swapped, control(ids, rng=reference_rng))
+            self.assertEqual(swapped[0][1], 0)
+            self.assertEqual(rng.random(), reference_rng.random())

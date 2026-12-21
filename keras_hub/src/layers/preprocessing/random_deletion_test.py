@@ -1,4 +1,5 @@
 import sys
+from unittest import mock
 
 import grain
 import keras
@@ -6,6 +7,9 @@ import numpy as np
 import pytest
 from absl import flags
 
+from keras_hub.src.layers.preprocessing import (
+    random_deletion as random_deletion_module,
+)
 from keras_hub.src.layers.preprocessing.random_deletion import RandomDeletion
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.tensor_utils import tf
@@ -270,7 +274,20 @@ class RandomDeletionTest(TestCase):
         augmenter = RandomDeletion(skip_fn=skip_fn, **kwargs)
         expected = [["like"], ["Tensorflow"]]
         self.assertEqual(augmenter(inputs), expected)
-        if tf is None:
+
+    def test_skip_fn_python_fallback(self):
+        # Without TensorFlow, `skip_fn` runs on the Python path. Patching the
+        # module's `tf` covers that path when TensorFlow is installed too.
+        def skip_fn(word):
+            self.assertIsInstance(word, str)
+            return word.startswith(("like", "Tensorflow"))
+
+        inputs = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
+        kwargs = dict(rate=1.0, max_deletions=2, seed=42)
+        expected = [["like"], ["Tensorflow"]]
+        with mock.patch.object(random_deletion_module, "tf", None):
+            augmenter = RandomDeletion(skip_fn=skip_fn, **kwargs)
+            self.assertEqual(augmenter(inputs), expected)
             control = RandomDeletion(skip_py_fn=skip_fn, **kwargs)
             self.assertEqual(augmenter(inputs), control(inputs))
             self.assertEqual(augmenter(["Hey", b"like"]), ["like"])

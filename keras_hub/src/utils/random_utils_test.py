@@ -7,8 +7,10 @@ import numpy as np
 
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils import random_utils as random_utils_module
+from keras_hub.src.utils.random_utils import get_augmentation_candidates
 from keras_hub.src.utils.random_utils import record_rng
 from keras_hub.src.utils.random_utils import stable_hash
+from keras_hub.src.utils.random_utils import use_tf_for_augmentation
 
 
 class StableHashTest(TestCase):
@@ -152,3 +154,68 @@ class RecordRngTest(TestCase):
                 record_rng(seed, ["a", "b"]).integers(0, 1000, size=8),
                 expected,
             )
+
+
+def _skip_fn(token):
+    return token == "b"
+
+
+class UseTfForAugmentationTest(TestCase):
+    # `(use_tf_workflow, tf_available, skip_fn)` -> TensorFlow path. Plain
+    # booleans, so every combination runs whether or not TensorFlow is
+    # installed.
+    CASES = [
+        ((False, False, None), False),
+        ((False, False, _skip_fn), False),
+        ((False, True, None), False),
+        ((False, True, _skip_fn), True),
+        ((True, False, None), True),
+        ((True, False, _skip_fn), True),
+        ((True, True, None), True),
+        ((True, True, _skip_fn), True),
+    ]
+
+    def test_selects_tf_path(self):
+        for args, expected in self.CASES:
+            self.assertEqual(
+                use_tf_for_augmentation(*args, rng=None), expected, args
+            )
+
+    def test_rng_only_allowed_on_python_path(self):
+        for args, use_tf in self.CASES:
+            rng = np.random.default_rng(0)
+            if use_tf:
+                with self.assertRaisesRegex(
+                    ValueError, "`rng` is only supported"
+                ):
+                    use_tf_for_augmentation(*args, rng=rng)
+            else:
+                self.assertFalse(use_tf_for_augmentation(*args, rng=rng))
+
+
+class GetAugmentationCandidatesTest(TestCase):
+    tokens = ["a", "b", "c"]
+
+    def test_no_skip_returns_all_indices(self):
+        candidates = get_augmentation_candidates(self.tokens, None, None, None)
+        self.assertEqual(candidates, [0, 1, 2])
+
+    def test_skip_set(self):
+        candidates = get_augmentation_candidates(
+            self.tokens, {"a"}, _skip_fn, _skip_fn
+        )
+        # `skip_set` takes precedence over both functions.
+        self.assertEqual(candidates, [1, 2])
+
+    def test_skip_fn(self):
+        candidates = get_augmentation_candidates(
+            self.tokens, None, _skip_fn, lambda token: token == "c"
+        )
+        # `skip_fn` takes precedence over `skip_py_fn`.
+        self.assertEqual(candidates, [0, 2])
+
+    def test_skip_py_fn(self):
+        candidates = get_augmentation_candidates(
+            self.tokens, None, None, _skip_fn
+        )
+        self.assertEqual(candidates, [0, 2])

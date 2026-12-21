@@ -93,7 +93,8 @@ class RandomDeletion(PreprocessingLayer):
     Usage with skip_fn.
     >>> augmenter = keras_hub.layers.RandomDeletion(
     ...     rate=1.0, skip_fn=lambda word: word == "Keras", seed=42)
-    >>> assert augmenter(["I", "like", "Keras"]) == ["Keras"]
+    >>> augmenter(["I", "like", "Keras"])
+    ['Keras']
 
     Usage with skip_py_fn.
     >>> def skip_py_fn(word):
