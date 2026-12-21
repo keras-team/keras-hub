@@ -103,8 +103,8 @@ class Qwen3ASRCausalLMTest(TestCase):
 
     def test_causal_lm_basics(self):
         # Grain (`_call_python` NumPy STFT) and `tf.data` (`_call_tf` STFT)
-        # differ by ~1.3e-6, which TF32 matmuls on GPU amplify to ~2.5e-5.
-        tol = 1e-4 if running_on_gpu() else 1e-6
+        # differ by ~1.3e-6, which TF32 matmuls on GPU amplify up to ~1.5e-4.
+        tol = 5e-4 if running_on_gpu() else 1e-6
         self.run_task_test(
             cls=Qwen3ASRCausalLM,
             init_kwargs=self.init_kwargs,

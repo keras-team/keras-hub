@@ -18,6 +18,7 @@ from keras_hub.src.models.embedding_gemma2.embedding_gemma2_text_embedder import
 
 PRESET_MAP = {
     "embedding_gemma2": "google/embeddinggemma-2",
+    "embedding_gemma2_biomed": "google/embeddinggemma-biomed",
 }
 
 # Parity is measured in true float32. On NVIDIA GPUs cuDNN defaults to TF32
