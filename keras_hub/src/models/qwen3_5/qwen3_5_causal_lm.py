@@ -192,6 +192,38 @@ class Qwen3_5CausalLM(CausalLM):
         )
         return hidden_states, cache
 
+    def make_generate_function(self):
+        """Create or return the compiled generation function.
+
+        The vision encoder derives tensor shapes from the values of
+        ``image_grid_thw``, so it cannot be traced by ``jax.jit`` or
+        ``tf.function``. When the backbone has a vision encoder, it is run
+        eagerly before the compiled function, and its output is passed to
+        ``generate_step()`` as ``img_embeddings``.
+        """
+        if self.generate_function is not None:
+            return self.generate_function
+
+        generate_function = super().make_generate_function()
+        # PyTorch runs `generate_step()` eagerly under `torch.no_grad()`, so
+        # the vision encoder can stay inside it.
+        if (
+            self.backbone.vision_encoder is None
+            or keras.config.backend() == "torch"
+        ):
+            return generate_function
+
+        def wrapped_generate_function(inputs, stop_token_ids=None):
+            if "pixel_values" in inputs:
+                inputs = dict(inputs)
+                inputs["img_embeddings"] = self.backbone.vision_encoder(
+                    inputs.pop("pixel_values"), inputs.pop("image_grid_thw")
+                )
+            return generate_function(inputs, stop_token_ids=stop_token_ids)
+
+        self.generate_function = wrapped_generate_function
+        return self.generate_function
+
     def generate_step(self, inputs, stop_token_ids=None):
         """A compilable generation function for a single batch.
 
@@ -199,7 +231,9 @@ class Qwen3_5CausalLM(CausalLM):
         ``pixel_values``, ``image_grid_thw``, ``vision_indices``, and
         ``position_ids``. These are consumed on the first forward pass
         (cache prefill) and then dropped for subsequent autoregressive
-        steps.
+        steps. Precomputed vision encoder outputs can be passed as
+        ``img_embeddings`` instead of ``pixel_values`` and
+        ``image_grid_thw``.
         """
         token_ids = inputs["token_ids"]
         padding_mask = inputs["padding_mask"]
@@ -209,11 +243,12 @@ class Qwen3_5CausalLM(CausalLM):
         image_grid_thw = inputs.get("image_grid_thw", None)
         vision_indices = inputs.get("vision_indices", None)
         position_ids = inputs.get("position_ids", None)
+        img_embeddings = inputs.get("img_embeddings", None)
 
         # Run vision encoder if present and we have pixel data.
-        img_embeddings = None
         if (
-            self.backbone.vision_encoder is not None
+            img_embeddings is None
+            and self.backbone.vision_encoder is not None
             and pixel_values is not None
         ):
             img_embeddings = self.backbone.vision_encoder(
