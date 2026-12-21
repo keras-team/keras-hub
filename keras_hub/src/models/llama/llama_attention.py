@@ -54,6 +54,7 @@ class LlamaAttention(keras.layers.Layer):
         # m = model dim
         # u = num query heads
         # v = num key/value heads
+        # g = num query heads per key/value head
         # h = head dim
         hidden_dim = inputs_shape[-1]
         head_dim = hidden_dim // self.num_query_heads
@@ -124,8 +125,8 @@ class LlamaAttention(keras.layers.Layer):
             dtype=self.dtype_policy,
         )
 
-        self._dot_product_equation = "bquh,bkuh->buqk"
-        self._combine_equation = "buqk,bkuh->bquh"
+        self._dot_product_equation = "bqvgh,bkvh->bvgqk"
+        self._combine_equation = "bvgqk,bkvh->bqvgh"
 
         self.built = True
 
@@ -184,11 +185,6 @@ class LlamaAttention(keras.layers.Layer):
                 )
             key, value = _compute_key_value(hidden_states)
 
-        # [batch_shape, seq_len, num_key_value_heads, head_dim]
-        # -> [batch_shape, seq_len, num_heads, head_dim]
-        key = ops.repeat(key, repeats=self.num_key_value_groups, axis=2)
-        value = ops.repeat(value, repeats=self.num_key_value_groups, axis=2)
-
         attention_output = self._compute_attention(
             query, key, value, attention_mask
         )
@@ -206,7 +202,7 @@ class LlamaAttention(keras.layers.Layer):
     def _masked_softmax(self, attention_scores, attention_mask=None):
         if attention_mask is not None:
             return self._softmax(
-                attention_scores, attention_mask[:, None, :, :]
+                attention_scores, attention_mask[:, None, None, :, :]
             )
         return self._softmax(attention_scores)
 
@@ -254,6 +250,18 @@ class LlamaAttention(keras.layers.Layer):
             )
             return attention_output
 
+        # Each group of query heads attends to one key/value head.
+        batch_size, query_length, _, head_dim = ops.shape(query)
+        query = ops.reshape(
+            query,
+            (
+                batch_size,
+                query_length,
+                self.num_key_value_heads,
+                self.num_key_value_groups,
+                head_dim,
+            ),
+        )
         attention_scores = ops.einsum(self._dot_product_equation, query, key)
 
         attention_scores = ops.multiply(
@@ -267,8 +275,10 @@ class LlamaAttention(keras.layers.Layer):
         attention_output = ops.einsum(
             self._combine_equation, attention_scores, value
         )
-
-        return attention_output
+        return ops.reshape(
+            attention_output,
+            (batch_size, query_length, self.num_query_heads, head_dim),
+        )
 
     def get_config(self):
         config = super().get_config()
