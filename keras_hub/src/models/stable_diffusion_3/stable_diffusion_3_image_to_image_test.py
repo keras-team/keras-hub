@@ -125,13 +125,13 @@ class StableDiffusion3ImageToImageTest(TestCase):
         # String input.
         prompt = ["airplane"]
         negative_prompt = [""]
-        output = image_to_image.generate(
-            {
-                "images": image,
-                "prompts": prompt,
-                "negative_prompts": negative_prompt,
-            },
-            seed=seed,
+        inputs = {
+            "images": image,
+            "prompts": prompt,
+            "negative_prompts": negative_prompt,
+        }
+        output = self.assert_generate_does_not_mutate_inputs(
+            image_to_image, inputs, seed=seed
         )
         # Int tensor input.
         prompt_ids = self.preprocessor.generate_preprocess(prompt)
