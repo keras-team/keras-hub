@@ -165,17 +165,16 @@ class LlamaAttention(keras.layers.Layer):
             return key, value
 
         if cache is not None:
-            key_cache = cache[:, 0, ...]
-            value_cache = cache[:, 1, ...]
             if cache_update_index is None:
-                key = key_cache
-                value = value_cache
+                key = cache[:, 0, ...]
+                value = cache[:, 1, ...]
             else:
                 key_update, value_update = _compute_key_value(hidden_states)
-                start = [0, cache_update_index, 0, 0]
-                key = ops.slice_update(key_cache, start, key_update)
-                value = ops.slice_update(value_cache, start, value_update)
-                cache = ops.stack((key, value), axis=1)
+                update = ops.stack((key_update, value_update), axis=1)
+                start = [0, 0, cache_update_index, 0, 0]
+                cache = ops.slice_update(cache, start, update)
+                key = cache[:, 0, ...]
+                value = cache[:, 1, ...]
         else:
             if cache_update_index is not None:
                 raise ValueError(
