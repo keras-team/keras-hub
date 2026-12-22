@@ -1,5 +1,11 @@
 """Convert Gemma4 HuggingFace checkpoints to the KerasHub preset format.
 
+Setup (from the root of a keras-hub checkout):
+    pip install -e .
+    pip install accelerate soundfile
+    # Optional, for the video checks:
+    pip install av
+
 Usage:
     python tools/checkpoint_conversion/convert_gemma4_hf_checkpoints.py \
         --preset gemma4_instruct_2b
@@ -48,8 +54,6 @@ PRESET_MAP = {
     "gemma4_31b": "google/gemma-4-31B",
     "gemma4_instruct_31b": "google/gemma-4-31B-it",
     "gemma4_instruct_31b_assistant": "google/gemma-4-31B-it-assistant",
-    "medgemma2_instruct_4b": "google/medgemma-2-E4B-it",
-    "medgemma2_instruct_26b_a4b": "google/medgemma-2-26B-A4B-it",
 }
 
 IMAGE_URL = "http://images.cocodataset.org/val2017/000000039769.jpg"
