@@ -702,7 +702,7 @@ def _tiny_medgemma2_hf_config(variant, vocab):
         eoi_token_id=vocab["<image|>"],
         boa_token_id=vocab["<|audio>"],
         audio_token_id=vocab["<|audio|>"],
-        eoa_token_index=vocab["<audio|>"],
+        eoa_token_id=vocab["<audio|>"],
         video_token_id=vocab["<|video|>"],
     )
 
