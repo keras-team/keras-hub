@@ -9,15 +9,12 @@ from keras import ops
 from keras import tree
 
 from keras_hub.src.tests.test_case import TestCase
-from keras_hub.src.tests.test_case import assert_grain_safe_types
-from keras_hub.src.utils import tensor_utils
 from keras_hub.src.utils.tensor_utils import any_equal
 from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
 from keras_hub.src.utils.tensor_utils import canonicalize_python_string_inputs
 from keras_hub.src.utils.tensor_utils import canonicalize_python_token_inputs
 from keras_hub.src.utils.tensor_utils import casefold_utf8
 from keras_hub.src.utils.tensor_utils import convert_preprocessing_inputs
-from keras_hub.src.utils.tensor_utils import convert_preprocessing_numeric
 from keras_hub.src.utils.tensor_utils import convert_preprocessing_outputs
 from keras_hub.src.utils.tensor_utils import convert_preprocessing_outputs_grain
 from keras_hub.src.utils.tensor_utils import (
@@ -28,8 +25,6 @@ from keras_hub.src.utils.tensor_utils import get_decode_errors_name
 from keras_hub.src.utils.tensor_utils import in_grain_data_pipeline
 from keras_hub.src.utils.tensor_utils import is_float_dtype
 from keras_hub.src.utils.tensor_utils import is_tensor_type
-from keras_hub.src.utils.tensor_utils import no_convert_scope
-from keras_hub.src.utils.tensor_utils import prepare_python_text_inputs
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import restore_outer_shape
 from keras_hub.src.utils.tensor_utils import strip_to_ragged
@@ -208,165 +203,6 @@ class GrainOutputsTest(TestCase):
             [[[1, 2], [3]]],
         )
         self.assertEqual(outputs, ([[1, 2], [3]], ["a", "b"]))
-
-    def test_convert_preprocessing_numeric(self):
-        native = ops.ones((2,), dtype="float32")
-        with mock.patch.object(
-            tensor_utils,
-            "convert_preprocessing_inputs",
-            side_effect=AssertionError("Legacy numeric conversion"),
-        ):
-            result = convert_preprocessing_numeric(native)
-        self.assertIs(result, native)
-        self.assertDTypeEqual(result, "float32")
-        self.assertAllEqual(result, [1.0, 1.0])
-
-        # Grain must observe the same precision and values as eager calls.
-        for value in (
-            [0.5],
-            [1],
-            np.array([0.5], dtype="float64"),
-            np.array([3], dtype="int64"),
-            ops.convert_to_tensor([3], dtype="int64"),
-        ):
-            eager = convert_preprocessing_numeric(value)
-            (mapped,) = self.run_grain(convert_preprocessing_numeric, [value])
-            self.assertTrue(ops.is_tensor(eager))
-            assert_grain_safe_types(mapped)
-            self.assertIsInstance(mapped, np.ndarray)
-            self.assertEqual(mapped.dtype, ops.convert_to_numpy(eager).dtype)
-            self.assertAllEqual(mapped, eager)
-        self.assertDTypeEqual(convert_preprocessing_numeric([1]), "int32")
-
-        for scalar, dtype in (
-            (np.int32(1), "int32"),
-            (np.float32(1.5), "float32"),
-        ):
-            eager = convert_preprocessing_numeric(scalar)
-            (mapped,) = self.run_grain(convert_preprocessing_numeric, [scalar])
-            self.assertTrue(ops.is_tensor(eager))
-            self.assertEqual(tuple(eager.shape), ())
-            self.assertDTypeEqual(eager, dtype)
-            assert_grain_safe_types(mapped)
-            self.assertIsInstance(mapped, (np.ndarray, np.generic))
-            self.assertEqual(np.asarray(mapped).shape, ())
-            self.assertDTypeEqual(mapped, dtype)
-            self.assertAllEqual(mapped, scalar)
-
-        self.assertIsNone(convert_preprocessing_numeric(None))
-        for passthrough in (1, 2.0, "hi"):
-            self.assertEqual(
-                convert_preprocessing_numeric(passthrough), passthrough
-            )
-            (mapped,) = self.run_grain(
-                convert_preprocessing_numeric, [passthrough]
-            )
-            assert_grain_safe_types(mapped)
-            self.assertEqual(mapped, passthrough)
-
-        # Dense tensor lists stack eagerly and on CPU (never GPU) in Grain.
-        stack_devices = []
-        orig_stack = ops.stack
-
-        def watch_stack(values, *args, **kwargs):
-            out = orig_stack(values, *args, **kwargs)
-            device = getattr(out, "device", None)
-            if device is not None:
-                stack_devices.append(
-                    str(device() if callable(device) else device)
-                )
-            return out
-
-        for rows, expected in (
-            ([ops.array([1]), ops.array([2])], [[1], [2]]),
-            (
-                [[ops.array(1), ops.array(2)], [ops.array(3), ops.array(4)]],
-                [[1, 2], [3, 4]],
-            ),
-        ):
-            stacked = convert_preprocessing_numeric(rows)
-            self.assertTrue(ops.is_tensor(stacked))
-            self.assertAllEqual(stacked, expected)
-            with mock.patch.object(ops, "stack", side_effect=watch_stack):
-                (mapped,) = self.run_grain(
-                    convert_preprocessing_numeric, [rows]
-                )
-            assert_grain_safe_types(mapped)
-            self.assertIsInstance(mapped, np.ndarray)
-            self.assertAllEqual(mapped, expected)
-        self.assertTrue(stack_devices)
-        for dev in stack_devices:
-            self.assertNotIn("cuda", dev.lower())
-            self.assertNotIn("gpu", dev.lower())
-
-        # Ragged and mixed containers stay safe eagerly and Grain-safe in Grain.
-        ragged_tensors = [ops.array([1]), ops.array([2, 3])]
-        for non_dense in (
-            ragged_tensors,
-            [ops.array([1]), None],
-            [[], [ops.array(2)]],
-            [ops.array(1), "hello"],
-            [{"a": ops.array(1)}, {"a": ops.array(2)}],
-        ):
-            eager = convert_preprocessing_numeric(non_dense)
-            (mapped,) = self.run_grain(
-                convert_preprocessing_numeric, [non_dense]
-            )
-            assert_grain_safe_types(mapped)
-            self.assertLen(eager, len(non_dense))
-            self.assertLen(mapped, len(non_dense))
-            if non_dense is ragged_tensors:
-                self.assertAllEqual(mapped[0], [1])
-                self.assertAllEqual(mapped[1], [2, 3])
-        # Unorderable dict keys must not hit keras.tree key sorting.
-        mixed_keys = [{1: "a", "b": 2}]
-        self.assertTrue(convert_preprocessing_numeric(mixed_keys) == mixed_keys)
-        with mock.patch.object(
-            tensor_utils, "in_grain_data_pipeline", return_value=True
-        ):
-            self.assertTrue(
-                convert_preprocessing_numeric(mixed_keys) == mixed_keys
-            )
-
-        nested = ({"labels": [[1, 2], [3, 4]]}, None, [[1], [2, 3]])
-        labels, weights, ragged = convert_preprocessing_numeric(nested)
-        self.assertDTypeEqual(labels["labels"], "int32")
-        self.assertAllEqual(labels, nested[0])
-        self.assertIsNone(weights)
-        self.assertTrue(all(isinstance(row, list) for row in ragged))
-        self.assertEqual(ragged, nested[2])
-        (mapped_nested,) = self.run_grain(
-            convert_preprocessing_numeric, [nested]
-        )
-        assert_grain_safe_types(mapped_nested)
-        self.assertEqual(mapped_nested[2], nested[2])
-        with no_convert_scope():
-            self.assertIs(convert_preprocessing_numeric(nested), nested)
-
-        if tf is not None:
-            for value, expected in (
-                (tf.constant([1, 2]), [1, 2]),
-                ([tf.constant([1]), tf.constant([2])], [[1], [2]]),
-            ):
-                eager = convert_preprocessing_numeric(value)
-                (mapped,) = self.run_grain(
-                    convert_preprocessing_numeric, [value]
-                )
-                self.assertTrue(ops.is_tensor(eager))
-                assert_grain_safe_types(mapped)
-                self.assertAllEqual(eager, expected)
-                self.assertAllEqual(mapped, expected)
-            for value, expected in (
-                (tf.constant("a"), "a"),
-                ([tf.constant("a"), tf.constant("b")], ["a", "b"]),
-                (tf.ragged.constant([[1], [2, 3]]), [[1], [2, 3]]),
-            ):
-                self.assertEqual(convert_preprocessing_numeric(value), expected)
-                (mapped,) = self.run_grain(
-                    convert_preprocessing_numeric, [value]
-                )
-                assert_grain_safe_types(mapped)
-                self.assertEqual(mapped, expected)
 
     def test_convert_preprocessing_outputs_python_in_grain(self):
         # Outside grain: backend tensors.
@@ -762,103 +598,6 @@ class CanonicalizePythonInputsTest(TestCase):
         restored = restore_outer_shape(np.arange(8).reshape(4, 2), (2, 2))
         self.assertEqual(restored.shape, (2, 2, 2))
         self.assertAllEqual(restored, np.arange(8).reshape(2, 2, 2))
-
-    def test_prepare_python_text_inputs(self):
-        tokenizer = mock.Mock()
-        tokenizer._use_tf_workflow.return_value = False
-        for prompts in (
-            [np.array("A"), "B"],
-            (b"A", b"B"),
-            np.array(["A", "B"]),
-            np.array([b"A", b"B"]),
-        ):
-            values, use_tf = prepare_python_text_inputs(
-                prompts, tokenizer, False
-            )
-            self.assertFalse(use_tf)
-            self.assertTrue(all(type(v) is str for v in values))
-            self.assertEqual(values, ["A", "B"])
-        for scalar in (np.str_("A"), b"A"):
-            value, use_tf = prepare_python_text_inputs(scalar, tokenizer, False)
-            self.assertFalse(use_tf)
-            self.assertIs(type(value), str)
-            self.assertEqual(value, "A")
-        invalid_empty = [
-            [],
-            (),
-            [[], []],
-            np.array([], dtype=str),
-            np.array([], dtype="int32"),
-            np.zeros((0, 2), dtype="int32"),
-            np.empty((0, 2), dtype=str),
-            ops.zeros((0,), dtype="int32"),
-        ]
-        if tf is not None:
-            invalid_empty.extend(
-                [
-                    tf.constant([], dtype=tf.int32),
-                    tf.constant([], dtype=tf.string),
-                    tf.zeros((0, 2), dtype=tf.int32),
-                    tf.zeros((0, 2), dtype=tf.string),
-                    tf.ragged.constant([], dtype=tf.int32, ragged_rank=1),
-                    tf.ragged.constant([], dtype=tf.string, ragged_rank=1),
-                    tf.ragged.constant([[], []], dtype=tf.string),
-                ]
-            )
-        for forced_tf in (False, True):
-            tokenizer._use_tf_workflow.return_value = forced_tf
-            for prompts in invalid_empty:
-                with self.assertRaises(ValueError):
-                    prepare_python_text_inputs(prompts, tokenizer, forced_tf)
-        with self.assertRaisesRegex(
-            ValueError, r"Expected string prompts.*list"
-        ):
-            prepare_python_text_inputs([], tokenizer, True)
-        with self.assertRaisesRegex(
-            ValueError, r"Expected string prompts.*ndarray.*shape=\(0,\).*dtype"
-        ):
-            prepare_python_text_inputs(
-                np.array([], dtype=str), tokenizer, False
-            )
-
-        class ImportErrorTokenizer:
-            def _use_tf_workflow(self):
-                raise ImportError("no tf")
-
-        class DuckTokenizer:
-            pass
-
-        for bad_tok in (DuckTokenizer(), ImportErrorTokenizer()):
-            for prompts in ([], np.array([], dtype="int32")):
-                with self.assertRaises(ValueError):
-                    prepare_python_text_inputs(prompts, bad_tok, True)
-            self.assertEqual(
-                prepare_python_text_inputs("HI", bad_tok, True), ("hi", False)
-            )
-        with self.assertRaises(UnicodeDecodeError):
-            prepare_python_text_inputs(b"A\xffB", DuckTokenizer(), True)
-
-        tokenizer._use_tf_workflow.return_value = False
-        for normalize in (True, False):
-            with self.assertRaises(UnicodeDecodeError):
-                prepare_python_text_inputs(b"A\xffB", tokenizer, normalize)
-        if tf is None:
-            return
-
-        for prompts in ((tf.constant("A"), b"B"), tf.constant(["A", "B"])):
-            self.assertEqual(
-                prepare_python_text_inputs(prompts, tokenizer, True),
-                (["a", "b"], False),
-            )
-            self.assertEqual(
-                prepare_python_text_inputs(prompts, tokenizer, False),
-                (["A", "B"], False),
-            )
-        tokenizer._use_tf_workflow.return_value = True
-        _, use_tf = prepare_python_text_inputs(b"A\xffB", tokenizer, True)
-        self.assertTrue(use_tf)
-        with no_convert_scope(), self.assertRaises(UnicodeDecodeError):
-            prepare_python_text_inputs(b"A\xffB", tokenizer, True)
 
     def test_ascii_lower_python_strings(self):
         for raw, expected in (

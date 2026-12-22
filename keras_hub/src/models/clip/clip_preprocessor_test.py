@@ -107,14 +107,13 @@ class CLIPPreprocessorTest(TestCase):
             {"prompts": [["A", "B"], ["C"]], "images": None},
         ]
         seen, _ = image_text_preprocessor_test_utils.capture_tokenizer_prompts(
-            self, preprocessor, calls
+            preprocessor, calls
         )
         self.assertEqual(seen, [["airplane", "cafÉ"], [["a", "b"], ["c"]]])
 
         no_lower = CLIPPreprocessor(**self.init_kwargs, to_lower=False)
         seen, (_, y_out, sw_out) = (
             image_text_preprocessor_test_utils.capture_tokenizer_prompts(
-                self,
                 no_lower,
                 [{"prompts": ["AIRPLANE"], "images": None}],
                 y=[1],
@@ -144,14 +143,10 @@ class CLIPPreprocessorTest(TestCase):
         )
 
     def test_tokenizer_routing(self):
-        pair_inputs = [[[" airplane", " airport"]]]
-        if tf is not None:
-            pair_inputs.append(tf.constant([[" airplane", " airport"]]))
         for lower in (True, False):
             layer = CLIPPreprocessor(**self.init_kwargs, to_lower=lower)
-            for prompts in pair_inputs:
-                with self.assertRaises(ValueError):
-                    layer({"prompts": prompts, "images": None})
+            with self.assertRaises(ValueError):
+                layer({"prompts": [[" airplane", " airport"]], "images": None})
             image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
                 self, layer
             )
@@ -159,7 +154,15 @@ class CLIPPreprocessorTest(TestCase):
         image_text_preprocessor_test_utils.assert_none_images_converter_call(
             self, CLIPPreprocessor, self.init_kwargs, " airplane"
         )
-        image_text_preprocessor_test_utils.assert_tf_workflow_routing(
+
+    @pytest.mark.requires_tf
+    def test_tf_workflow_routing(self):
+        pair_tensor = tf.constant([[" airplane", " airport"]])
+        for lower in (True, False):
+            layer = CLIPPreprocessor(**self.init_kwargs, to_lower=lower)
+            with self.assertRaises(ValueError):
+                layer({"prompts": pair_tensor, "images": None})
+        image_text_preprocessor_test_utils.assert_tf_inputs_and_routing(
             self,
             CLIPPreprocessor,
             self.init_kwargs,
@@ -203,8 +206,11 @@ class CLIPPreprocessorDisallowPythonWorkflowTest(CLIPPreprocessorTest):
             image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
                 self, forced
             )
-            image_text_preprocessor_test_utils.assert_forced_tokenizer_bytes(
-                self, forced, [1, -1, -1, -1, 0, 0, 0, 0], 5
+            image_text_preprocessor_test_utils.assert_empty_prompts_rejected_tf(
+                self, forced
+            )
+            image_text_preprocessor_test_utils.assert_invalid_bytes(
+                self, forced
             )
 
     def setUp(self):

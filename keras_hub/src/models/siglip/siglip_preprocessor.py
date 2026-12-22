@@ -147,9 +147,8 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
 
         Returns a `tf.Tensor` when TensorFlow is installed, or Python strings
         (a `str` or nested `list` of `str`) otherwise. Subclasses or instances
-        that override this method route through `_call_tf` when TensorFlow is
-        installed (outside `no_convert_scope()`) so overrides keep receiving
-        `tf.Tensor` inputs, and run directly on Python inputs otherwise.
+        that override this method receive `tf.Tensor` inputs when TensorFlow is
+        installed, and Python inputs otherwise.
         """
         if tf is not None:
             return self._canonicalize_inputs_tf(inputs)
@@ -161,8 +160,7 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
             is not SigLIPPreprocessor.canonicalize_inputs
         )
         if has_custom_canonicalizer:
-            # Preserve tensor inputs for existing overrides. Never retry an
-            # exception raised by a user-supplied canonicalizer.
+            # Preserve tensor inputs for existing overrides.
             if tf is not None and not in_no_convert_scope():
                 return self._call_tf(
                     x, y, sample_weight, sequence_length=sequence_length

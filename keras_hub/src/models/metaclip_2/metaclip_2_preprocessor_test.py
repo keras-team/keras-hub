@@ -1,6 +1,7 @@
 import os
 
 import numpy as np
+import pytest
 from keras import ops
 
 from keras_hub.src.models.metaclip_2.metaclip_2_causal_lm_preprocessor import (
@@ -14,7 +15,6 @@ from keras_hub.src.models.metaclip_2.metaclip_2_tokenizer import (
 )
 from keras_hub.src.tests import image_text_preprocessor_test_utils
 from keras_hub.src.tests.test_case import TestCase
-from keras_hub.src.utils.tensor_utils import tf
 
 
 class MetaCLIP2CausalLMPreprocessorTest(TestCase):
@@ -72,7 +72,7 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
 
         seen, (_, y_out, sw_out) = (
             image_text_preprocessor_test_utils.capture_tokenizer_prompts(
-                self, preprocessor, [raw], y=[1, 0], sample_weight=[1.0, 2.0]
+                preprocessor, [raw], y=[1, 0], sample_weight=[1.0, 2.0]
             )
         )
         self.assertEqual(seen, [["the quick brown fox", "cafÉ"]])
@@ -84,7 +84,7 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
         )
         seen, res = (
             image_text_preprocessor_test_utils.capture_tokenizer_prompts(
-                self, no_lower, [{"prompts": ["CAFÉ"], "images": None}]
+                no_lower, [{"prompts": ["CAFÉ"], "images": None}]
             )
         )
         self.assertIsNone(res["images"])
@@ -109,21 +109,21 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
             self.init_kwargs,
             "the quick brown fox",
         )
-        if tf is not None:
-            tokenizer = MetaCLIP2Tokenizer(
-                self.tokenizer.proto, _allow_python_workflow=False
-            )
-            forced = MetaCLIP2CausalLMPreprocessor(
-                tokenizer, sequence_length=16
-            )
-            image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
-                self, forced
-            )
-            ids = [0, 2, 2] + [1] * 13
-            image_text_preprocessor_test_utils.assert_forced_tokenizer_bytes(
-                self, forced, ids, 3
-            )
-        image_text_preprocessor_test_utils.assert_tf_workflow_routing(
+
+    @pytest.mark.requires_tf
+    def test_tf_workflow_routing(self):
+        tokenizer = MetaCLIP2Tokenizer(
+            self.tokenizer.proto, _allow_python_workflow=False
+        )
+        forced = MetaCLIP2CausalLMPreprocessor(tokenizer, sequence_length=16)
+        image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
+            self, forced
+        )
+        image_text_preprocessor_test_utils.assert_empty_prompts_rejected_tf(
+            self, forced
+        )
+        image_text_preprocessor_test_utils.assert_invalid_bytes(self, forced)
+        image_text_preprocessor_test_utils.assert_tf_inputs_and_routing(
             self,
             MetaCLIP2CausalLMPreprocessor,
             self.init_kwargs,

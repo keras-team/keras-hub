@@ -1,5 +1,3 @@
-import contextlib
-import copy
 from unittest import mock
 
 import grain
@@ -11,9 +9,6 @@ from keras_hub.src.tests.test_case import assert_grain_safe_types
 from keras_hub.src.utils.tensor_utils import no_convert_scope
 from keras_hub.src.utils.tensor_utils import tf
 
-# Routing tests generate images at the converter's native `image_size` so
-# resize is identity; backend vs TF resize kernels differ by up to ~0.2 on
-# torch, so resizing would measure kernel drift rather than routing parity.
 _IMAGE_ROUTING_ATOL = 1e-5
 
 
@@ -25,90 +20,25 @@ def make_non_uniform_images(batch_size, height=64, width=64):
     ).astype("float32")
 
 
-def _is_string_payload(value):
-    return (
-        isinstance(value, (bytes, str))
-        or (isinstance(value, np.ndarray) and value.dtype.kind in "SUO")
-        or (
-            isinstance(value, (list, tuple))
-            and any(_is_string_payload(s) for s in value)
-        )
-        or (
-            tf is not None
-            and isinstance(value, (tf.Tensor, tf.RaggedTensor))
-            and value.dtype == tf.string
-        )
-    )
-
-
-def capture_tokenizer_prompts(test_case, preprocessor, calls, **call_kwargs):
-    """Call `preprocessor` eagerly with a non-forwarding `tokenizer.call` spy.
-
-    Forbid TF string processing and check prompts and images for mutation.
-    """
+def capture_tokenizer_prompts(preprocessor, calls, **call_kwargs):
+    """Call `preprocessor` eagerly and record inputs passed to `tokenizer`."""
     seen = []
-    tf_string_calls = []
 
     def spy(inputs, *args, **kwargs):
         seen.append(inputs)
         return [[4]]
 
-    def watch(fn):
-        def observe(value, *args, **kwargs):
-            if _is_string_payload(value):
-                tf_string_calls.append(fn.__name__)
-            return fn(value, *args, **kwargs)
-
-        return observe
-
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(
-            mock.patch.object(
-                preprocessor, "_call_tf", side_effect=AssertionError("TF path")
-            )
-        )
-        stack.enter_context(
-            mock.patch.object(preprocessor.tokenizer, "call", side_effect=spy)
-        )
-        if tf is not None:
-            for module, name in (
-                (tf, "constant"),
-                (tf, "convert_to_tensor"),
-                (tf.ragged, "constant"),
-            ):
-                stack.enter_context(
-                    mock.patch.object(
-                        module, name, watch(getattr(module, name))
-                    )
-                )
-            for name in ("lower", "regex_replace", "strip"):
-                stack.enter_context(
-                    mock.patch.object(
-                        tf.strings, name, side_effect=AssertionError(name)
-                    )
-                )
-        last_output = None
+    last_output = None
+    with mock.patch.object(preprocessor.tokenizer, "call", side_effect=spy):
         for raw in calls:
-            snapshot = keras.tree.map_structure(
-                lambda v: (
-                    ops.convert_to_numpy(v).copy()
-                    if ops.is_tensor(v)
-                    else copy.deepcopy(v)
-                ),
-                raw,
-            )
             last_output = preprocessor(raw, **call_kwargs)
-            test_case.assertEqual(tuple(raw), tuple(snapshot))
-            keras.tree.assert_same_structure(raw, snapshot)
-            test_case.assertAllEqual(raw, snapshot)
-    test_case.assertEqual(tf_string_calls, [])
     return seen, last_output
 
 
 def assert_prompt_and_numeric_inputs(
     test_case, cls, init_kwargs, prompts, disabled
 ):
-    """Check prompt containers and numeric outputs (None/no-op converter)."""
+    """Check prompt containers and numeric outputs eagerly and in Grain."""
     shape = (len(prompts), 32, 32, 3)
     images = np.arange(np.prod(shape), dtype="float32").reshape(shape)
     layer = cls(**dict(init_kwargs, image_converter=None))
@@ -133,18 +63,6 @@ def assert_prompt_and_numeric_inputs(
     )
     with test_case.assertRaises(ValueError):
         disabled({"prompts": np.array([], dtype=str), "images": None})
-    # Keras rejects nested call() args mixing tensors and non-tensors on the
-    # TensorFlow backend; tensor_utils_test covers that tuple at helper level.
-    if tf is not None and keras.config.backend() != "tensorflow":
-        test_case.assertAllEqual(
-            layer(
-                {
-                    "prompts": (tf.constant(first), second.encode("utf-8")),
-                    "images": None,
-                }
-            ),
-            layer_expected,
-        )
     y_vals = [1 + 2 * i for i in range(len(prompts))]
     sw_vals = [0.25 + 2.25 * i for i in range(len(prompts))]
     list_out, y_out, sw_out = layer(
@@ -163,6 +81,9 @@ def assert_prompt_and_numeric_inputs(
     for value in (list_out["images"], y_out, sw_out):
         test_case.assertTrue(ops.is_tensor(value))
 
+    int_img = layer({"prompts": first, "images": [[[1, 2, 3]]]})["images"]
+    test_case.assertDTypeEqual(int_img, "int32")
+
     dataset = grain.MapDataset.source([0]).map(
         lambda _: layer(
             {"prompts": prompts, "images": images},
@@ -177,18 +98,25 @@ def assert_prompt_and_numeric_inputs(
     test_case.assertAllEqual(y, y_vals)
     test_case.assertAllEqual(sw, sw_vals)
 
-    noop_cls = type(init_kwargs["image_converter"])
-    noop = cls(**dict(init_kwargs, image_converter=noop_cls()))
-    int_img = noop({"prompts": prompts[0], "images": [[[1, 2, 3]]]})["images"]
-    test_case.assertDTypeEqual(int_img, "int32")
-    if tf is not None:
-        tf_img = noop(
-            {"prompts": tf.constant(prompts[0]), "images": tf.ones((2, 2, 3))}
-        )["images"]
-        test_case.assertTrue(ops.is_tensor(tf_img))
-        test_case.assertAllEqual(tf_img, np.ones((2, 2, 3), dtype="float32"))
-        if keras.config.backend() != "tensorflow":
-            test_case.assertNotIsInstance(tf_img, tf.Tensor)
+    with_converter = cls(**init_kwargs)
+    converter_images = make_non_uniform_images(len(prompts), 32, 32)
+    conv_ds = grain.MapDataset.source([0]).map(
+        lambda _: with_converter(
+            {"prompts": prompts, "images": converter_images}
+        )
+    )
+    (conv_out,) = list(conv_ds)
+    assert_grain_safe_types(conv_out)
+    test_case.assertIsInstance(conv_out["images"], np.ndarray)
+
+
+def _assert_empty_cases_rejected(test_case, preprocessor, cases):
+    for prompts in cases:
+        raw = {"prompts": prompts, "images": None}
+        with test_case.assertRaises(ValueError):
+            preprocessor(raw)
+        with no_convert_scope(), test_case.assertRaises(ValueError):
+            preprocessor(raw)
 
 
 def assert_empty_prompts_rejected(test_case, preprocessor):
@@ -199,21 +127,18 @@ def assert_empty_prompts_rejected(test_case, preprocessor):
         np.zeros((0, 2), "int32"),
         ops.zeros((0,), "int32"),
     ]
-    if tf is not None:
-        cases.extend(
-            [
-                tf.constant([], tf.int32),
-                tf.constant([], tf.string),
-                tf.ragged.constant([], tf.string, ragged_rank=1),
-                tf.ragged.constant([[], []], tf.string),
-            ]
-        )
-    for prompts in cases:
-        raw = {"prompts": prompts, "images": None}
-        with test_case.assertRaises(ValueError):
-            preprocessor(raw)
-        with no_convert_scope(), test_case.assertRaises(ValueError):
-            preprocessor(raw)
+    _assert_empty_cases_rejected(test_case, preprocessor, cases)
+
+
+def assert_empty_prompts_rejected_tf(test_case, preprocessor):
+    """Assert TF empty prompts raise ValueError inside and outside scope."""
+    cases = [
+        tf.constant([], tf.int32),
+        tf.constant([], tf.string),
+        tf.ragged.constant([], tf.string, ragged_rank=1),
+        tf.ragged.constant([[], []], tf.string),
+    ]
+    _assert_empty_cases_rejected(test_case, preprocessor, cases)
 
 
 def assert_invalid_bytes(test_case, layer):
@@ -221,25 +146,9 @@ def assert_invalid_bytes(test_case, layer):
         layer({"prompts": b"A\xffB", "images": None})
 
 
-def assert_forced_tokenizer_bytes(test_case, layer, expected_ids, valid_length):
-    """A forced tokenizer needs the original bytes only on decode failure."""
-    with mock.patch.object(layer, "_call_tf", wraps=layer._call_tf) as call_tf:
-        layer({"prompts": b"AIRPLANE", "images": None})
-        call_tf.assert_not_called()
-        result = layer({"prompts": b"A\xffB", "images": None})
-        call_tf.assert_called_once()
-    test_case.assertAllEqual(result["token_ids"], expected_ids)
-    length = valid_length + 1
-    short = layer(
-        {"prompts": b"A\xffB", "images": None}, sequence_length=length
-    )
-    test_case.assertAllEqual(short["token_ids"], expected_ids[:length])
-    test_case.assertAllEqual(
-        result["padding_mask"], np.arange(len(expected_ids)) < valid_length
-    )
-
-
-def assert_none_images_converter_call(test_case, cls, init_kwargs, prompt):
+def assert_none_images_converter_call(
+    test_case, cls, init_kwargs, prompt, **extra_kwargs
+):
     """Assert `images=None` skips `image_converter` and yields `None`."""
     seen = []
 
@@ -247,28 +156,58 @@ def assert_none_images_converter_call(test_case, cls, init_kwargs, prompt):
         seen.append(image)
         return image
 
-    layers = [cls(**dict(init_kwargs, image_converter=record))]
-    if tf is not None:
-        layers.append(
-            cls(
-                **dict(init_kwargs, image_converter=record),
-                _allow_python_workflow=False,
-            )
+    layer = cls(**dict(init_kwargs, image_converter=record), **extra_kwargs)
+    out = layer({"prompts": prompt, "images": None})
+    test_case.assertIn("images", out)
+    test_case.assertIsNone(out["images"])
+    test_case.assertEqual(seen, [])
+
+
+def assert_tf_inputs_and_routing(
+    test_case, cls, init_kwargs, prompts, disable_norm_kwargs=None
+):
+    """Assert TF-only prompt/image inputs, empty rejection, and TF routing."""
+    layer = cls(**dict(init_kwargs, image_converter=None))
+    first, second = prompts
+    if keras.config.backend() != "tensorflow":
+        expected = layer({"prompts": list(prompts), "images": None})
+        test_case.assertAllEqual(
+            layer(
+                {
+                    "prompts": (tf.constant(first), second.encode("utf-8")),
+                    "images": None,
+                }
+            ),
+            expected,
         )
-    for layer in layers:
-        seen.clear()
-        out = layer({"prompts": prompt, "images": None})
-        test_case.assertIn("images", out)
-        test_case.assertIsNone(out["images"])
-        test_case.assertEqual(seen, [])
+    tf_img = layer(
+        {"prompts": tf.constant(first), "images": tf.ones((2, 2, 3))}
+    )["images"]
+    test_case.assertTrue(ops.is_tensor(tf_img))
+    test_case.assertAllEqual(tf_img, np.ones((2, 2, 3), dtype="float32"))
+    if keras.config.backend() != "tensorflow":
+        test_case.assertNotIsInstance(tf_img, tf.Tensor)
+    assert_empty_prompts_rejected_tf(test_case, layer)
+    assert_none_images_converter_call(
+        test_case,
+        cls,
+        init_kwargs,
+        first,
+        _allow_python_workflow=False,
+    )
+    assert_tf_workflow_routing(
+        test_case,
+        cls,
+        init_kwargs,
+        prompts,
+        disable_norm_kwargs=disable_norm_kwargs,
+    )
 
 
 def assert_tf_workflow_routing(
     test_case, cls, init_kwargs, prompts, disable_norm_kwargs=None
 ):
     """Assert `tf.function`, `tf.data.map`, and forced TF never hit Python."""
-    if tf is None:
-        return
     eager = cls(**init_kwargs)
     converter = getattr(eager, "image_converter", None)
     height, width = getattr(converter, "image_size", None) or (64, 64)

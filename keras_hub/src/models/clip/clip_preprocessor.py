@@ -103,7 +103,6 @@ class CLIPPreprocessor(CausalLMPreprocessor):
         )
         self.built = True
 
-    # Kept per class: @preprocessing_function wraps CLIP with its normalizer.
     def _call_python(self, x, y=None, sample_weight=None, sequence_length=None):
         return call_image_text_python(
             self, x, y, sample_weight, sequence_length, normalize=self.to_lower
