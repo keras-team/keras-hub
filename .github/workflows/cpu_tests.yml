@@ -58,11 +58,6 @@ jobs:
     - name: Install dependencies
       run: |
           pip install -r requirements.txt --progress-bar off
-          # Swap TF_CPU_PACKAGE to e.g. "tensorflow-cpu==2.22.1rc0" once RC0 is published.
-          TF_CPU_PACKAGE="https://storage.googleapis.com/tensorflow-public-build-artifacts/prod/tensorflow/official/release/versions/linux_x86_cpu/wheel_py312/88/20261218-150558/github/tensorflow/build_output/tensorflow_cpu-2.22.0.dev0%2Bselfbuilt-cp312-cp312-manylinux_2_27_x86_64.whl"
-          pip uninstall -y tensorflow tensorflow-cpu
-          pip install --no-deps --force-reinstall --no-cache-dir --progress-bar off "${TF_CPU_PACKAGE}"
-          python3 -c "import tensorflow as tf; print('Verified TF CPU:', tf.__version__, tf.__git_version__)"
           pip install --no-deps -e "." --progress-bar off
     - name: Pin Keras 3.15
       if: ${{ matrix.config.version == 'keras-3.15'}}

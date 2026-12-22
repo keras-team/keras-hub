@@ -87,13 +87,6 @@ jobs:
     - name: Install dependencies
       run: |
         pip install -r requirements-${{ matrix.backend }}-cuda.txt --progress-bar off --timeout 1000
-        if [ "${{ matrix.backend }}" = "tensorflow" ]; then
-          # Swap TF_PACKAGE to e.g. "tensorflow==2.22.1rc0" once RC0 is published.
-          TF_PACKAGE="https://storage.googleapis.com/tensorflow-public-build-artifacts/prod/tensorflow/official/release/versions/linux_x86_cuda/wheel_py312/95/20261218-150533/github/tensorflow/build_output/tensorflow-2.22.0.dev0%2Bselfbuilt-cp312-cp312-manylinux_2_27_x86_64.whl"
-          pip uninstall -y tensorflow tensorflow-cpu
-          pip install --no-deps --force-reinstall --no-cache-dir --progress-bar off "${TF_PACKAGE}"
-          python3 -c "import tensorflow as tf; print('Verified TF:', tf.__version__, tf.__git_version__)"
-        fi
         pip install --no-deps -e "." --progress-bar off
 
     - name: Pin Keras Nightly
