@@ -196,4 +196,34 @@ backbone_presets = {
         },
         "kaggle_handle": "kaggle://keras/cellgemma/keras/cellgemma_e4b/1",
     },
+    "medgemma2_instruct_4b": {
+        "metadata": {
+            "description": (
+                "MedGemma 2 4B instruction-tuned model: Gemma 4 E4B "
+                "(4.5B effective parameters, 42-layer, Per-Layer Embeddings) "
+                "post-trained for medical text, image and audio "
+                "comprehension, optimized for medical applications that "
+                "involve a text generation component."
+            ),
+            "params": 7941101802,
+            "path": "gemma4",
+        },
+        "kaggle_handle": "kaggle://keras/medgemma/keras/medgemma2_instruct_4b/1",
+    },
+    "medgemma2_instruct_26b_a4b": {
+        "metadata": {
+            "description": (
+                "MedGemma 2 26B A4B instruction-tuned model: Gemma 4 26B A4B "
+                "Mixture-of-Experts (MoE) model (26B total, ~4B active "
+                "parameters per token, 30-layer) post-trained for medical "
+                "text and image comprehension, optimized for medical "
+                "applications that involve a text generation component."
+            ),
+            "params": 25805936206,
+            "path": "gemma4",
+        },
+        "kaggle_handle": (
+            "kaggle://keras/medgemma/keras/medgemma2_instruct_26b_a4b/1"
+        ),
+    },
 }

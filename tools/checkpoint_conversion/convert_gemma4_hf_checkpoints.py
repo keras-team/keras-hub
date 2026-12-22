@@ -2,8 +2,7 @@
 
 Usage:
     python tools/checkpoint_conversion/convert_gemma4_hf_checkpoints.py \
-        --preset gemma4_instruct_2b \
-        --save_dtype bfloat16
+        --preset gemma4_instruct_2b
 """
 
 import contextlib
@@ -49,6 +48,8 @@ PRESET_MAP = {
     "gemma4_31b": "google/gemma-4-31B",
     "gemma4_instruct_31b": "google/gemma-4-31B-it",
     "gemma4_instruct_31b_assistant": "google/gemma-4-31B-it-assistant",
+    "medgemma2_instruct_4b": "google/medgemma-2-E4B-it",
+    "medgemma2_instruct_26b_a4b": "google/medgemma-2-26B-A4B-it",
 }
 
 IMAGE_URL = "http://images.cocodataset.org/val2017/000000039769.jpg"
