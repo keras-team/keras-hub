@@ -3,6 +3,7 @@ import os
 import tempfile
 
 import numpy as np
+import pytest
 import torch
 from absl.testing import parameterized
 from keras import ops
@@ -702,7 +703,7 @@ def _tiny_medgemma2_hf_config(variant, vocab):
         eoi_token_id=vocab["<image|>"],
         boa_token_id=vocab["<|audio>"],
         audio_token_id=vocab["<|audio|>"],
-        eoa_token_id=vocab["<audio|>"],
+        eoa_token_index=vocab["<audio|>"],
         video_token_id=vocab["<|video|>"],
     )
 
@@ -750,20 +751,27 @@ def _count_hf_params_and_buffers(hf_model):
 def _text_only_backbone_inputs(backbone, token_ids, padding_mask):
     """Backbone inputs for a text-only prompt, with empty media inputs."""
     batch_size, sequence_length = token_ids.shape
-    patch_size = backbone.vision_encoder.patch_size
     inputs = {
         "token_ids": token_ids,
         "padding_mask": padding_mask,
         "position_ids": np.tile(
             np.arange(sequence_length, dtype="int32"), (batch_size, 1)
         ),
-        "pixel_values": np.zeros(
-            (batch_size, 0, 1, 3 * patch_size**2), dtype="float32"
-        ),
-        "pixel_position_ids": np.zeros((batch_size, 0, 1, 2), dtype="int32"),
-        "vision_indices": np.zeros((batch_size, 0), dtype="int32"),
-        "vision_mask": np.zeros_like(token_ids),
     }
+    if backbone.vision_encoder is not None:
+        patch_size = backbone.vision_encoder.patch_size
+        inputs.update(
+            {
+                "pixel_values": np.zeros(
+                    (batch_size, 0, 1, 3 * patch_size**2), dtype="float32"
+                ),
+                "pixel_position_ids": np.zeros(
+                    (batch_size, 0, 1, 2), dtype="int32"
+                ),
+                "vision_indices": np.zeros((batch_size, 0), dtype="int32"),
+                "vision_mask": np.zeros_like(token_ids),
+            }
+        )
     if backbone.audio_encoder is not None:
         feat_size = backbone.audio_encoder.input_feat_size
         inputs.update(
@@ -777,6 +785,34 @@ def _text_only_backbone_inputs(backbone, token_ids, padding_mask):
             }
         )
     return inputs
+
+
+def _write_tiny_hf_checkpoint(temp_dir, variant):
+    """Save a random tiny HF MedGemma 2-style checkpoint to a dir."""
+    tokenizer_dict = _gemma4_multimodal_tokenizer_dict()
+    vocab = tokenizer_dict["model"]["vocab"]
+    hf_config = _tiny_medgemma2_hf_config(variant, vocab)
+    torch.manual_seed(0)
+    hf_model = Gemma4ForConditionalGeneration(hf_config).eval()
+    # Perturb every parameter (including norms and scalars that are
+    # initialized to constants) so that a wrongly ported weight changes
+    # the logits.
+    with torch.no_grad():
+        for param in hf_model.parameters():
+            param.add_(torch.randn_like(param) * 0.1)
+    preset = tempfile.mkdtemp(dir=temp_dir)
+    hf_model.save_pretrained(preset)
+    with open(os.path.join(preset, "tokenizer.json"), "w") as f:
+        json.dump(tokenizer_dict, f)
+    with open(os.path.join(preset, "processor_config.json"), "w") as f:
+        json.dump(_tiny_processor_config(variant == "4b"), f)
+    # Reload the HF reference from the saved checkpoint in float32, like
+    # `convert_gemma4_hf_checkpoints.py`, so that HF and KerasHub logits
+    # are computed from the same weights in the same dtype.
+    hf_model = Gemma4ForConditionalGeneration.from_pretrained(
+        preset, dtype=torch.float32
+    ).eval()
+    return preset, hf_model, vocab
 
 
 class ConvertMedGemma2Test(TestCase, parameterized.TestCase):
@@ -843,45 +879,22 @@ class ConvertMedGemma2Test(TestCase, parameterized.TestCase):
         self.assertTrue(vision_encoder.standardize)
         self.assertIsNone(kwargs["audio_encoder"])
 
-    def _write_tiny_hf_checkpoint(self, variant):
-        """Save a random tiny HF MedGemma 2-style checkpoint to a dir."""
-        tokenizer_dict = _gemma4_multimodal_tokenizer_dict()
-        vocab = tokenizer_dict["model"]["vocab"]
-        hf_config = _tiny_medgemma2_hf_config(variant, vocab)
-        torch.manual_seed(0)
-        hf_model = Gemma4ForConditionalGeneration(hf_config).eval()
-        # Perturb every parameter (including norms and scalars that are
-        # initialized to constants) so that a wrongly ported weight changes
-        # the logits.
-        with torch.no_grad():
-            for param in hf_model.parameters():
-                param.add_(torch.randn_like(param) * 0.1)
-        preset = tempfile.mkdtemp(dir=self.get_temp_dir())
-        hf_model.save_pretrained(preset)
-        with open(os.path.join(preset, "tokenizer.json"), "w") as f:
-            json.dump(tokenizer_dict, f)
-        with open(os.path.join(preset, "processor_config.json"), "w") as f:
-            json.dump(_tiny_processor_config(variant == "4b"), f)
-        # Reload the HF reference from the saved checkpoint in float32, like
-        # `convert_gemma4_hf_checkpoints.py`, so that HF and KerasHub logits
-        # are computed from the same weights in the same dtype.
-        hf_model = Gemma4ForConditionalGeneration.from_pretrained(
-            preset, dtype=torch.float32
-        ).eval()
-        return preset, hf_model, vocab
-
     @parameterized.named_parameters(("4b", "4b"), ("26b_a4b", "26b_a4b"))
     def test_load_tiny_hf_checkpoint(self, variant):
-        preset, hf_model, vocab = self._write_tiny_hf_checkpoint(variant)
-        causal_lm = Gemma4CausalLM.from_preset(preset, dtype="float32")
-        backbone = causal_lm.backbone
+        # Loads the backbone and tokenizer only, so that the weight conversion
+        # is also tested without TensorFlow (the preprocessor needs it, see
+        # `test_load_tiny_hf_checkpoint_preprocessor`).
+        preset, hf_model, vocab = _write_tiny_hf_checkpoint(
+            self.get_temp_dir(), variant
+        )
+        backbone = Gemma4Backbone.from_preset(preset, dtype="float32")
+        tokenizer = Gemma4Tokenizer.from_preset(preset)
         self.assertEqual(
             {p.dtype for p in hf_model.parameters()}, {torch.float32}
         )
         self.assertEqual({w.dtype for w in backbone.weights}, {"float32"})
 
         # Configuration.
-        self.assertIsInstance(backbone, Gemma4Backbone)
         self.assertEqual(backbone.vocabulary_size, len(vocab))
         self.assertEqual(backbone.num_layers, 4)
         self.assertIsNotNone(backbone.vision_encoder)
@@ -894,10 +907,7 @@ class ConvertMedGemma2Test(TestCase, parameterized.TestCase):
             self.assertEqual(backbone.num_experts, 4)
             self.assertIsNone(backbone.audio_encoder)
 
-        # Tokenizer and preprocessor.
-        preprocessor = causal_lm.preprocessor
-        tokenizer = preprocessor.tokenizer
-        self.assertIsInstance(tokenizer, Gemma4Tokenizer)
+        # Tokenizer.
         self.assertEqual(tokenizer.start_token_id, vocab["<bos>"])
         self.assertEqual(tokenizer.end_token_id, vocab["<eos>"])
         self.assertEqual(tokenizer.image_placeholder_id, vocab["<|image|>"])
@@ -917,14 +927,6 @@ class ConvertMedGemma2Test(TestCase, parameterized.TestCase):
                 vocab["<turn|>"],
             ],
         )
-        image_converter = preprocessor.image_converter
-        self.assertIsNotNone(image_converter)
-        self.assertAllClose(image_converter.scale, [1 / 255] * 3)
-        self.assertAllClose(image_converter.offset, [0.0] * 3)
-        if variant == "4b":
-            self.assertIsNotNone(preprocessor.audio_converter)
-        else:
-            self.assertIsNone(preprocessor.audio_converter)
 
         # Weight conversion: parameter count and logits match HF.
         self.assertEqual(
@@ -962,7 +964,7 @@ class ConvertMedGemma2Test(TestCase, parameterized.TestCase):
                 max_new_tokens=num_new_tokens,
                 do_sample=False,
             ).numpy()
-        causal_lm.preprocessor = None
+        causal_lm = Gemma4CausalLM(backbone=backbone, preprocessor=None)
         causal_lm.compile(sampler="greedy")
         generate_inputs = {
             "token_ids": np.pad(token_ids, ((0, 0), (0, num_new_tokens))),
@@ -974,3 +976,27 @@ class ConvertMedGemma2Test(TestCase, parameterized.TestCase):
         self.assertAllEqual(
             ops.convert_to_numpy(keras_generated["token_ids"]), hf_generated
         )
+
+
+@pytest.mark.requires_tf
+class ConvertMedGemma2PreprocessorTest(TestCase, parameterized.TestCase):
+    @parameterized.named_parameters(("4b", "4b"), ("26b_a4b", "26b_a4b"))
+    def test_load_tiny_hf_checkpoint_preprocessor(self, variant):
+        preset, _, vocab = _write_tiny_hf_checkpoint(
+            self.get_temp_dir(), variant
+        )
+        causal_lm = Gemma4CausalLM.from_preset(preset, dtype="float32")
+        self.assertIsInstance(causal_lm.backbone, Gemma4Backbone)
+        preprocessor = causal_lm.preprocessor
+        self.assertIsInstance(preprocessor.tokenizer, Gemma4Tokenizer)
+        self.assertEqual(
+            preprocessor.tokenizer.image_placeholder_id, vocab["<|image|>"]
+        )
+        image_converter = preprocessor.image_converter
+        self.assertIsNotNone(image_converter)
+        self.assertAllClose(image_converter.scale, [1 / 255] * 3)
+        self.assertAllClose(image_converter.offset, [0.0] * 3)
+        if variant == "4b":
+            self.assertIsNotNone(preprocessor.audio_converter)
+        else:
+            self.assertIsNone(preprocessor.audio_converter)
