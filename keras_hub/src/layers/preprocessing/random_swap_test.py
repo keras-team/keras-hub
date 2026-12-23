@@ -7,9 +7,9 @@ import numpy as np
 import pytest
 from absl import flags
 
-from keras_hub.src.layers.preprocessing import random_swap as random_swap_module
 from keras_hub.src.layers.preprocessing.random_swap import RandomSwap
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils import tensor_utils
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -106,6 +106,19 @@ class RandomSwapTest(TestCase):
         output = tf.strings.reduce_join(augmented, separator=" ", axis=-1)
         exp_output = ["I Hey like", "and Keras Tensorflow"]
         self.assertAllEqual(output, exp_output)
+
+    def test_python_skip_options(self):
+        inputs = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
+        expected = [["I", "Hey", "like"], ["and", "Keras", "Tensorflow"]]
+        kwargs = dict(rate=0.9, max_swaps=3, seed=3)
+        augmenter = RandomSwap(skip_list=["Tensorflow", "like"], **kwargs)
+        self.assertEqual(augmenter(inputs), expected)
+
+        def skip_py_fn(word):
+            return word in ("Tensorflow", "like")
+
+        augmenter = RandomSwap(skip_py_fn=skip_py_fn, **kwargs)
+        self.assertEqual(augmenter(inputs), expected)
 
     @pytest.mark.requires_tf
     def test_augment_first_batch_second(self):
@@ -274,50 +287,14 @@ class RandomSwapTest(TestCase):
                 # must permute each row without adding or losing tokens.
                 self.assertEqual(sorted(out_row), sorted(row))
 
-    def test_skip_fn_swap(self):
-        def protect(token):
-            if tf is not None:
-                self.assertEqual(token.dtype, tf.string)
-                self.assertEqual(token.shape.rank, 0)
-                return (token == "like") | (token == "Tensorflow")
-            self.assertIsInstance(token, str)
-            return token in ("like", "Tensorflow")
+    def test_skip_fn_requires_tensorflow(self):
+        # `skip_fn` forces the TensorFlow path, so the layer asserts at
+        # construction rather than failing cryptically on first call.
+        def skip_fn(word):
+            return tf.equal(word, "like")
 
-        rows = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
-        kwargs = dict(rate=0.9, max_swaps=3, seed=11 if tf is not None else 3)
-        augmenter = RandomSwap(skip_fn=protect, **kwargs)
-        output = augmenter(rows)
-        self.assertEqual(output[0], ["I", "Hey", "like"])
-        if tf is not None:
-            self.assertEqual(output[1], rows[1])
-        else:
-            self.assertEqual(output[1], ["and", "Keras", "Tensorflow"])
-
-    def test_skip_fn_python_fallback(self):
-        # Without TensorFlow, `skip_fn` runs on the Python path. Patching the
-        # module's `tf` covers that path when TensorFlow is installed too.
-        def protect(token):
-            self.assertIsInstance(token, (str, int, np.integer))
-            return token in ("like", "Tensorflow", 0)
-
-        rows = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
-        kwargs = dict(rate=0.9, max_swaps=3, seed=3)
-        with mock.patch.object(random_swap_module, "tf", None):
-            augmenter = RandomSwap(skip_fn=protect, **kwargs)
-            control = RandomSwap(skip_py_fn=protect, **kwargs)
-            output = augmenter(rows)
-            self.assertEqual(
-                output, [["I", "Hey", "like"], ["and", "Keras", "Tensorflow"]]
-            )
-            self.assertEqual(output, control(rows))
-
-            ids = [[1, 0, 2, 3], [0, 4], [0]]
-            rng = np.random.default_rng(19)
-            reference_rng = np.random.default_rng(19)
-            swapped = augmenter(ids, rng=rng)
-            self.assertNotEqual(
-                rng.bit_generator.state, reference_rng.bit_generator.state
-            )
-            self.assertEqual(swapped, control(ids, rng=reference_rng))
-            self.assertEqual(swapped[0][1], 0)
-            self.assertEqual(rng.random(), reference_rng.random())
+        with mock.patch.object(tensor_utils, "tf", None):
+            with self.assertRaisesRegex(
+                ImportError, "skip_py_fn.*requires `tensorflow`"
+            ):
+                RandomSwap(rate=0.5, max_swaps=1, skip_fn=skip_fn)

@@ -4,9 +4,8 @@ from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.layers.preprocessing.preprocessing_layer import (
     PreprocessingLayer,
 )
-from keras_hub.src.utils.random_utils import get_augmentation_candidates
 from keras_hub.src.utils.random_utils import record_rng
-from keras_hub.src.utils.random_utils import use_tf_for_augmentation
+from keras_hub.src.utils.tensor_utils import assert_tf_installed
 from keras_hub.src.utils.tensor_utils import canonicalize_python_inputs
 from keras_hub.src.utils.tensor_utils import convert_to_ragged_batch
 from keras_hub.src.utils.tensor_utils import is_int_dtype
@@ -24,8 +23,8 @@ class RandomDeletion(PreprocessingLayer):
     Techniques for Boosting Performance on Text Classification Tasks]
     (https://arxiv.org/pdf/1901.11196.pdf). The layer expects the inputs to be
     pre-split into token level inputs. This allows control over the level of
-    augmentation, you can split by character for character level deletions, or
-    by word for word level deletions.
+    augmentation, you can split by character for character level swaps, or by
+    word for word level swaps.
 
     Input data should be passed as tensors, `tf.RaggedTensor`s, or lists. For
     batched input, inputs should be a list of lists or a rank two tensor. For
@@ -45,14 +44,20 @@ class RandomDeletion(PreprocessingLayer):
         max_deletions: The maximum number of tokens to delete.
         skip_list: A list of token values that should not be considered
             candidates for deletion.
-        skip_fn: A function returning `True` for tokens to keep. With
-            TensorFlow installed, this selects the TensorFlow path and must
-            be a traceable function mapping a scalar tensor to a scalar
-            boolean tensor. Without TensorFlow, it receives the same token
-            values as `skip_py_fn` and must return a boolean.
-        skip_py_fn: A Python function returning `True` for tokens to keep.
-            Use this instead of `skip_fn` to receive Python values even when
-            TensorFlow is installed, for example in Grain or with `rng`.
+        skip_fn: A function that takes as input a scalar tensor token and
+            returns as output a scalar tensor True/False value. A value of
+            True indicates that the token should not be considered a
+            candidate for deletion. This function must be traceable--it
+            should consist of TensorFlow operations. Requires TensorFlow and
+            forces the layer onto the TensorFlow code path, which cannot run
+            in a Grain worker; use `skip_py_fn` instead to run without
+            TensorFlow.
+        skip_py_fn: A function that takes as input a Python token value and
+            returns as output `True` or `False`. A value of `True`
+            indicates that the token should not be considered a candidate for
+            deletion. Unlike `skip_fn`, this can be any Python function; it
+            runs on the pure Python code path by default (without requiring
+            TensorFlow) and also works in `tf.data` pipelines.
         seed: A seed for the random number generator.
 
     Call arguments:
@@ -91,10 +96,16 @@ class RandomDeletion(PreprocessingLayer):
     ['I like', 'Keras Tensorflow']
 
     Usage with skip_fn.
-    >>> augmenter = keras_hub.layers.RandomDeletion(
-    ...     rate=1.0, skip_fn=lambda word: word == "Keras", seed=42)
-    >>> augmenter(["I", "like", "Keras"])
-    ['Keras']
+    >>> def skip_fn(word):
+    ...     return tf.strings.regex_full_match(word, r"\\pP")
+    >>> keras.utils.set_random_seed(1337)
+    >>> x = ["Hey I like", "Keras and Tensorflow"]
+    >>> x = list(map(lambda x: x.split(), x))
+    >>> augmenter = keras_hub.layers.RandomDeletion(rate=0.4,
+    ...     skip_fn=skip_fn, seed=42)
+    >>> y = augmenter(x)
+    >>> list(map(lambda y: " ".join(y), y))
+    ['I like', 'and']
 
     Usage with skip_py_fn.
     >>> def skip_py_fn(word):
@@ -170,6 +181,14 @@ class RandomDeletion(PreprocessingLayer):
             raise ValueError(
                 "Exactly one of `skip_list`, `skip_fn`, `skip_py_fn` must be "
                 "provided."
+            )
+        if self.skip_fn is not None:
+            # `skip_fn` consists of TensorFlow ops, so the layer can only run
+            # on the TensorFlow path. Check up front rather than failing
+            # cryptically on first call.
+            assert_tf_installed(
+                f"{self.__class__.__name__} with `skip_fn` "
+                "(use `skip_py_fn` to run without TensorFlow)"
             )
 
         self._skip_set = (
@@ -281,6 +300,14 @@ class RandomDeletion(PreprocessingLayer):
 
         return inputs
 
+    def _skip_mask_python(self, tokens):
+        """Return a bool per token, `True` if it cannot be deleted."""
+        if self._skip_set is not None:
+            return [token in self._skip_set for token in tokens]
+        if self.skip_py_fn is not None:
+            return [bool(self.skip_py_fn(token)) for token in tokens]
+        return [False] * len(tokens)
+
     def _call_python(self, inputs, rng=None):
         inputs, batched = canonicalize_python_inputs(inputs)
 
@@ -292,9 +319,11 @@ class RandomDeletion(PreprocessingLayer):
                 for token in row
             ]
             row_rng = rng if rng is not None else record_rng(self.seed, row)
-            candidates = get_augmentation_candidates(
-                row, self._skip_set, self.skip_fn, self.skip_py_fn
-            )
+            candidates = [
+                index
+                for index, skip in enumerate(self._skip_mask_python(row))
+                if not skip
+            ]
             num_to_select = int(row_rng.binomial(len(candidates), self.rate))
             if self.max_deletions is not None:
                 num_to_select = min(num_to_select, self.max_deletions)
@@ -313,9 +342,19 @@ class RandomDeletion(PreprocessingLayer):
         return outputs
 
     def call(self, inputs, rng=None):
-        if use_tf_for_augmentation(
-            self._use_tf_workflow(), tf is not None, self.skip_fn, rng
-        ):
+        # `skip_fn` is documented to consist of TensorFlow ops, so a layer
+        # configured with it can only run on the TensorFlow path.
+        use_tf = self._use_tf_workflow() or self.skip_fn is not None
+        if use_tf:
+            if rng is not None:
+                raise ValueError(
+                    "`rng` is only supported on the pure python code path, "
+                    "but this layer is running on the TensorFlow code path. "
+                    "This happens when `skip_fn` is set or when the layer is "
+                    "called inside a `tf.function` such as `tf.data.Dataset."
+                    "map`. Use `skip_py_fn` instead of `skip_fn`, and Grain "
+                    "instead of `tf.data`, to pass an `rng`."
+                )
             return self._call_tf(inputs)
         return self._call_python(inputs, rng=rng)
 

@@ -236,19 +236,13 @@ class NoTensorflow(unittest.TestCase):
     def test_tf_only_layer_errors(self):
         # Layers that can only run on the TensorFlow path raise an informative
         # error at construction rather than failing on first call.
-        with self.assertRaisesRegex(ImportError, "requires `tensorflow`"):
-            keras_hub.models.RWKVTokenizer()
+        def skip_fn(word):
+            return word
 
-    def test_random_augmentation_skip_fn_works(self):
-        # Without TensorFlow, `skip_fn` receives Python tokens.
-        deletion = keras_hub.layers.RandomDeletion(
-            rate=1.0, skip_fn=lambda word: word == "Keras", seed=42
-        )
-        self.assertEqual(deletion(["I", "like", "Keras"]), ["Keras"])
-        swap = keras_hub.layers.RandomSwap(
-            rate=0.9, max_swaps=3, skip_fn=lambda word: word == "like", seed=3
-        )
-        self.assertEqual(swap(["Hey", "I", "like"]), ["I", "Hey", "like"])
+        with self.assertRaisesRegex(ImportError, "requires `tensorflow`"):
+            keras_hub.layers.RandomDeletion(
+                rate=0.5, max_deletions=1, skip_fn=skip_fn
+            )
 
     def test_unlimited_ocr_generate_preprocess_works(self):
         merges = ["Ġ a", "Ġ t", "Ġ i", "Ġ b", "a i", "p l", "n e"]
