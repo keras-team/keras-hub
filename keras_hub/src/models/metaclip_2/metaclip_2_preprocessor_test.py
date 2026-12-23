@@ -97,7 +97,7 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
             disabled=no_lower,
         )
 
-    def test_tokenizer_routing(self):
+    def test_invalid_prompts(self):
         regular = MetaCLIP2CausalLMPreprocessor(**self.init_kwargs)
         image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
             self, regular

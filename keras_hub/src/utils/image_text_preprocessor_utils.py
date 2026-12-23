@@ -5,114 +5,8 @@ import numpy as np
 from keras import ops
 
 from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
-from keras_hub.src.utils.tensor_utils import convert_to_numpy
-from keras_hub.src.utils.tensor_utils import in_grain_data_pipeline
-from keras_hub.src.utils.tensor_utils import in_no_convert_scope
-from keras_hub.src.utils.tensor_utils import is_string_dtype
 from keras_hub.src.utils.tensor_utils import normalize_python_strings
-from keras_hub.src.utils.tensor_utils import tensor_to_list
 from keras_hub.src.utils.tensor_utils import tf
-
-
-def _dense_numeric_shape(value):
-    if isinstance(value, (bool, int, float, complex, np.number, np.bool_)):
-        return (), False
-    if isinstance(value, np.ndarray):
-        return (value.shape, False) if value.dtype.kind in "biufc" else None
-    if tf is not None and isinstance(value, (tf.RaggedTensor, tf.Tensor)):
-        if isinstance(value, tf.RaggedTensor) or value.dtype == tf.string:
-            return None
-        return tuple(value.shape), True
-    if ops.is_tensor(value):
-        if is_string_dtype(value.dtype):
-            return None
-        return tuple(value.shape), True
-    if not isinstance(value, list):
-        return None
-    if not value:
-        return (0,), False
-    shape, has_tensor = None, False
-    for item in value:
-        info = _dense_numeric_shape(item)
-        if info is None or (shape is not None and info[0] != shape):
-            return None
-        shape, has_tensor = info[0], has_tensor or info[1]
-    return (len(value),) + shape, has_tensor
-
-
-def _stack_dense(value, in_grain):
-    if isinstance(value, list):
-        return ops.stack([_stack_dense(v, in_grain) for v in value])
-    is_native = ops.is_tensor(value)
-    if (in_grain and is_native) or (
-        tf is not None and isinstance(value, tf.Tensor) and not is_native
-    ):
-        dtype = (
-            keras.backend.standardize_dtype(value.dtype) if is_native else None
-        )
-        return ops.convert_to_tensor(convert_to_numpy(value), dtype=dtype)
-    return value
-
-
-def _convert_numeric(value, in_grain, convert_dense):
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return {
-            k: _convert_numeric(v, in_grain, convert_dense)
-            for k, v in value.items()
-        }
-    if isinstance(value, tuple):
-        return tuple(
-            _convert_numeric(v, in_grain, convert_dense) for v in value
-        )
-    if isinstance(value, list):
-        if not convert_dense:
-            return [_convert_numeric(v, in_grain, False) for v in value]
-        info = _dense_numeric_shape(value)
-        if info is None:
-            return [_convert_numeric(v, in_grain, False) for v in value]
-        if info[1]:
-            if in_grain:
-                with keras.device("cpu"):
-                    return ops.convert_to_numpy(_stack_dense(value, True))
-            return _stack_dense(value, False)
-        array = np.array(value)
-        if array.dtype.kind not in "biufc":
-            return [_convert_numeric(v, in_grain, False) for v in value]
-        value = array.astype(np.int32) if array.dtype == np.int64 else array
-    if tf is not None and isinstance(value, (tf.RaggedTensor, tf.Tensor)):
-        if isinstance(value, tf.RaggedTensor) or value.dtype == tf.string:
-            return tensor_to_list(value)
-        if not ops.is_tensor(value):
-            value = convert_to_numpy(value)
-            convert_dense = True
-    if ops.is_tensor(value):
-        return ops.convert_to_numpy(value) if in_grain else value
-    if not (
-        convert_dense
-        and isinstance(value, (np.ndarray, np.generic))
-        and value.dtype.kind in "biufc"
-    ):
-        return value
-    if in_grain:
-        with keras.device("cpu"):
-            return ops.convert_to_numpy(ops.convert_to_tensor(value))
-    return ops.convert_to_tensor(value)
-
-
-def convert_preprocessing_numeric(value):
-    """Convert dense numeric companion inputs for Python preprocessing.
-
-    Args:
-        value: Numeric array/tensor, list, nested dict/tuple, or scalar.
-
-    Returns:
-        Backend tensors eagerly, or Grain-safe NumPy/Python values on CPU.
-    """
-    if in_no_convert_scope() or value is None:
-        return value
-    return _convert_numeric(value, in_grain_data_pipeline(), convert_dense=True)
 
 
 def _is_empty_prompt(prompts):
@@ -159,18 +53,17 @@ def prepare_python_text_inputs(
         else:
             detail = name
         raise ValueError(f"Expected string prompts. Received empty {detail}.")
-    fn = normalizer if normalize else normalize_python_strings
-    return fn(prompts)
+    if not normalize:
+        return normalize_python_strings(prompts)
+    if normalizer is ascii_lower_python_strings:
+        return normalizer(prompts)
+    return normalizer(normalize_python_strings(prompts))
 
 
 def pack_image_text_inputs(
     layer, prompts, images, y, sample_weight, sequence_length
 ):
-    """Tokenize prompts, convert images/labels, and pack preprocessor outputs.
-
-    `convert_preprocessing_numeric` is a no-op on the TF route because
-    `@preprocessing_function` runs `_call_tf` inside `no_convert_scope()`, so
-    callers on the TF route must be decorated with `@preprocessing_function`.
+    """Tokenize prompts, run `image_converter` if set, and pack outputs.
 
     Args:
         layer: Preprocessor with `tokenizer`, `packer`, and `image_converter`.
@@ -186,9 +79,6 @@ def pack_image_text_inputs(
     tokens = layer.tokenizer(prompts)
     if images is not None and layer.image_converter:
         images = layer.image_converter(images)
-    else:
-        images = convert_preprocessing_numeric(images)
-    y, sample_weight = convert_preprocessing_numeric((y, sample_weight))
     token_ids, padding_mask = layer.packer(
         tokens,
         sequence_length=sequence_length or layer.sequence_length,

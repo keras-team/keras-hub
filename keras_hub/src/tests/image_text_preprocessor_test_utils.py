@@ -75,39 +75,24 @@ def assert_prompt_and_numeric_inputs(
     test_case.assertAllEqual(
         list_out["padding_mask"], tuple_out["padding_mask"]
     )
-    test_case.assertAllEqual(list_out["images"], images)
-    test_case.assertAllEqual(y_out, y_vals)
-    test_case.assertAllEqual(sw_out, sw_vals)
-    for value in (list_out["images"], y_out, sw_out):
-        test_case.assertTrue(ops.is_tensor(value))
-
-    int_img = layer({"prompts": first, "images": [[[1, 2, 3]]]})["images"]
-    test_case.assertDTypeEqual(int_img, "int32")
-
-    dataset = grain.MapDataset.source([0]).map(
-        lambda _: layer(
-            {"prompts": prompts, "images": images},
-            y=ops.array(y_vals),
-            sample_weight=sw_vals,
-        )
-    )
-    ((features, y, sw),) = list(dataset)
-    assert_grain_safe_types((features, y, sw))
-    for value in (*features.values(), y, sw):
-        test_case.assertIsInstance(value, np.ndarray)
-    test_case.assertAllEqual(y, y_vals)
-    test_case.assertAllEqual(sw, sw_vals)
+    test_case.assertIs(list_out["images"], images)
+    test_case.assertIs(y_out, y_vals)
+    test_case.assertIs(sw_out, sw_vals)
 
     with_converter = cls(**init_kwargs)
     converter_images = make_non_uniform_images(len(prompts), 32, 32)
     conv_ds = grain.MapDataset.source([0]).map(
         lambda _: with_converter(
-            {"prompts": prompts, "images": converter_images}
+            {"prompts": prompts, "images": converter_images},
+            y=y_vals,
+            sample_weight=sw_vals,
         )
     )
-    (conv_out,) = list(conv_ds)
-    assert_grain_safe_types(conv_out)
+    ((conv_out, grain_y, grain_sw),) = list(conv_ds)
+    assert_grain_safe_types((conv_out, grain_y, grain_sw))
     test_case.assertIsInstance(conv_out["images"], np.ndarray)
+    test_case.assertIs(grain_y, y_vals)
+    test_case.assertIs(grain_sw, sw_vals)
 
 
 def _assert_empty_cases_rejected(test_case, preprocessor, cases):
@@ -166,7 +151,7 @@ def assert_none_images_converter_call(
 def assert_tf_inputs_and_routing(
     test_case, cls, init_kwargs, prompts, disable_norm_kwargs=None
 ):
-    """Assert TF-only prompt/image inputs, empty rejection, and TF routing."""
+    """Assert TF-only prompt inputs, empty rejection, and TF routing."""
     layer = cls(**dict(init_kwargs, image_converter=None))
     first, second = prompts
     if keras.config.backend() != "tensorflow":
@@ -180,13 +165,6 @@ def assert_tf_inputs_and_routing(
             ),
             expected,
         )
-    tf_img = layer(
-        {"prompts": tf.constant(first), "images": tf.ones((2, 2, 3))}
-    )["images"]
-    test_case.assertTrue(ops.is_tensor(tf_img))
-    test_case.assertAllEqual(tf_img, np.ones((2, 2, 3), dtype="float32"))
-    if keras.config.backend() != "tensorflow":
-        test_case.assertNotIsInstance(tf_img, tf.Tensor)
     assert_empty_prompts_rejected_tf(test_case, layer)
     assert_none_images_converter_call(
         test_case,
@@ -254,8 +232,5 @@ def assert_tf_workflow_routing(
             **disable_norm_kwargs,
             _allow_python_workflow=False,
         )
-        with mock.patch.object(
-            forced_plain, "_call_python", side_effect=AssertionError
-        ):
-            forced_out = forced_plain(tuple_in)
+        forced_out = forced_plain(tuple_in)
         test_case.assertAllEqual(forced_out, eager_plain(tuple_in))

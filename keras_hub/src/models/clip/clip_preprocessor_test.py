@@ -142,7 +142,7 @@ class CLIPPreprocessorTest(TestCase):
             disabled=no_lower,
         )
 
-    def test_tokenizer_routing(self):
+    def test_invalid_prompts(self):
         for lower in (True, False):
             layer = CLIPPreprocessor(**self.init_kwargs, to_lower=lower)
             with self.assertRaises(ValueError):

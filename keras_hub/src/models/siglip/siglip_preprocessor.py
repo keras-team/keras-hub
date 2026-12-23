@@ -13,17 +13,12 @@ from keras_hub.src.utils.image_text_preprocessor_utils import (
     call_image_text_python,
 )
 from keras_hub.src.utils.image_text_preprocessor_utils import call_image_text_tf
-from keras_hub.src.utils.image_text_preprocessor_utils import (
-    pack_image_text_inputs,
-)
 from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
-from keras_hub.src.utils.tensor_utils import in_no_convert_scope
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import tf
 
 _PUNCTUATION_TABLE = str.maketrans("", "", string.punctuation)
 _RE2_WHITESPACE_RE = re.compile(r"[ \t\n\f\r]+")
-_TF_STRIP_CHARS = " \t\n\x0b\x0c\r"
 
 
 @keras_hub_export("keras_hub.models.SigLIPPreprocessor")
@@ -121,7 +116,7 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
             inputs,
             transform=lambda s: _RE2_WHITESPACE_RE.sub(
                 " ", s.translate(_PUNCTUATION_TABLE)
-            ).strip(_TF_STRIP_CHARS),
+            ).strip(string.whitespace),
         )
 
     def _canonicalize_inputs_tf(self, inputs):
@@ -145,30 +140,17 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
     def canonicalize_inputs(self, inputs):
         """Lowercase, strip punctuation, and normalize whitespace on prompts.
 
-        Returns a `tf.Tensor` when TensorFlow is installed, or Python strings
-        (a `str` or nested `list` of `str`) otherwise. Subclasses or instances
-        that override this method receive `tf.Tensor` inputs when TensorFlow is
-        installed, and Python inputs otherwise.
+        Returns a `tf.Tensor` when running on the TensorFlow workflow (such as
+        inside `tf.function` or `tf.data`), or Python strings (a `str` or nested
+        `list` of `str`) otherwise. Subclasses or instances that override this
+        method receive `tf.Tensor` inputs on the TensorFlow workflow and Python
+        inputs otherwise.
         """
-        if tf is not None:
+        if self._use_tf_workflow():
             return self._canonicalize_inputs_tf(inputs)
         return self._canonicalize_inputs_python(inputs)
 
     def _call_python(self, x, y=None, sample_weight=None, sequence_length=None):
-        has_custom_canonicalizer = self.canonicalize_text and (
-            getattr(self.canonicalize_inputs, "__func__", None)
-            is not SigLIPPreprocessor.canonicalize_inputs
-        )
-        if has_custom_canonicalizer:
-            # Preserve tensor inputs for existing overrides.
-            if tf is not None and not in_no_convert_scope():
-                return self._call_tf(
-                    x, y, sample_weight, sequence_length=sequence_length
-                )
-            prompts = self.canonicalize_inputs(x["prompts"])
-            return pack_image_text_inputs(
-                self, prompts, x["images"], y, sample_weight, sequence_length
-            )
         return call_image_text_python(
             self,
             x,
@@ -176,7 +158,7 @@ class SigLIPPreprocessor(CausalLMPreprocessor):
             sample_weight,
             sequence_length,
             normalize=self.canonicalize_text,
-            normalizer=self._canonicalize_inputs_python,
+            normalizer=self.canonicalize_inputs,
         )
 
     @preprocessing_function

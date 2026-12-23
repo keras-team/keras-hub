@@ -590,6 +590,19 @@ _ASCII_LOWER_TABLE = str.maketrans(
 
 
 def normalize_python_strings(inputs, fn=None):
+    """Decode and unwrap string inputs to Python `str` or nested `list`.
+
+    Args:
+        inputs: String, bytes, string array/tensor, or nested sequence thereof.
+        fn: Optional callable applied to each decoded string.
+
+    Returns:
+        A `str` for scalar inputs or nested `list` of `str`.
+
+    Raises:
+        UnicodeDecodeError: If byte inputs are not valid UTF-8.
+        ValueError: If `inputs` contains non-string values or dtypes.
+    """
     if isinstance(inputs, (str, bytes)):
         text = (
             inputs.decode("utf-8") if isinstance(inputs, bytes) else str(inputs)
@@ -597,12 +610,16 @@ def normalize_python_strings(inputs, fn=None):
         return text if fn is None else fn(text)
     if isinstance(inputs, np.ndarray):
         if inputs.dtype.kind not in "SUO":
-            raise ValueError(f"Expected string inputs, got {inputs.dtype}.")
+            raise ValueError(
+                f"Expected string inputs. Received: {inputs.dtype}"
+            )
         data = inputs.item() if inputs.ndim == 0 else inputs.tolist()
         return normalize_python_strings(data, fn)
     if tf is not None and isinstance(inputs, (tf.Tensor, tf.RaggedTensor)):
         if inputs.dtype != tf.string:
-            raise ValueError(f"Expected string inputs, got {inputs.dtype}.")
+            raise ValueError(
+                f"Expected string inputs. Received: {inputs.dtype}"
+            )
         data = (
             inputs.to_list()
             if isinstance(inputs, tf.RaggedTensor)
@@ -613,7 +630,7 @@ def normalize_python_strings(inputs, fn=None):
         return normalize_python_strings(data, fn)
     if isinstance(inputs, (list, tuple)):
         return [normalize_python_strings(x, fn) for x in inputs]
-    raise ValueError(f"Expected string inputs, received: {inputs}")
+    raise ValueError(f"Expected string inputs. Received: {inputs}")
 
 
 def ascii_lower_python_strings(inputs, transform=None):
