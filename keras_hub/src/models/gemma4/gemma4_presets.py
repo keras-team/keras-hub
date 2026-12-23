@@ -184,4 +184,16 @@ backbone_presets = {
             "kaggle://keras/gemma4/keras/gemma4_instruct_31b_assistant/1"
         ),
     },
+    "cellgemma_e4b": {
+        "metadata": {
+            "description": (
+                "CellGemma E4B model: single-cell perturbation response "
+                "language model built on Gemma 4 with a 282K gene-native "
+                "vocabulary that outputs ranked gene lists."
+            ),
+            "params": 7730531370,
+            "path": "gemma4",
+        },
+        "kaggle_handle": "kaggle://keras/cellgemma/keras/cellgemma_e4b/1",
+    },
 }

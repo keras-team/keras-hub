@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import grain
 import keras
@@ -18,6 +19,7 @@ from keras.src.testing import TestCase as KerasTestCase
 
 from keras_hub.src.models.retinanet.feature_pyramid import FeaturePyramid
 from keras_hub.src.tokenizers.tokenizer import Tokenizer
+from keras_hub.src.utils.tensor_utils import convert_to_numpy
 from keras_hub.src.utils.tensor_utils import is_float_dtype
 from keras_hub.src.utils.tensor_utils import tf
 
@@ -828,6 +830,48 @@ class TestCase(KerasTestCase):
         grain_output, _, _ = keras.utils.unpack_x_y_sample_weight(grain_output)
         self.assertEqual(np.shape(grain_output[token_id_key])[-1], 17)
         return direct_output
+
+    def run_generate_postprocess_tf_test(
+        self, preprocessor, input_data, expected_output
+    ):
+        """Check `generate_postprocess` eagerly, in `tf.function`/`tf.data`."""
+        self.assertEqual(
+            preprocessor.generate_postprocess(input_data), expected_output
+        )
+        if tf is None:
+            return
+
+        np_inputs = {k: convert_to_numpy(v) for k, v in input_data.items()}
+        tf_inputs = {k: tf.constant(v) for k, v in np_inputs.items()}
+        self.assertEqual(
+            convert_to_comparible_type(
+                preprocessor.generate_postprocess(tf_inputs)
+            ),
+            expected_output,
+        )
+
+        @tf.function
+        def postprocess_fn(x):
+            return preprocessor.generate_postprocess(x)
+
+        self.assertEqual(
+            convert_to_comparible_type(postprocess_fn(tf_inputs)),
+            expected_output,
+        )
+
+        if isinstance(expected_output, str):
+            ds = tf.data.Dataset.from_tensors(np_inputs).map(
+                preprocessor.generate_postprocess
+            )
+        else:
+            ds = (
+                tf.data.Dataset.from_tensor_slices(np_inputs)
+                .batch(len(expected_output))
+                .map(preprocessor.generate_postprocess)
+            )
+        self.assertEqual(
+            convert_to_comparible_type(next(iter(ds))), expected_output
+        )
 
     def run_serialization_test(self, instance):
         """Check idempotency of serialize/deserialize.
@@ -1698,6 +1742,125 @@ class TestCase(KerasTestCase):
         task = cls(**init_kwargs, compile=False)
         with self.assertRaisesRegex(ValueError, "You must call `compile"):
             task.fit(x, y, sample_weight=sw)
+
+    def run_generate_test(self, cls, init_kwargs, prompt):
+        """Check `generate` on raw strings and on preprocessed token ids."""
+        causal_lm = cls(**init_kwargs)
+        output = causal_lm.generate(prompt)
+        self.assertIn(prompt, output)
+        # Without a preprocessor, the prompt tokens must be passed through.
+        prompt_ids = causal_lm.preprocessor.generate_preprocess([prompt])
+        num_prompt_tokens = int(
+            ops.convert_to_numpy(
+                ops.sum(ops.cast(prompt_ids["padding_mask"], "int32"))
+            )
+        )
+        self.assertGreater(num_prompt_tokens, 0)
+        causal_lm.preprocessor = None
+        outputs = causal_lm.generate(prompt_ids, stop_token_ids=None)
+        self.assertAllEqual(
+            outputs["token_ids"][:, :num_prompt_tokens],
+            prompt_ids["token_ids"][:, :num_prompt_tokens],
+        )
+        self.assertAllEqual(
+            outputs["padding_mask"][:, :num_prompt_tokens],
+            prompt_ids["padding_mask"][:, :num_prompt_tokens],
+        )
+
+    def assert_generate_does_not_mutate_inputs(
+        self, task, inputs, **generate_kwargs
+    ):
+        """Assert `task.generate(inputs)` leaves a caller-owned dict intact."""
+        original = dict(inputs)
+        list_snapshots = {
+            key: list(value)
+            for key, value in inputs.items()
+            if isinstance(value, list)
+        }
+        output = task.generate(inputs, **generate_kwargs)
+        self.assertEqual(set(inputs.keys()), set(original.keys()))
+        for key, value in original.items():
+            self.assertIs(inputs[key], value)
+            if key in list_snapshots:
+                self.assertEqual(len(inputs[key]), len(list_snapshots[key]))
+                for current_item, orig_item in zip(
+                    inputs[key], list_snapshots[key]
+                ):
+                    self.assertIs(current_item, orig_item)
+        return output
+
+    def run_generate_compilation_test(self, cls, init_kwargs, prompt):
+        """Check the generate function is reused until `compile` is called.
+
+        `prompt` is any input the task's `generate` accepts.
+        """
+        task = cls(**init_kwargs)
+        task.generate(prompt)
+        first_fn = task.generate_function
+        self.assertIsNotNone(first_fn)
+        # Assert we do not recompile with successive calls.
+        task.generate(prompt)
+        second_fn = task.generate_function
+        self.assertEqual(first_fn, second_fn)
+        # Assert we do recompile after compile is called.
+        task.compile(sampler="greedy")
+        self.assertIsNone(task.generate_function)
+
+    def run_early_stopping_test(
+        self, cls, init_kwargs, prompt, stop_token_ids="auto"
+    ):
+        """Check generation stops once every sequence has hit a stop token.
+
+        `prompt` is a list of strings; a single string is wrapped into a
+        list. `stop_token_ids="auto"` resolves to the tokenizer's
+        `end_token_id`. The first stop token is the one forced into the
+        logits.
+        """
+        causal_lm = cls(**init_kwargs)
+        preprocessor = causal_lm.preprocessor
+        if stop_token_ids == "auto":
+            stop_token_ids = (preprocessor.tokenizer.end_token_id,)
+        # Always favor a stop token, so each sequence stops at its first
+        # generated position.
+        forced_id = stop_token_ids[0]
+        call_with_cache = causal_lm.call_with_cache
+
+        def wrapper(*args, **kwargs):
+            """Modify output logits to always favor `forced_id`"""
+            logits, hidden_states, cache = call_with_cache(*args, **kwargs)
+            update = ops.ones_like(logits[..., :1]) * 1.0e9
+            logits = ops.slice_update(logits, (0, 0, forced_id), update)
+            return logits, hidden_states, cache
+
+        if isinstance(prompt, str):
+            prompt = [prompt]
+        prompt_ids = preprocessor.generate_preprocess(prompt)
+        token_ids = ops.convert_to_numpy(prompt_ids["token_ids"])
+        prompt_lengths = ops.convert_to_numpy(
+            ops.sum(ops.cast(prompt_ids["padding_mask"], "int32"), -1)
+        )
+        longest_prompt = int(prompt_lengths.max())
+        # The tail past the longest prompt's stop token must exist, and must
+        # not already hold the forced token as padding.
+        self.assertLess(longest_prompt + 1, token_ids.shape[1])
+        self.assertNotEqual(forced_id, token_ids[0, -1])
+
+        causal_lm.preprocessor = None
+        with patch.object(causal_lm, "call_with_cache", wraps=wrapper):
+            outputs = causal_lm.generate(
+                prompt_ids, stop_token_ids=stop_token_ids
+            )
+        output_ids = ops.convert_to_numpy(outputs["token_ids"])
+        output_mask = ops.convert_to_numpy(outputs["padding_mask"])
+        # Each row emits the forced token right after its prompt and masks
+        # everything past it.
+        for i, n in enumerate(prompt_lengths):
+            self.assertEqual(output_ids[i, n], forced_id)
+            self.assertFalse(output_mask[i, n + 1 :].any())
+        # The padding mask is rebuilt from the stop tokens after sampling, so
+        # the row checks alone also pass when the sampler runs to the end.
+        # Nothing may be sampled past the longest prompt's stop token.
+        self.assertNotIn(forced_id, output_ids[:, longest_prompt + 1 :])
 
     def run_preset_test(
         self,

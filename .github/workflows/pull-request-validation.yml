@@ -14,4 +14,4 @@ permissions:
 jobs:
   approved-issue:
     if: github.repository == 'keras-team/keras-hub'
-    uses: keras-team/shared-workflows/.github/workflows/pull-request-validation.yml@094066fe96657194003e06eba9f596224efcf94b
+    uses: keras-team/shared-workflows/.github/workflows/pull-request-validation.yml@980dc0b602fe21216386dad164ca97be20754c19

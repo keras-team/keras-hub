@@ -61,7 +61,6 @@ class BartSeq2SeqLMTest(TestCase):
             expected_output_shape=(2, 10, self.vocabulary_size),
         )
 
-    @pytest.mark.requires_tf
     def test_generate(self):
         # String input.
         inputs = {
@@ -69,7 +68,9 @@ class BartSeq2SeqLMTest(TestCase):
             "decoder_text": " airplane at",
         }
         seq_2_seq_lm = BartSeq2SeqLM(**self.init_kwargs)
-        output = seq_2_seq_lm.generate(inputs)
+        output = self.assert_generate_does_not_mutate_inputs(
+            seq_2_seq_lm, inputs
+        )
         self.assertTrue(" airplane at" in output)
         # String tensor input.
         self.assertIsInstance(
@@ -78,7 +79,9 @@ class BartSeq2SeqLMTest(TestCase):
 
         # Int tensor input.
         seq_2_seq_lm.preprocessor = None
-        preprocessed_batch = self.preprocessor.generate_preprocess(inputs)
+        preprocessed_batch = self.preprocessor.generate_preprocess(
+            {k: [v] for k, v in inputs.items()}
+        )
         outputs = seq_2_seq_lm.generate(preprocessed_batch, stop_token_ids=None)
         # Assert prompt is in output in token id space.
         self.assertAllEqual(
@@ -90,7 +93,6 @@ class BartSeq2SeqLMTest(TestCase):
             preprocessed_batch["decoder_padding_mask"][:, :5],
         )
 
-    @pytest.mark.requires_tf
     def test_early_stopping(self):
         seq_2_seq_lm = BartSeq2SeqLM(**self.init_kwargs)
         call_decoder_with_cache = seq_2_seq_lm.call_decoder_with_cache
@@ -128,20 +130,13 @@ class BartSeq2SeqLMTest(TestCase):
             # We should immediately abort and output the prompt.
             self.assertAllEqual(inputs["decoder_text"], output)
 
-    @pytest.mark.requires_tf
     def test_generate_compilation(self):
-        seq_2_seq_lm = BartSeq2SeqLM(**self.init_kwargs)
-        # Assert we do not recompile with successive calls.
-        seq_2_seq_lm.generate(" airplane at airport")
-        first_fn = seq_2_seq_lm.generate_function
-        seq_2_seq_lm.generate(" airplane at airport")
-        second_fn = seq_2_seq_lm.generate_function
-        self.assertEqual(first_fn, second_fn)
-        # Assert we do recompile after compile is called.
-        seq_2_seq_lm.compile(sampler="greedy")
-        self.assertIsNone(seq_2_seq_lm.generate_function)
+        self.run_generate_compilation_test(
+            cls=BartSeq2SeqLM,
+            init_kwargs=self.init_kwargs,
+            prompt=" airplane at airport",
+        )
 
-    @pytest.mark.requires_tf
     def test_beam_search(self):
         seq_2_seq_lm = BartSeq2SeqLM(
             backbone=self.backbone,
@@ -149,6 +144,43 @@ class BartSeq2SeqLMTest(TestCase):
         )
         seq_2_seq_lm.compile(sampler="beam")
         seq_2_seq_lm.generate(" airplane at airport")
+
+    @pytest.mark.requires_tf
+    def test_generate_python_and_tf_paths_match(self):
+        unbatched = {
+            "encoder_text": " airplane at airport",
+            "decoder_text": " air",
+        }
+        batched = {
+            "encoder_text": [" airplane at airport", " airport"],
+            "decoder_text": [" air", " at"],
+        }
+        unbatched_outputs = []
+        batched_outputs = []
+        for allow_python in (True, False):
+            pre = BartSeq2SeqLMPreprocessor(
+                BartTokenizer(vocabulary=self.vocab, merges=self.merges),
+                encoder_sequence_length=12,
+                decoder_sequence_length=10,
+                _allow_python_workflow=allow_python,
+            )
+            lm = BartSeq2SeqLM(backbone=self.backbone, preprocessor=pre)
+            lm.compile(sampler="greedy")
+            out_unbatched = self.assert_generate_does_not_mutate_inputs(
+                lm, unbatched, max_length=10
+            )
+            self.assertIsInstance(out_unbatched, str)
+            unbatched_outputs.append(out_unbatched)
+
+            out_batched = self.assert_generate_does_not_mutate_inputs(
+                lm, batched, max_length=10
+            )
+            self.assertIsInstance(out_batched, list)
+            self.assertEqual(len(out_batched), 2)
+            batched_outputs.append(out_batched)
+
+        self.assertEqual(unbatched_outputs[0], unbatched_outputs[1])
+        self.assertEqual(batched_outputs[0], batched_outputs[1])
 
     @pytest.mark.large
     def test_saved_model(self):

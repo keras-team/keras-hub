@@ -99,6 +99,16 @@ class Gemma4CausalLM(CausalLM):
         "videos": frames,  # np.ndarray of shape (N_frames, H, W, 3)
     })
     ```
+
+    Load a fine-tuned Gemma 4 checkpoint from Hugging Face. See the
+    [CellGemma model card](https://huggingface.co/google/cellgemma-e4b) for
+    its prompt template and output format.
+    ```python
+    cellgemma_lm = keras_hub.models.Gemma4CausalLM.from_preset(
+        "hf://google/cellgemma-e4b",
+    )
+    cellgemma_lm.generate(prompt, max_length=8192)
+    ```
     """
 
     backbone_cls = Gemma4Backbone

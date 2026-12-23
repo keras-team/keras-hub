@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   auto_assign:
-    uses: keras-team/shared-workflows/.github/workflows/auto-assignment.yml@094066fe96657194003e06eba9f596224efcf94b
+    uses: keras-team/shared-workflows/.github/workflows/auto-assignment.yml@980dc0b602fe21216386dad164ca97be20754c19
     with:
       issue_assignees: 'maitry63,mrinalghoshh,dhantule'
       # TODO(jeffcarp): Transition to CODEOWNERS for this.

@@ -1326,8 +1326,7 @@ class Gemma4CausalLMPreprocessor(CausalLMPreprocessor):
         if not self.built:
             self.build(None)
 
-        token_ids = keras.ops.convert_to_numpy(x["token_ids"])
-        padding_mask = keras.ops.convert_to_numpy(x["padding_mask"])
+        token_ids, padding_mask = x["token_ids"], x["padding_mask"]
         ids_to_strip = self.tokenizer.special_token_ids
 
         # Do not strip the SoI token — it is provided by the user.
