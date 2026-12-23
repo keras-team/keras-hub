@@ -14,16 +14,17 @@ The `load_components` hook loads the rest of a `Flux2KleinPipeline` that
 import functools
 import os
 
-import numpy as np
-
 from keras_hub.src.models.flux2.flux2_backbone import Flux2Backbone
 from keras_hub.src.models.flux2.flux2_vae import Flux2VAE
 from keras_hub.src.utils.diffusers.convert_flux import CheckedLoader
+from keras_hub.src.utils.diffusers.convert_flux import port_conv2d
 from keras_hub.src.utils.diffusers.convert_flux import port_dense
 from keras_hub.src.utils.diffusers.convert_flux import port_fused_dense
 from keras_hub.src.utils.diffusers.convert_flux import port_mlp_embedder
 from keras_hub.src.utils.diffusers.convert_flux import port_norm_out
 from keras_hub.src.utils.diffusers.convert_flux import port_qk_norm
+from keras_hub.src.utils.diffusers.convert_flux import port_vae_decoder
+from keras_hub.src.utils.diffusers.convert_flux import port_vae_encoder
 from keras_hub.src.utils.preset_utils import get_file
 from keras_hub.src.utils.transformers import convert_qwen3
 
@@ -238,113 +239,22 @@ def convert_vae_config(hf_vae_config):
     }
 
 
-def _port_conv2d(loader, conv, key):
-    """PyTorch `[out, in, kh, kw]` -> Keras `[kh, kw, in, out]`."""
-    kernel = np.transpose(loader.get_tensor(f"{key}.weight"), (2, 3, 1, 0))
-    loader.assign(conv.kernel, kernel)
-    loader.assign(conv.bias, loader.get_tensor(f"{key}.bias"))
-
-
-def _port_linear_as_conv2d(loader, conv, key):
-    """diffusers' VAE attention uses `nn.Linear`; KerasHub uses 1x1 convs."""
-    loader.assign(conv.kernel, loader.get_tensor(f"{key}.weight").T[None, None])
-    loader.assign(conv.bias, loader.get_tensor(f"{key}.bias"))
-
-
-def _port_group_norm(loader, norm, key):
-    loader.assign(norm.gamma, loader.get_tensor(f"{key}.weight"))
-    loader.assign(norm.beta, loader.get_tensor(f"{key}.bias"))
-
-
-def _port_vae_resnet(loader, block, prefix):
-    _port_group_norm(loader, block.norm1, f"{prefix}.norm1")
-    _port_conv2d(loader, block.conv1, f"{prefix}.conv1")
-    _port_group_norm(loader, block.norm2, f"{prefix}.norm2")
-    _port_conv2d(loader, block.conv2, f"{prefix}.conv2")
-    if block.has_residual_projection:
-        _port_conv2d(
-            loader, block.residual_projection, f"{prefix}.conv_shortcut"
-        )
-
-
-def _port_vae_attention(loader, attention, prefix):
-    _port_group_norm(loader, attention.group_norm, f"{prefix}.group_norm")
-    _port_linear_as_conv2d(loader, attention.query_conv2d, f"{prefix}.to_q")
-    _port_linear_as_conv2d(loader, attention.key_conv2d, f"{prefix}.to_k")
-    _port_linear_as_conv2d(loader, attention.value_conv2d, f"{prefix}.to_v")
-    _port_linear_as_conv2d(
-        loader, attention.output_conv2d, f"{prefix}.to_out.0"
-    )
-
-
 def convert_vae_weights(vae, loader):
     """Port diffusers `AutoencoderKLFlux2` weights into a `Flux2VAE`.
 
-    Unlike the LDM single-file layout used for Stable Diffusion 3, diffusers
-    numbers decoder stages from the lowest resolution (`up_blocks.0`), which
-    is also `VAEDecoder`'s order, and its mid-block attention uses linear
-    projections. Fails unless every VAE weight is assigned exactly once and
-    every checkpoint tensor is read.
+    The encoder and decoder are ported as for FLUX.1 (`port_vae_encoder` and
+    `port_vae_decoder`). Fails unless every VAE weight is assigned exactly
+    once and every checkpoint tensor is read.
 
     Args:
         vae: A `Flux2VAE`.
         loader: A `SafetensorLoader` over the diffusers `vae/` weights.
     """
     loader = CheckedLoader(loader)
-    encoder = vae.encoder
-    _port_conv2d(loader, encoder.input_projection, "encoder.conv_in")
-    block_index = 0
-    for i, _ in enumerate(encoder.stackwise_num_filters):
-        for j in range(encoder.stackwise_num_blocks[i]):
-            _port_vae_resnet(
-                loader,
-                encoder.blocks[block_index],
-                f"encoder.down_blocks.{i}.resnets.{j}",
-            )
-            block_index += 1
-        if i != len(encoder.stackwise_num_filters) - 1:
-            # `downsamples` alternates `ZeroPadding2D` and `Conv2D`.
-            _port_conv2d(
-                loader,
-                encoder.downsamples[2 * i + 1],
-                f"encoder.down_blocks.{i}.downsamplers.0.conv",
-            )
-    _port_vae_resnet(loader, encoder.mid_block_0, "encoder.mid_block.resnets.0")
-    _port_vae_attention(
-        loader, encoder.mid_attention, "encoder.mid_block.attentions.0"
-    )
-    _port_vae_resnet(loader, encoder.mid_block_1, "encoder.mid_block.resnets.1")
-    _port_group_norm(loader, encoder.output_norm, "encoder.conv_norm_out")
-    _port_conv2d(loader, encoder.output_projection, "encoder.conv_out")
-
-    _port_conv2d(loader, vae.quant_conv, "quant_conv")
-    _port_conv2d(loader, vae.post_quant_conv, "post_quant_conv")
-
-    decoder = vae.decoder
-    _port_conv2d(loader, decoder.input_projection, "decoder.conv_in")
-    _port_vae_resnet(loader, decoder.mid_block_0, "decoder.mid_block.resnets.0")
-    _port_vae_attention(
-        loader, decoder.mid_attention, "decoder.mid_block.attentions.0"
-    )
-    _port_vae_resnet(loader, decoder.mid_block_1, "decoder.mid_block.resnets.1")
-    block_index = 0
-    for i, _ in enumerate(decoder.stackwise_num_filters):
-        for j in range(decoder.stackwise_num_blocks[i]):
-            _port_vae_resnet(
-                loader,
-                decoder.blocks[block_index],
-                f"decoder.up_blocks.{i}.resnets.{j}",
-            )
-            block_index += 1
-        if i != len(decoder.stackwise_num_filters) - 1:
-            # `upsamples` alternates `UpSampling2D` and `Conv2D`.
-            _port_conv2d(
-                loader,
-                decoder.upsamples[2 * i + 1],
-                f"decoder.up_blocks.{i}.upsamplers.0.conv",
-            )
-    _port_group_norm(loader, decoder.output_norm, "decoder.conv_norm_out")
-    _port_conv2d(loader, decoder.output_projection, "decoder.conv_out")
+    port_vae_encoder(loader, vae.encoder)
+    port_conv2d(loader, vae.quant_conv, "quant_conv")
+    port_conv2d(loader, vae.post_quant_conv, "post_quant_conv")
+    port_vae_decoder(loader, vae.decoder)
 
     normalization = vae.latent_normalization
     loader.assign(
