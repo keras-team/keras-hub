@@ -3,10 +3,8 @@ from unittest import mock
 import grain
 import keras
 import numpy as np
-from keras import ops
 
 from keras_hub.src.tests.test_case import assert_grain_safe_types
-from keras_hub.src.utils.tensor_utils import no_convert_scope
 from keras_hub.src.utils.tensor_utils import tf
 
 _IMAGE_ROUTING_ATOL = 1e-5
@@ -61,8 +59,6 @@ def assert_prompt_and_numeric_inputs(
         disabled({"prompts": np.array(first), "images": None}),
         disabled({"prompts": first, "images": None}),
     )
-    with test_case.assertRaises(ValueError):
-        disabled({"prompts": np.array([], dtype=str), "images": None})
     y_vals = [1 + 2 * i for i in range(len(prompts))]
     sw_vals = [0.25 + 2.25 * i for i in range(len(prompts))]
     list_out, y_out, sw_out = layer(
@@ -95,37 +91,6 @@ def assert_prompt_and_numeric_inputs(
     test_case.assertIs(grain_sw, sw_vals)
 
 
-def _assert_empty_cases_rejected(test_case, preprocessor, cases):
-    for prompts in cases:
-        raw = {"prompts": prompts, "images": None}
-        with test_case.assertRaises(ValueError):
-            preprocessor(raw)
-        with no_convert_scope(), test_case.assertRaises(ValueError):
-            preprocessor(raw)
-
-
-def assert_empty_prompts_rejected(test_case, preprocessor):
-    """Assert empty prompts raise ValueError inside and outside scope."""
-    cases = [
-        [],
-        np.array([], dtype=str),
-        np.zeros((0, 2), "int32"),
-        ops.zeros((0,), "int32"),
-    ]
-    _assert_empty_cases_rejected(test_case, preprocessor, cases)
-
-
-def assert_empty_prompts_rejected_tf(test_case, preprocessor):
-    """Assert TF empty prompts raise ValueError inside and outside scope."""
-    cases = [
-        tf.constant([], tf.int32),
-        tf.constant([], tf.string),
-        tf.ragged.constant([], tf.string, ragged_rank=1),
-        tf.ragged.constant([[], []], tf.string),
-    ]
-    _assert_empty_cases_rejected(test_case, preprocessor, cases)
-
-
 def assert_invalid_bytes(test_case, layer):
     with test_case.assertRaises(UnicodeDecodeError):
         layer({"prompts": b"A\xffB", "images": None})
@@ -151,10 +116,10 @@ def assert_none_images_converter_call(
 def assert_tf_inputs_and_routing(
     test_case, cls, init_kwargs, prompts, disable_norm_kwargs=None
 ):
-    """Assert TF-only prompt inputs, empty rejection, and TF routing."""
-    layer = cls(**dict(init_kwargs, image_converter=None))
+    """Assert TF-only prompt inputs and TF routing."""
     first, second = prompts
     if keras.config.backend() != "tensorflow":
+        layer = cls(**dict(init_kwargs, image_converter=None))
         expected = layer({"prompts": list(prompts), "images": None})
         test_case.assertAllEqual(
             layer(
@@ -165,7 +130,6 @@ def assert_tf_inputs_and_routing(
             ),
             expected,
         )
-    assert_empty_prompts_rejected_tf(test_case, layer)
     assert_none_images_converter_call(
         test_case,
         cls,

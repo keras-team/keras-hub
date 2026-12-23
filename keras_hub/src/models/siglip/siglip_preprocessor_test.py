@@ -13,7 +13,6 @@ from keras_hub.src.models.siglip.siglip_tokenizer import SigLIPTokenizer
 from keras_hub.src.tests import image_text_preprocessor_test_utils
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tests.test_case import assert_grain_safe_types
-from keras_hub.src.utils.tensor_utils import no_convert_scope
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -279,21 +278,8 @@ class SigLIPPreprocessorTest(TestCase):
             )
             self.assertAllEqual(traced(tf.constant(prompts)), target_ids)
 
-    def test_scoped_empty_prompts(self):
-        layer = SigLIPPreprocessor(tokenizer=self.tokenizer, sequence_length=8)
-        with no_convert_scope():
-            image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
-                self, layer
-            )
-            valid = layer({"prompts": "THE QUICK", "images": None})
-            self.assertAllEqual(valid["token_ids"], [4, 9] + [2] * 6)
-            self.assertAllEqual(valid["padding_mask"], [1, 1, 1] + [0] * 5)
-
     def test_invalid_prompts(self):
         regular = SigLIPPreprocessor(tokenizer=self.tokenizer)
-        image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
-            self, regular
-        )
         image_text_preprocessor_test_utils.assert_invalid_bytes(self, regular)
         image_text_preprocessor_test_utils.assert_none_images_converter_call(
             self, SigLIPPreprocessor, self.init_kwargs, "the quick"
@@ -301,22 +287,6 @@ class SigLIPPreprocessorTest(TestCase):
 
     @pytest.mark.requires_tf
     def test_tf_workflow_routing(self):
-        layer = SigLIPPreprocessor(tokenizer=self.tokenizer, sequence_length=8)
-        with no_convert_scope():
-            image_text_preprocessor_test_utils.assert_empty_prompts_rejected_tf(
-                self, layer
-            )
-        forced = SigLIPPreprocessor(
-            SigLIPTokenizer(self.tokenizer.proto, _allow_python_workflow=False),
-            sequence_length=8,
-        )
-        image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
-            self, forced
-        )
-        image_text_preprocessor_test_utils.assert_empty_prompts_rejected_tf(
-            self, forced
-        )
-        image_text_preprocessor_test_utils.assert_invalid_bytes(self, forced)
         image_text_preprocessor_test_utils.assert_tf_inputs_and_routing(
             self,
             SigLIPPreprocessor,

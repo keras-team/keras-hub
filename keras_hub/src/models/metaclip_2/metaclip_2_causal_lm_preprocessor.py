@@ -38,8 +38,8 @@ class MetaCLIP2CausalLMPreprocessor(CausalLMPreprocessor):
     Call arguments:
         x: A dict with `"prompts"` and `"images"` keys. `"prompts"` accepts
             `str`, valid UTF-8 `bytes`, or a `list`, `tuple`, 0-D, or 1-D array
-            or tensor of those; 2-D batches and empty inputs raise
-            `ValueError`. `"images"` are image tensors or `None`.
+            or tensor of those; 2-D batches raise `ValueError`. `"images"` are
+            image tensors or `None`.
         y: Label data. Should always be `None` since MetaCLIP 2 doesn't need
             labels to calculate the loss.
         sample_weight: Label weights.

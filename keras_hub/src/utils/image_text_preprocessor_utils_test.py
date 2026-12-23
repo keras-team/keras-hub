@@ -32,47 +32,12 @@ class ImageTextPreprocessorUtilsTest(TestCase):
             value = prepare_python_text_inputs(scalar, False)
             self.assertIs(type(value), str)
             self.assertEqual(value, "A")
-        invalid_empty = [
-            [],
-            (),
-            [[], []],
-            np.array([], dtype=str),
-            np.array([], dtype="int32"),
-            np.zeros((0, 2), dtype="int32"),
-            np.empty((0, 2), dtype=str),
-            ops.zeros((0,), dtype="int32"),
-        ]
-        for normalize in (False, True):
-            for prompts in invalid_empty:
-                with self.assertRaises(ValueError):
-                    prepare_python_text_inputs(prompts, normalize)
-        with self.assertRaisesRegex(
-            ValueError, r"Expected string prompts.*list"
-        ):
-            prepare_python_text_inputs([], True)
-        with self.assertRaisesRegex(
-            ValueError, r"Expected string prompts.*ndarray.*shape=\(0,\).*dtype"
-        ):
-            prepare_python_text_inputs(np.array([], dtype=str), False)
         for normalize in (True, False):
             with self.assertRaises(UnicodeDecodeError):
                 prepare_python_text_inputs(b"A\xffB", normalize)
 
     @pytest.mark.requires_tf
     def test_prepare_python_text_inputs_tf(self):
-        invalid_empty = [
-            tf.constant([], dtype=tf.int32),
-            tf.constant([], dtype=tf.string),
-            tf.zeros((0, 2), dtype=tf.int32),
-            tf.zeros((0, 2), dtype=tf.string),
-            tf.ragged.constant([], dtype=tf.int32, ragged_rank=1),
-            tf.ragged.constant([], dtype=tf.string, ragged_rank=1),
-            tf.ragged.constant([[], []], dtype=tf.string),
-        ]
-        for normalize in (False, True):
-            for prompts in invalid_empty:
-                with self.assertRaises(ValueError):
-                    prepare_python_text_inputs(prompts, normalize)
         for prompts in ((tf.constant("A"), b"B"), tf.constant(["A", "B"])):
             self.assertEqual(
                 prepare_python_text_inputs(prompts, True), ["a", "b"]

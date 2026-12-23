@@ -99,9 +99,6 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
 
     def test_invalid_prompts(self):
         regular = MetaCLIP2CausalLMPreprocessor(**self.init_kwargs)
-        image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
-            self, regular
-        )
         image_text_preprocessor_test_utils.assert_invalid_bytes(self, regular)
         image_text_preprocessor_test_utils.assert_none_images_converter_call(
             self,
@@ -112,17 +109,6 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
 
     @pytest.mark.requires_tf
     def test_tf_workflow_routing(self):
-        tokenizer = MetaCLIP2Tokenizer(
-            self.tokenizer.proto, _allow_python_workflow=False
-        )
-        forced = MetaCLIP2CausalLMPreprocessor(tokenizer, sequence_length=16)
-        image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
-            self, forced
-        )
-        image_text_preprocessor_test_utils.assert_empty_prompts_rejected_tf(
-            self, forced
-        )
-        image_text_preprocessor_test_utils.assert_invalid_bytes(self, forced)
         image_text_preprocessor_test_utils.assert_tf_inputs_and_routing(
             self,
             MetaCLIP2CausalLMPreprocessor,

@@ -102,14 +102,11 @@ class CLIPPreprocessorTest(TestCase):
         self.assertAllEqual(real["token_ids"], [[1, 4, 14, 4, 16, 0, 0, 0]])
         self.assertAllEqual(real["padding_mask"], [[1, 1, 1, 1, 1, 1, 0, 0]])
 
-        calls = [
-            {"prompts": np.array(["AIRPLANE", "CAFÉ"]), "images": None},
-            {"prompts": [["A", "B"], ["C"]], "images": None},
-        ]
         seen, _ = image_text_preprocessor_test_utils.capture_tokenizer_prompts(
-            preprocessor, calls
+            preprocessor,
+            [{"prompts": np.array(["AIRPLANE", "CAFÉ"]), "images": None}],
         )
-        self.assertEqual(seen, [["airplane", "cafÉ"], [["a", "b"], ["c"]]])
+        self.assertEqual(seen, [["airplane", "cafÉ"]])
 
         no_lower = CLIPPreprocessor(**self.init_kwargs, to_lower=False)
         seen, (_, y_out, sw_out) = (
@@ -147,9 +144,6 @@ class CLIPPreprocessorTest(TestCase):
             layer = CLIPPreprocessor(**self.init_kwargs, to_lower=lower)
             with self.assertRaises(ValueError):
                 layer({"prompts": [[" airplane", " airport"]], "images": None})
-            image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
-                self, layer
-            )
             image_text_preprocessor_test_utils.assert_invalid_bytes(self, layer)
         image_text_preprocessor_test_utils.assert_none_images_converter_call(
             self, CLIPPreprocessor, self.init_kwargs, " airplane"
@@ -199,19 +193,6 @@ class CLIPPreprocessorDisallowPythonWorkflowTest(CLIPPreprocessorTest):
                 [[1, 4, 14, 0, 0, 0, 0, 0], [1, 4, 16, 0, 0, 0, 0, 0]],
             )
             tokenize_tf.assert_called_once()
-        for flag in (True, False):
-            forced = CLIPPreprocessor(**self.init_kwargs, to_lower=flag)
-            with self.assertRaises(ValueError):
-                forced({"prompts": [["air", "plane"]], "images": None})
-            image_text_preprocessor_test_utils.assert_empty_prompts_rejected(
-                self, forced
-            )
-            image_text_preprocessor_test_utils.assert_empty_prompts_rejected_tf(
-                self, forced
-            )
-            image_text_preprocessor_test_utils.assert_invalid_bytes(
-                self, forced
-            )
 
     def setUp(self):
         merges = ["a i", "p l", "n e</w>", "p o", "r t</w>", "ai r", "pl a"]

@@ -1,29 +1,10 @@
 """Shared `_call_python`/`_call_tf` helpers for image-text preprocessors."""
 
 import keras
-import numpy as np
-from keras import ops
 
 from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
 from keras_hub.src.utils.tensor_utils import normalize_python_strings
 from keras_hub.src.utils.tensor_utils import tf
-
-
-def _is_empty_prompt(prompts):
-    if isinstance(prompts, (list, tuple)):
-        return not prompts or all(_is_empty_prompt(x) for x in prompts)
-    if isinstance(prompts, np.ndarray):
-        return prompts.size == 0
-    if tf is not None and isinstance(prompts, tf.RaggedTensor):
-        flat = prompts.flat_values.shape
-        return prompts.shape[0] == 0 or (
-            flat.rank is not None and 0 in tuple(flat)
-        )
-    if tf is not None and isinstance(prompts, tf.Tensor):
-        return prompts.shape.rank is not None and 0 in tuple(prompts.shape)
-    if ops.is_tensor(prompts):
-        return 0 in tuple(prompts.shape)
-    return False
 
 
 def prepare_python_text_inputs(
@@ -40,19 +21,9 @@ def prepare_python_text_inputs(
         Normalized Python string or nested `list` of `str`.
 
     Raises:
-        ValueError: If `prompts` is empty or contains non-string values or
-            dtypes.
+        ValueError: If `prompts` contains non-string values or dtypes.
         UnicodeDecodeError: If byte inputs are not valid UTF-8.
     """
-    if _is_empty_prompt(prompts):
-        name = type(prompts).__name__
-        if hasattr(prompts, "shape") and hasattr(prompts, "dtype"):
-            detail = (
-                f"{name} (shape={tuple(prompts.shape)}, dtype={prompts.dtype})"
-            )
-        else:
-            detail = name
-        raise ValueError(f"Expected string prompts. Received empty {detail}.")
     if not normalize:
         return normalize_python_strings(prompts)
     if normalizer is ascii_lower_python_strings:
