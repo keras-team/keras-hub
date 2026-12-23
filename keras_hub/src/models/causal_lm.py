@@ -132,9 +132,9 @@ class CausalLM(Task):
         eagerly. Compiled backends need a static length and use `max_length`.
 
         Args:
-            token_ids: a dense int Tensor with shape `(batch_size, max_length)`.
-            cache: a dense float Tensor, the empty cache of key and value.
-            padding_mask: a Tensor with the shape of `token_ids`, true at the
+            token_ids: tensor. A dense int Tensor with shape `(batch_size, max_length)`.
+            cache: tensor. A dense float Tensor, the empty cache of key and value.
+            padding_mask: tensor. A Tensor with the shape of `token_ids`, true at the
                 prompt tokens. If `None`, all of `token_ids` is used.
 
         Returns:
