@@ -8,7 +8,7 @@ converts again in `--dtype` (bfloat16 by default) to save the preset, and
 finally reloads the saved preset in float32 and checks it still generates
 the HF text.
 
-Small inputs are gated at `LOGITS_ATOL` on CPU, with a looser gate on GPU.
+Small inputs are gated at `LOGITS_ATOL`.
 Long inputs are reported with their measured numbers as warnings: HF itself
 moves its own last-position logits by ~0.65 under 1e-6 pixel noise on large
 inputs, so a fixed 1e-3 gate is not reachable there, and the greedy token
@@ -42,7 +42,6 @@ from transformers import AutoProcessor
 from transformers.video_utils import VideoMetadata
 
 import keras_hub
-from keras_hub.src.utils.keras_utils import running_on_gpu
 
 random.seed(123)
 np.random.seed(123)
@@ -76,7 +75,6 @@ AUDIO_SAMPLING_RATE = 16000
 LOGITS_PROBE_SEQUENCE_LENGTH = 4096
 PADDED_FEATURE_SLACK = 64
 LOGITS_ATOL = 1e-3
-LOGITS_ATOL_GPU = 5e-2
 
 FLAGS = flags.FLAGS
 flags.DEFINE_string(
@@ -355,10 +353,6 @@ def freeze_keras_model(keras_lm):
             t.requires_grad_(False)
 
 
-def logits_atol():
-    return LOGITS_ATOL_GPU if running_on_gpu() else LOGITS_ATOL
-
-
 def preprocess_logits_inputs(preprocessor, x):
     """Preprocess at the length the Keras-side inputs need.
 
@@ -400,7 +394,7 @@ def compare_logits(keras_lm, inputs, hf_results, failures, warnings):
     backbone = keras_lm.backbone
     tokenizer = keras_lm.preprocessor.tokenizer
     vision_ids = [tokenizer.image_token_id, tokenizer.video_token_id]
-    atol = logits_atol()
+    atol = LOGITS_ATOL
     for name, case in inputs.items():
         hf = hf_results[name]
         batch_size = hf["input_ids"].shape[0]
@@ -468,9 +462,12 @@ def compare_logits(keras_lm, inputs, hf_results, failures, warnings):
                 failures.append(f"{name} logits{row_info} {gated:.2e}")
         elif not within:
             print(f"   {name:11s} -> beyond {atol:.0e} (reported only)")
-            warnings.append(
-                f"{name} logits{row_info} {gated:.2e} beyond {atol:.0e}"
-            )
+            for row, value in enumerate(gated_rows):
+                if value > atol:
+                    where = f" row {row}" if batch_size > 1 else ""
+                    warnings.append(
+                        f"{name} logits{where} {value:.2e} beyond {atol:.0e}"
+                    )
         del logits, feed
         gc.collect()
 
@@ -528,7 +525,9 @@ def compare_generation(keras_lm, inputs, hf_results, failures, names=None):
             # that HF stopped at EOS is exact; a row HF capped at
             # MAX_NEW_TOKENS only has its first tokens constrained.
             capped = len(hf_ids) == MAX_NEW_TOKENS
-            if capped:
+            if not hf_text:
+                match = False
+            elif capped:
                 match = keras_text.startswith(hf_text)
             else:
                 match = keras_text == hf_text
@@ -548,6 +547,12 @@ def main(_):
             f"{', '.join(PRESET_MAP.keys())}"
         )
     hf_preset = PRESET_MAP[preset]
+    import transformers
+
+    print(
+        f"-> Environment: transformers {transformers.__version__}, "
+        f"torch {torch.__version__}, keras {keras.__version__}"
+    )
     processor = AutoProcessor.from_pretrained(hf_preset)
     inputs = build_inputs(processor, load_image(), load_video())
     hf_results = run_hf(hf_preset, processor, inputs)

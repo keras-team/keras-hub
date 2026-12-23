@@ -644,7 +644,7 @@ class TestQwen3OmniConverter(TestCase):
         self.assertIsInstance(model, Qwen3OmniCausalLM)
         self.assertIsInstance(model.backbone, Qwen3OmniBackbone)
         prompt = "<|im_start|>user\n airplane at airport<|im_end|>\n"
-        output = model.generate([prompt], max_length=15)
+        output = model.generate([prompt], max_length=32)
         self.assertLen(output, 1)
         self.assertIsInstance(output[0], str)
         # the special tokens are stripped, the prompt text stays.
@@ -652,7 +652,7 @@ class TestQwen3OmniConverter(TestCase):
 
     @pytest.mark.large
     def test_class_detection(self):
-        preset_name = "hf://Qwen/Qwen3-Omni-30B-A3B-Thinking"
+        preset_name = "hf://tiny-random/qwen3-omni"
         model = CausalLM.from_preset(
             preset_name,
             load_weights=False,

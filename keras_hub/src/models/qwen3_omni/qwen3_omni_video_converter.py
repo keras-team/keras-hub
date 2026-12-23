@@ -1,7 +1,6 @@
 import keras
 
 from keras_hub.src.api_export import keras_hub_export
-from keras_hub.src.models.qwen2_vl.qwen2_vl_backbone import Qwen2VLBackbone
 from keras_hub.src.models.qwen2_vl.qwen2_vl_video_converter import (
     Qwen2VLVideoConverter,
 )
@@ -27,8 +26,6 @@ class Qwen3OmniVideoConverter(Qwen2VLVideoConverter):
     """
 
     backbone_cls = Qwen3OmniBackbone
-    # Kept for `VideoConverter` validation in shared tooling.
-    base_backbone_cls = Qwen2VLBackbone
 
     def __init__(
         self,

@@ -309,6 +309,10 @@ class Qwen3OmniCausalLMTest(TestCase):
                 {"prompts": [prompt], "audio": [[wave]]}
             )
             expected.append(ops.convert_to_numpy(backbone(inputs)))
+        inputs = preprocessor.generate_preprocess(
+            {"prompts": [" airplane"], "audio": np.zeros((1, 0, 0))}
+        )
+        expected.append(ops.convert_to_numpy(backbone(inputs)))
 
         def data():
             for wave in waves:
@@ -316,22 +320,29 @@ class Qwen3OmniCausalLMTest(TestCase):
                     "prompts": tf.constant([prompt]),
                     "audio": tf.constant(wave[None, None, :]),
                 }
+            yield {
+                "prompts": tf.constant([" airplane"]),
+                "audio": tf.zeros((1, 0, 0), tf.float32),
+            }
 
         dataset = tf.data.Dataset.from_generator(
             data,
             output_signature={
                 "prompts": tf.TensorSpec((1,), tf.string),
-                "audio": tf.TensorSpec((1, 1, None), tf.float32),
+                "audio": tf.TensorSpec((1, None, None), tf.float32),
             },
         )
         dataset = dataset.map(
             lambda batch: preprocessor.generate_preprocess(batch)
         )
         predicted = backbone.predict(dataset, verbose=0)
-        self.assertEqual(predicted.shape, (4, 32, 16))
+        self.assertEqual(predicted.shape, (5, 32, 16))
         for i, expected_batch in enumerate(expected):
             self.assertAllClose(
-                predicted[i : i + 1], expected_batch, atol=1e-5, rtol=1e-5
+                predicted[i : i + 1],
+                expected_batch,
+                atol=_atol(1e-5),
+                rtol=1e-5,
             )
 
     def test_embed_prompt_scatters_audio_embeddings(self):
@@ -606,6 +617,19 @@ class Qwen3OmniCausalLMTest(TestCase):
         causal_lm.compile(optimizer="sgd")
         causal_lm.fit(self.train_data[0], epochs=1, verbose=0)
 
+    def test_fit_enters_training_mode(self):
+        # With a learning rate of 0, only dropout can change the loss.
+        backbone = Qwen3OmniBackbone(**dict(self.text_kwargs, dropout=0.5))
+        causal_lm = Qwen3OmniCausalLM(backbone, self.preprocessor)
+        causal_lm.compile(optimizer=keras.optimizers.SGD(0.0))
+        evaluate = causal_lm.evaluate(self.train_data[0], verbose=0)
+        if isinstance(evaluate, list):
+            evaluate = evaluate[0]
+        fit = causal_lm.fit(self.train_data[0], epochs=1, verbose=0).history[
+            "loss"
+        ][0]
+        self.assertGreater(abs(evaluate - fit), 1e-6)
+
     @pytest.mark.large
     def test_saved_model(self):
         self.run_model_saving_test(
@@ -725,7 +749,10 @@ class Qwen3OmniCausalLMTest(TestCase):
         self.assertFalse(input_is_scalar)
         self.assertIs(batches[0]["video_fps"], fps)
 
-    @pytest.mark.tf_only
+    @pytest.mark.skipif(
+        keras.config.backend() == "jax",
+        reason="jax traces the sampler loop, so no probability capture.",
+    )
     def test_generate_media_with_beam_sampler_after_shorter_prompt(self):
         class RecordingBeamSampler(BeamSampler):
             def __init__(self, num_beams):

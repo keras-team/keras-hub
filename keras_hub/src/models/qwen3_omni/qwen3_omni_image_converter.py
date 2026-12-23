@@ -13,8 +13,9 @@ class Qwen3OmniImageConverter(Qwen2VLImageConverter):
 
     Hugging Face processes Qwen3-Omni images with `Qwen2VLImageProcessor`,
     so the conversion logic is shared with `Qwen2VLImageConverter`; this
-    subclass only resolves `ImageConverter.from_preset()` for Qwen3-Omni
-    presets.
+    subclass resolves `ImageConverter.from_preset()` for Qwen3-Omni
+    presets and carries the Qwen3-Omni defaults: `patch_size` 16, and
+    0.5 `image_mean`/`image_std` normalization.
     """
 
     backbone_cls = Qwen3OmniBackbone

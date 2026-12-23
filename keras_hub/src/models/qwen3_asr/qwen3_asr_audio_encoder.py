@@ -353,7 +353,7 @@ class Qwen3ASRAudioEncoder(keras.layers.Layer):
         static_T = input_features.shape[1]
         if self.pad_to_longest_chunk:
             if static_T is None and T is not None:
-                chunk_len = ops.minimum(T, chunk_len)
+                chunk_len = ops.maximum(ops.minimum(T, chunk_len), 1)
             elif static_T is not None and static_T < self.chunk_len:
                 chunk_len = static_T
 

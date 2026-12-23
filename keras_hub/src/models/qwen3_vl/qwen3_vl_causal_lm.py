@@ -95,10 +95,16 @@ class Qwen3VLCausalLM(CausalLM):
             self.backbone._fill_inputs(inputs), *args, **kwargs
         )
 
-    def call(self, inputs, *args, **kwargs):
+    def call(self, inputs, training=None, *args, **kwargs):
         # The JAX trainer runs `predict`, `fit` and `evaluate` through
-        # `stateless_call`, which skips `__call__`.
-        return super().call(self.backbone._fill_inputs(inputs), *args, **kwargs)
+        # `stateless_call`, which skips `__call__`. `training` must be a
+        # named argument or the trainer never enters training mode.
+        return super().call(
+            self.backbone._fill_inputs(inputs),
+            *args,
+            training=training,
+            **kwargs,
+        )
 
     def score(
         self,
@@ -115,11 +121,11 @@ class Qwen3VLCausalLM(CausalLM):
             token_ids: A `<int>[batch_size, num_tokens]` tensor containing
                 tokens to score, or a dict of preprocessor outputs with
                 `"token_ids"` and optionally `"padding_mask"`,
-                `"position_ids"` and the media keys `"pixel_values"`,
-                `"image_grid_thw"`, `"vision_indices"`, `"audio_features"`,
-                `"audio_lengths"` and `"audio_indices"`, so images, videos
-                and audio are scored too. The entries of the dict may also
-                be passed as keyword arguments.
+                `"position_ids"` and whatever media keys the backbone
+                takes — `"pixel_values"`, `"image_grid_thw"` and
+                `"vision_indices"` for a vision backbone — so media is
+                scored too. The entries of the dict may also be passed as
+                keyword arguments.
             padding_mask: A `<bool>[batch_size, num_tokens]` tensor
                 marking the real tokens, as opposed to padding. Defaults to
                 all ones. A `"padding_mask"` in `token_ids` takes
@@ -161,15 +167,7 @@ class Qwen3VLCausalLM(CausalLM):
             def layer_intercept_fn(x, unused_i):
                 return x
 
-        media_keys = {
-            "pixel_values",
-            "image_grid_thw",
-            "vision_indices",
-            "audio_features",
-            "audio_lengths",
-            "audio_indices",
-        }
-        valid_keys = set(self.backbone.input.keys()) | media_keys
+        valid_keys = set(self.backbone.input.keys())
         unknown = sorted(set(kwargs) - valid_keys)
         if unknown:
             raise TypeError(

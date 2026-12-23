@@ -6,8 +6,8 @@ import pytest
 
 from keras_hub.src.layers.preprocessing.video_converter import VideoConverter
 from keras_hub.src.models.qwen2_vl import qwen2_vl_video_converter_test
-from keras_hub.src.models.qwen2_vl.qwen2_vl_image_converter import (
-    Qwen2VLImageConverter,
+from keras_hub.src.models.qwen3_omni.qwen3_omni_image_converter import (
+    Qwen3OmniImageConverter,
 )
 from keras_hub.src.models.qwen3_omni.qwen3_omni_video_converter import (
     Qwen3OmniVideoConverter,
@@ -24,7 +24,7 @@ class Qwen3OmniVideoConverterTest(
     paths specific to this subclass."""
 
     video_converter_cls = Qwen3OmniVideoConverter
-    image_converter_cls = Qwen2VLImageConverter
+    image_converter_cls = Qwen3OmniImageConverter
 
     def test_default_video_bounds(self):
         """Unlike Qwen2-VL, the Omni defaults are a fixed per-frame
@@ -35,7 +35,9 @@ class Qwen3OmniVideoConverterTest(
 
     def test_default_image_converter_uses_omni_defaults(self):
         converter = Qwen3OmniVideoConverter()
-        self.assertIsInstance(converter.image_converter, Qwen2VLImageConverter)
+        self.assertIsInstance(
+            converter.image_converter, Qwen3OmniImageConverter
+        )
         # Qwen3-Omni defaults
         self.assertEqual(converter.patch_size, 16)
         self.assertEqual(converter.temporal_patch_size, 2)

@@ -472,6 +472,12 @@ class Qwen3VLCausalLMTest(TestCase):
         with self.assertRaisesRegex(TypeError, "'foo'"):
             causal_lm.score(self.input_data["token_ids"], foo=1)
 
+    def test_score_audio_kwargs_raise(self):
+        # Qwen3-VL has no audio tower, so audio keys are unknown kwargs.
+        causal_lm = self._multimodal_model(self.preprocessor)
+        with self.assertRaisesRegex(TypeError, "'audio_features'"):
+            causal_lm.score(self.input_data["token_ids"], audio_features=1)
+
     def test_score_scoring_mode_typo_raises(self):
         causal_lm = Qwen3VLCausalLM(**self.init_kwargs)
         with self.assertRaisesRegex(TypeError, "'scoring_mod'"):

@@ -39,7 +39,6 @@ from keras_hub.src.tokenizers.byte_pair_tokenizer import bytes_to_unicode
 try:
     import torch
     import torchvision  # noqa: F401
-    import transformers
     from tokenizers import Tokenizer
     from tokenizers import decoders
     from tokenizers import models
@@ -54,7 +53,6 @@ try:
     from transformers.video_utils import VideoMetadata
 except ImportError:
     torch = None
-    transformers = None
 
 SPECIAL_TOKENS = [
     "<|endoftext|>",

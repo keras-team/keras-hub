@@ -199,6 +199,17 @@ class Qwen3OmniBackboneTest(TestCase):
         second = ops.convert_to_numpy(model(self.input_data, training=True))
         self.assertGreater(np.abs(first - second).max(), 1e-6)
 
+    def test_fit_enters_training_mode(self):
+        # With a learning rate of 0, only dropout can change the loss.
+        model = Qwen3OmniBackbone(**dict(self.init_kwargs, dropout=0.5))
+        y = np.ones((2, 5, 16), dtype="float32")
+        model.compile(optimizer=keras.optimizers.SGD(0.0), loss="mse")
+        evaluate = model.evaluate(self.input_data, y, verbose=0)
+        fit = model.fit(self.input_data, y, epochs=1, verbose=0).history[
+            "loss"
+        ][0]
+        self.assertGreater(abs(evaluate - fit), 1e-6)
+
     def test_tie_word_embeddings(self):
         untied = Qwen3OmniBackbone(**self.init_kwargs)
         tied = Qwen3OmniBackbone(**self.init_kwargs, tie_word_embeddings=True)
