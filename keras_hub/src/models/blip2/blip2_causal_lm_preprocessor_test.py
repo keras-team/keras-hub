@@ -1,8 +1,13 @@
+import os
+
 import numpy as np
 import pytest
 
 from keras_hub.src.models.blip2.blip2_causal_lm_preprocessor import (
     BLIP2CausalLMPreprocessor,
+)
+from keras_hub.src.models.blip2.blip2_flan_t5_tokenizer import (
+    BLIP2FlanT5Tokenizer,
 )
 from keras_hub.src.models.blip2.blip2_image_converter import BLIP2ImageConverter
 from keras_hub.src.models.blip2.blip2_opt_tokenizer import BLIP2OPTTokenizer
@@ -176,6 +181,69 @@ class BLIP2CausalLMPreprocessorTest(TestCase):
                     "text": ["the quick", "the"],
                 }
             )
+
+    def _make_t5_preprocessor(self):
+        tokenizer = BLIP2FlanT5Tokenizer(
+            proto=os.path.join(self.get_test_data_dir(), "t5_test_vocab.spm")
+        )
+        return BLIP2CausalLMPreprocessor(
+            tokenizer=tokenizer, image_converter=None, sequence_length=8
+        )
+
+    def test_t5_generate_postprocess_python(self):
+        preprocessor = self._make_t5_preprocessor()
+        # 1D unbatched and 2D batched uneven rows (runs TF-free as well).
+        out_1d = preprocessor.generate_postprocess(
+            {
+                "token_ids": np.array([4, 6, 8, 10, 1, 0, 0, 0], dtype="int32"),
+                "padding_mask": np.array(
+                    [1, 1, 1, 1, 1, 0, 0, 0], dtype="bool"
+                ),
+            }
+        )
+        self.assertEqual(out_1d, "the earth is round")
+        out_2d = preprocessor.generate_postprocess(
+            {
+                "token_ids": np.array(
+                    [
+                        [4, 6, 8, 10, 1, 0, 0, 0],
+                        [4, 6, 1, 0, 0, 0, 0, 0],
+                    ],
+                    dtype="int32",
+                ),
+                "padding_mask": np.array(
+                    [
+                        [1, 1, 1, 1, 1, 0, 0, 0],
+                        [1, 1, 1, 0, 0, 0, 0, 0],
+                    ],
+                    dtype="bool",
+                ),
+            }
+        )
+        self.assertEqual(out_2d, ["the earth is round", "the earth"])
+
+    @pytest.mark.requires_tf
+    def test_t5_generate_postprocess_in_tf_function_and_tf_data(self):
+        preprocessor = self._make_t5_preprocessor()
+        input_data = {
+            "token_ids": np.array(
+                [
+                    [4, 6, 8, 10, 1, 0, 0, 0],
+                    [4, 6, 1, 0, 0, 0, 0, 0],
+                ],
+                dtype="int32",
+            ),
+            "padding_mask": np.array(
+                [
+                    [1, 1, 1, 1, 1, 0, 0, 0],
+                    [1, 1, 1, 0, 0, 0, 0, 0],
+                ],
+                dtype="bool",
+            ),
+        }
+        self.run_generate_postprocess_tf_test(
+            preprocessor, input_data, ["the earth is round", "the earth"]
+        )
 
     @pytest.mark.kaggle_key_required
     @pytest.mark.extra_large

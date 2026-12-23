@@ -621,6 +621,46 @@ class Qwen2VLCausalLMPreprocessorTest(TestCase):
             self.assertEqual(tuple(x["token_ids"].shape), (2, 8))
             self.assertEqual(tuple(x["padding_mask"].shape), (2, 8))
 
+    def test_generate_postprocess_in_tf_function_and_tf_data(self):
+        vocab = dict(self.vocab)
+        vocab["<|box_start|>"] = len(vocab)
+        tokenizer = Qwen2VLTokenizer(vocabulary=vocab, merges=self.merges)
+        preprocessor = Qwen2VLCausalLMPreprocessor(
+            tokenizer=tokenizer, sequence_length=8
+        )
+        pad = tokenizer.pad_token_id
+        probe = {
+            "token_ids": np.array(
+                [
+                    [
+                        vocab["air"],
+                        vocab["<|image_pad|>"],
+                        vocab["\u0120at"],
+                        pad,
+                        pad,
+                    ],
+                    [
+                        vocab["air"],
+                        vocab["<|box_start|>"],
+                        vocab["\u0120at"],
+                        pad,
+                        pad,
+                    ],
+                ],
+                dtype="int32",
+            ),
+            "padding_mask": np.array(
+                [
+                    [True, True, True, False, False],
+                    [True, True, True, False, False],
+                ],
+                dtype="bool",
+            ),
+        }
+        self.run_generate_postprocess_tf_test(
+            preprocessor, probe, ["air at", "air at"]
+        )
+
     @pytest.mark.extra_large
     def test_all_presets(self):
         for preset in Qwen2VLCausalLMPreprocessor.presets:

@@ -1,5 +1,3 @@
-import re
-
 import keras
 import numpy as np
 from keras import ops
@@ -23,7 +21,6 @@ from keras_hub.src.models.qwen3_5.qwen3_5_causal_lm_preprocessor import (
 from keras_hub.src.utils.tensor_utils import convert_to_numpy
 from keras_hub.src.utils.tensor_utils import in_tf_function
 from keras_hub.src.utils.tensor_utils import preprocessing_function
-from keras_hub.src.utils.tensor_utils import strip_to_ragged
 
 try:
     import tensorflow as tf
@@ -835,58 +832,6 @@ class Qwen2VLCausalLMPreprocessor(
                 if key in x_out:
                     x_out[key] = ops.squeeze(x_out[key], axis=0)
         return x_out
-
-    def _vision_strip_ids(self):
-        """Special token ids to strip from generated output."""
-        ids_to_strip = list(self.tokenizer.special_token_ids)
-        for tok_id in self._special_token_map.values():
-            if tok_id not in ids_to_strip:
-                ids_to_strip.append(tok_id)
-        return ids_to_strip
-
-    def _generate_postprocess_python(self, x):
-        if not self.built:
-            self.build(None)
-
-        token_ids, padding_mask = x["token_ids"], x["padding_mask"]
-        token_ids = keras.ops.convert_to_numpy(token_ids).astype("int32")
-        padding_mask = keras.ops.convert_to_numpy(padding_mask).astype("bool")
-
-        ids_to_strip = self._vision_strip_ids()
-
-        if token_ids.ndim == 1:
-            mask = padding_mask
-            for tok_id in ids_to_strip:
-                mask = mask & (token_ids != tok_id)
-            token_ids = token_ids[mask].tolist()
-        else:
-            ragged_ids = []
-            for i in range(token_ids.shape[0]):
-                mask = padding_mask[i]
-                for tok_id in ids_to_strip:
-                    mask = mask & (token_ids[i] != tok_id)
-                ragged_ids.append(token_ids[i][mask].tolist())
-            token_ids = ragged_ids
-        return self.tokenizer.detokenize(token_ids)
-
-    @preprocessing_function
-    def _generate_postprocess_tf(self, x):
-        if not self.built:
-            self.build(None)
-
-        token_ids = keras.ops.convert_to_numpy(x["token_ids"])
-        padding_mask = keras.ops.convert_to_numpy(x["padding_mask"])
-
-        ids_to_strip = self._vision_strip_ids()
-
-        token_ids = strip_to_ragged(token_ids, padding_mask, ids_to_strip)
-        output = self.tokenizer.detokenize(token_ids)
-
-        # Safety net: strip residual special token strings that may
-        # survive if the BPE model encodes them as byte-fallback pieces.
-        for tok_str in self._special_token_map:
-            output = tf.strings.regex_replace(output, re.escape(tok_str), "")
-        return output
 
     def get_config(self):
         # `image_converter` and `video_converter` are serialized by the base

@@ -214,3 +214,10 @@ def make_pluggable_backend_generate_function(
     if hook is not None:
         return hook(model, generate_step, static_argnames=static_argnames)
     return generate_step
+
+
+def normalize_generate_inputs(task, inputs):
+    """Call `task._normalize_generate_inputs` without mutating caller dicts."""
+    if isinstance(inputs, dict):
+        inputs = dict(inputs)
+    return task._normalize_generate_inputs(inputs)

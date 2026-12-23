@@ -14,6 +14,8 @@ from keras_hub.src.utils.tensor_utils import (
 )
 from keras_hub.src.utils.tensor_utils import in_grain_data_pipeline
 from keras_hub.src.utils.tensor_utils import preprocessing_function
+from keras_hub.src.utils.tensor_utils import strip_to_ragged
+from keras_hub.src.utils.tensor_utils import strip_to_ragged_python
 from keras_hub.src.utils.tensor_utils import tf
 
 
@@ -238,17 +240,62 @@ class MoonshineAudioToTextPreprocessor(AudioToTextPreprocessor):
                 [self.tokenizer.start_token_id]
             ] * audio_batch_size
         else:
-            if isinstance(decoder_text, str):
-                decoder_text = [decoder_text] * audio_batch_size
-            elif len(decoder_text) != audio_batch_size:
-                if len(decoder_text) == 1:
-                    decoder_text = decoder_text * audio_batch_size
-                else:
+            if tf is not None and isinstance(decoder_text, tf.Tensor):
+                text_batch_size = (
+                    None
+                    if not decoder_text.shape.rank
+                    else decoder_text.shape[0]
+                )
+                if (
+                    isinstance(audio_batch_size, int)
+                    and isinstance(text_batch_size, int)
+                    and text_batch_size not in (1, audio_batch_size)
+                ):
                     raise ValueError(
                         f"Batch size mismatch between audio "
                         f"({audio_batch_size}) and text prompts "
-                        f"({len(decoder_text)})"
+                        f"({text_batch_size})"
                     )
+                tf_audio_batch_size = (
+                    audio_batch_size
+                    if isinstance(audio_batch_size, int)
+                    else tf.shape(x["audio"])[0]
+                )
+                text_size = tf.size(decoder_text)
+                check = tf.debugging.assert_equal(
+                    tf.where(
+                        tf.equal(text_size, 1), tf_audio_batch_size, text_size
+                    ),
+                    tf_audio_batch_size,
+                    message=(
+                        "Batch size mismatch between audio and text prompts."
+                    ),
+                )
+                with tf.control_dependencies([] if check is None else [check]):
+                    decoder_text = tf.broadcast_to(
+                        decoder_text, [tf_audio_batch_size]
+                    )
+            else:
+                if isinstance(decoder_text, (str, bytes)):
+                    decoder_text = [decoder_text] * audio_batch_size
+                else:
+                    if hasattr(decoder_text, "ndim"):
+                        decoder_text = (
+                            [decoder_text.item()]
+                            if decoder_text.ndim == 0
+                            else decoder_text.tolist()
+                        )
+                    else:
+                        decoder_text = list(decoder_text)
+                    if len(decoder_text) != audio_batch_size:
+                        if len(decoder_text) == 1:
+                            decoder_text = decoder_text * audio_batch_size
+                        else:
+                            raise ValueError(
+                                f"Batch size mismatch between audio "
+                                f"({audio_batch_size}) and text prompts "
+                                f"({len(decoder_text)})"
+                            )
             decoder_token_ids = self.tokenizer(decoder_text)
         decoder_token_ids, decoder_padding_mask = self.decoder_packer(
             decoder_token_ids,
@@ -265,31 +312,33 @@ class MoonshineAudioToTextPreprocessor(AudioToTextPreprocessor):
             }
         )
 
-    @preprocessing_function
-    def generate_postprocess(self, x):
+    def _generate_postprocess_python(self, x):
         if not self.built:
             self.build(None)
-        token_ids, padding_mask = (
+        token_ids = strip_to_ragged_python(
             x["decoder_token_ids"],
             x["decoder_padding_mask"],
+            self._special_token_ids_set,
         )
-        token_ids_np = keras.ops.convert_to_numpy(token_ids)
-        padding_mask_np = keras.ops.convert_to_numpy(padding_mask)
         vocab_size = self.tokenizer.vocabulary_size()
-        processed_sequences = []
-        for i in range(token_ids_np.shape[0]):
-            sequence = token_ids_np[i]
-            mask = padding_mask_np[i].astype(bool)
-            valid_tokens = sequence[mask]
-            filtered_tokens = [
-                int(token)
-                for token in valid_tokens
-                if token not in self._special_token_ids_set
-                and 0 <= token < vocab_size
+        if token_ids and isinstance(token_ids[0], list):
+            token_ids = [
+                [t for t in row if 0 <= t < vocab_size] for row in token_ids
             ]
-            processed_sequences.append(filtered_tokens)
-        if self._use_tf_workflow():
-            processed_sequences = tf.ragged.constant(
-                processed_sequences, dtype=tf.int32
-            )
-        return self.tokenizer.detokenize(processed_sequences)
+        else:
+            token_ids = [t for t in token_ids if 0 <= t < vocab_size]
+        return self.tokenizer.detokenize(token_ids)
+
+    @preprocessing_function
+    def _generate_postprocess_tf(self, x):
+        if not self.built:
+            self.build(None)
+        token_ids = strip_to_ragged(
+            x["decoder_token_ids"],
+            x["decoder_padding_mask"],
+            self._special_token_ids_set,
+        )
+        vocab_size = self.tokenizer.vocabulary_size()
+        in_vocab = (token_ids >= 0) & (token_ids < vocab_size)
+        token_ids = tf.ragged.boolean_mask(token_ids, in_vocab)
+        return self.tokenizer.detokenize(token_ids)

@@ -66,7 +66,9 @@ class T5Seq2SeqLMTest(TestCase):
 
         # Int tensor input.
         seq_2_seq_lm.preprocessor = None
-        preprocessed_batch = self.preprocessor.generate_preprocess(inputs)
+        preprocessed_batch = self.preprocessor.generate_preprocess(
+            {k: [v] for k, v in inputs.items()}
+        )
         outputs = seq_2_seq_lm.generate(preprocessed_batch, stop_token_ids=None)
         # Assert prompt is in output in token id space.
         self.assertAllEqual(
