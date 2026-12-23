@@ -107,6 +107,19 @@ class RandomSwapTest(TestCase):
         exp_output = ["I Hey like", "and Keras Tensorflow"]
         self.assertAllEqual(output, exp_output)
 
+    def test_python_skip_options(self):
+        inputs = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
+        expected = [["I", "Hey", "like"], ["and", "Keras", "Tensorflow"]]
+        kwargs = dict(rate=0.9, max_swaps=3, seed=3)
+        augmenter = RandomSwap(skip_list=["Tensorflow", "like"], **kwargs)
+        self.assertEqual(augmenter(inputs), expected)
+
+        def skip_py_fn(word):
+            return word in ("Tensorflow", "like")
+
+        augmenter = RandomSwap(skip_py_fn=skip_py_fn, **kwargs)
+        self.assertEqual(augmenter(inputs), expected)
+
     @pytest.mark.requires_tf
     def test_augment_first_batch_second(self):
         # Only skip_fn/skip_py_fn are covered; the no-skip path is already
@@ -281,5 +294,7 @@ class RandomSwapTest(TestCase):
             return tf.equal(word, "like")
 
         with mock.patch.object(tensor_utils, "tf", None):
-            with self.assertRaisesRegex(ImportError, "requires `tensorflow`"):
+            with self.assertRaisesRegex(
+                ImportError, "skip_py_fn.*requires `tensorflow`"
+            ):
                 RandomSwap(rate=0.5, max_swaps=1, skip_fn=skip_fn)
