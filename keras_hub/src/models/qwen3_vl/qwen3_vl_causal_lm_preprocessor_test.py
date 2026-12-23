@@ -5,6 +5,7 @@ import grain
 import keras
 import numpy as np
 import pytest
+from packaging import version
 
 from keras_hub.src.models.qwen3_vl import qwen3_vl_causal_lm_preprocessor
 from keras_hub.src.models.qwen3_vl.qwen3_vl_backbone import Qwen3VLBackbone
@@ -29,6 +30,7 @@ from keras_hub.src.utils.tensor_utils import tf
 try:
     import torch
     import torchvision  # noqa: F401
+    import transformers
     from tokenizers import Tokenizer
     from tokenizers import decoders
     from tokenizers import models
@@ -44,6 +46,7 @@ try:
     from transformers.video_utils import VideoMetadata
 except ImportError:
     torch = None
+    transformers = None
 
 
 SPECIAL_TOKENS = [
@@ -58,7 +61,7 @@ SPECIAL_TOKENS = [
 ]
 IMAGE_PROMPT = "air <|vision_start|><|image_pad|><|vision_end|> at"
 VIDEO_PROMPT = "air <|vision_start|><|video_pad|><|vision_end|> at"
-# HF transformers 5.x replaces only the pad token with the video blocks.
+# Bare video marker without the chat template's vision start/end wrapper.
 BARE_VIDEO_PROMPT = "air <|video_pad|> at"
 
 
@@ -368,8 +371,9 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
         )
         self.assertIn("<0.4 seconds><|vision_start|>", text)
         self.assertEqual(text.count("<|video_pad|>"), 4)
-        # The chunk block plus the template's own marker, like HF.
-        self.assertEqual(text.count("<|vision_start|>"), 2)
+        # The outer template wrapper is replaced by the chunk's vision tokens.
+        self.assertEqual(text.count("<|vision_start|>"), 1)
+        self.assertEqual(text.count("<|vision_end|>"), 1)
 
     def test_media_sequence_length_as_tensor(self):
         x = {"prompts": IMAGE_PROMPT, "images": [self.image]}
@@ -411,26 +415,46 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
         self.assertEqual(len(set(positions[first, 0])), 1)
         self.assertLess(positions[first[0], 0], positions[second[0], 0])
 
-    def test_wrapped_video_marker_keeps_template_tokens(self):
-        outputs = [
-            self.preprocessor.generate_preprocess(
-                {"prompts": prompt, "videos": [self.video]}
-            )
-            for prompt in (VIDEO_PROMPT, BARE_VIDEO_PROMPT)
+    def test_wrapped_video_marker_matches_bare_marker(self):
+        wrapped = self.preprocessor.generate_preprocess(
+            {"prompts": VIDEO_PROMPT, "videos": [self.video]}
+        )
+        bare = self.preprocessor.generate_preprocess(
+            {"prompts": BARE_VIDEO_PROMPT, "videos": [self.video]}
+        )
+        for key in ("token_ids", "padding_mask", "position_ids"):
+            self.assertAllEqual(wrapped[key], bare[key])
+        ids = keras.ops.convert_to_numpy(wrapped["token_ids"])[
+            keras.ops.convert_to_numpy(wrapped["padding_mask"])
         ]
-        counts = []
-        for x in outputs:
-            ids = keras.ops.convert_to_numpy(x["token_ids"])[
-                keras.ops.convert_to_numpy(x["padding_mask"])
-            ]
-            counts.append(
-                [
-                    int(np.sum(ids == self.tok(token)))
-                    for token in ("<|vision_start|>", "<|vision_end|>")
-                ]
-            )
-        # Like HF, the template's own markers stay around the video blocks.
-        self.assertEqual(counts[0], [counts[1][0] + 1, counts[1][1] + 1])
+        self.assertEqual(int(np.sum(ids == self.tok("<|vision_start|>"))), 1)
+        self.assertEqual(int(np.sum(ids == self.tok("<|vision_end|>"))), 1)
+
+        # Mixed wrapped and bare video markers in one prompt both expand cleanly
+        # without leaving duplicate outer wrapper tokens.
+        mixed = self.preprocessor.generate_preprocess(
+            {
+                "prompts": VIDEO_PROMPT + " " + BARE_VIDEO_PROMPT,
+                "videos": [self.video, self.video],
+            }
+        )
+        both_bare = self.preprocessor.generate_preprocess(
+            {
+                "prompts": BARE_VIDEO_PROMPT + " " + BARE_VIDEO_PROMPT,
+                "videos": [self.video, self.video],
+            }
+        )
+        for key in ("token_ids", "padding_mask", "position_ids"):
+            self.assertAllEqual(mixed[key], both_bare[key])
+        mixed_ids = keras.ops.convert_to_numpy(mixed["token_ids"])[
+            keras.ops.convert_to_numpy(mixed["padding_mask"])
+        ]
+        self.assertEqual(
+            int(np.sum(mixed_ids == self.tok("<|vision_start|>"))), 2
+        )
+        self.assertEqual(
+            int(np.sum(mixed_ids == self.tok("<|vision_end|>"))), 2
+        )
 
     def test_mixed_image_and_video_batch_is_padded(self):
         prompts = [IMAGE_PROMPT + " " + VIDEO_PROMPT, "air"]
@@ -870,7 +894,10 @@ class Qwen3VLCausalLMPreprocessorTest(TestCase):
         self.assert_matches_hf([IMAGE_PROMPT], [[self.image]], [None], [None])
 
     @pytest.mark.skipif(
-        torch is None, reason="Requires torch, torchvision and transformers."
+        torch is None
+        or transformers is None
+        or version.parse(transformers.__version__) < version.parse("5.25.0"),
+        reason="Requires torch, torchvision and transformers>=5.25.0.",
     )
     def test_matches_hf_wrapped_video_marker(self):
         # The chat template wraps the marker in vision start and end tokens.

@@ -103,8 +103,8 @@ class Qwen3ASRCausalLMTest(TestCase):
 
     def test_causal_lm_basics(self):
         # Grain (`_call_python` NumPy STFT) and `tf.data` (`_call_tf` STFT)
-        # differ by ~1.3e-6, which TF32 matmuls on GPU amplify to ~2.5e-5.
-        tol = 1e-4 if running_on_gpu() else 1e-6
+        # differ by ~1.3e-6, which TF32 matmuls on GPU amplify up to ~1.5e-4.
+        tol = 5e-4 if running_on_gpu() else 1e-6
         self.run_task_test(
             cls=Qwen3ASRCausalLM,
             init_kwargs=self.init_kwargs,
@@ -213,20 +213,14 @@ class Qwen3ASRCausalLMTest(TestCase):
             self.assertEqual(output, expected_output)
 
     def test_generate_compilation(self):
-        causal_lm = Qwen3ASRCausalLM(**self.init_kwargs)
-        inputs = {
-            "prompts": " airplane",
-            "audio": np.zeros((16000,), dtype="float32"),
-        }
-
-        causal_lm.generate(inputs)
-        first_fn = causal_lm.generate_function
-        causal_lm.generate(inputs)
-        second_fn = causal_lm.generate_function
-        self.assertEqual(first_fn, second_fn)
-
-        causal_lm.compile(sampler="greedy")
-        self.assertIsNone(causal_lm.generate_function)
+        self.run_generate_compilation_test(
+            cls=Qwen3ASRCausalLM,
+            init_kwargs=self.init_kwargs,
+            prompt={
+                "prompts": " airplane",
+                "audio": np.zeros((16000,), dtype="float32"),
+            },
+        )
 
     @pytest.mark.large
     def test_from_preset_round_trip(self):

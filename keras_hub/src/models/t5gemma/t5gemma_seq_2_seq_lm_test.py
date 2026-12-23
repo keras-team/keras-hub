@@ -76,7 +76,6 @@ class T5GemmaSeq2SeqLMTest(TestCase):
             ),
         )
 
-    @pytest.mark.requires_tf
     def test_generate(self):
         causal_lm = T5GemmaSeq2SeqLM(**self.init_kwargs)
         # String inputs.
@@ -87,7 +86,9 @@ class T5GemmaSeq2SeqLMTest(TestCase):
         output = causal_lm.generate(inputs)
         self.assertTrue("the quick" in output)
         # Int tensor input.
-        prompt_ids = self.preprocessor.generate_preprocess(inputs)
+        prompt_ids = self.preprocessor.generate_preprocess(
+            {k: [v] for k, v in inputs.items()}
+        )
         causal_lm.preprocessor = None
         outputs = causal_lm.generate(prompt_ids, stop_token_ids=None)
         # Assert prompt is in output in token id space.
@@ -100,7 +101,6 @@ class T5GemmaSeq2SeqLMTest(TestCase):
             prompt_ids["decoder_padding_mask"][:, :3],
         )
 
-    @pytest.mark.requires_tf
     def test_early_stopping(self):
         causal_lm = T5GemmaSeq2SeqLM(**self.init_kwargs)
         call_decoder_with_cache = causal_lm.call_decoder_with_cache
@@ -138,18 +138,12 @@ class T5GemmaSeq2SeqLMTest(TestCase):
             # We should immediately abort and output the prompt.
             self.assertEqual(inputs["decoder_text"], output)
 
-    @pytest.mark.requires_tf
     def test_generate_compilation(self):
-        causal_lm = T5GemmaSeq2SeqLM(**self.init_kwargs)
-        # Assert we do not recompile with successive calls.
-        causal_lm.generate("the quick brown fox")
-        first_fn = causal_lm.generate_function
-        causal_lm.generate("the quick brown fox")
-        second_fn = causal_lm.generate_function
-        self.assertEqual(first_fn, second_fn)
-        # Assert we do recompile after compile is called.
-        causal_lm.compile(sampler="greedy")
-        self.assertIsNone(causal_lm.generate_function)
+        self.run_generate_compilation_test(
+            cls=T5GemmaSeq2SeqLM,
+            init_kwargs=self.init_kwargs,
+            prompt="the quick brown fox",
+        )
 
     @pytest.mark.large
     def test_saved_model(self):

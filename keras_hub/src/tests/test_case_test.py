@@ -14,6 +14,13 @@ import pytest
 from keras import ops
 
 from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
+from keras_hub.src.models.gpt2.gpt2_backbone import GPT2Backbone
+from keras_hub.src.models.gpt2.gpt2_causal_lm import GPT2CausalLM
+from keras_hub.src.models.gpt2.gpt2_causal_lm_preprocessor import (
+    GPT2CausalLMPreprocessor,
+)
+from keras_hub.src.models.gpt2.gpt2_tokenizer import GPT2Tokenizer
+from keras_hub.src.samplers.sampler import Sampler
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tests.test_case import assert_grain_safe_types
 from keras_hub.src.tests.test_case import grain_ragged_batch
@@ -543,6 +550,100 @@ class GrainHarnessTest(TestCase):
             self.run_grain_preprocessing_test(
                 layer, input_data, [[1, 5, 6], [1, 7, 7]]
             )
+
+
+class EarlyStoppingHarnessTest(TestCase):
+    def setUp(self):
+        merges = ["Ġ a", "Ġ t", "Ġ i", "Ġ b", "a i", "p l", "n e"]
+        merges += ["Ġa t", "p o", "r t", "Ġt h", "ai r", "pl a", "po rt"]
+        merges += ["Ġai r", "Ġa i", "pla ne"]
+        vocab = []
+        for merge in merges:
+            a, b = merge.split(" ")
+            vocab.extend([a, b, a + b])
+        vocab += ["!", "<|endoftext|>"]
+        vocab = dict((token, i) for i, token in enumerate(sorted(set(vocab))))
+        preprocessor = GPT2CausalLMPreprocessor(
+            GPT2Tokenizer(vocabulary=vocab, merges=merges),
+            sequence_length=8,
+        )
+        backbone = GPT2Backbone(
+            vocabulary_size=preprocessor.tokenizer.vocabulary_size(),
+            num_layers=2,
+            num_heads=2,
+            hidden_dim=4,
+            intermediate_dim=8,
+            max_sequence_length=preprocessor.sequence_length,
+        )
+        self.init_kwargs = {"preprocessor": preprocessor, "backbone": backbone}
+        self.prompt = [" airplane at airport", " airplane"]
+
+    def test_early_stopping_checks_pass_when_generation_stops(self):
+        self.run_early_stopping_test(
+            GPT2CausalLM, self.init_kwargs, self.prompt
+        )
+        # A single string is wrapped into a batch of one.
+        self.run_early_stopping_test(
+            GPT2CausalLM, self.init_kwargs, self.prompt[1]
+        )
+
+    def test_early_stopping_checks_catch_generation_that_does_not_stop(self):
+        generate = GPT2CausalLM.generate
+
+        def generate_without_stopping(self, inputs, **kwargs):
+            kwargs["stop_token_ids"] = None
+            return generate(self, inputs, **kwargs)
+
+        with mock.patch.object(
+            GPT2CausalLM, "generate", generate_without_stopping
+        ):
+            with self.assertRaises(AssertionError):
+                self.run_early_stopping_test(
+                    GPT2CausalLM, self.init_kwargs, self.prompt
+                )
+
+    def test_early_stopping_checks_catch_sampler_that_does_not_stop(self):
+        # The padding mask is still rebuilt from the stop tokens, so only the
+        # tail check can catch this.
+        sampler_call = Sampler.__call__
+
+        def call_without_stopping(self, *args, **kwargs):
+            kwargs["stop_token_ids"] = None
+            return sampler_call(self, *args, **kwargs)
+
+        with mock.patch.object(Sampler, "__call__", call_without_stopping):
+            with self.assertRaises(AssertionError):
+                self.run_early_stopping_test(
+                    GPT2CausalLM, self.init_kwargs, self.prompt
+                )
+
+    def test_early_stopping_checks_catch_unmasked_output(self):
+        generate = GPT2CausalLM.generate
+
+        def generate_with_full_mask(self, inputs, **kwargs):
+            outputs = generate(self, inputs, **kwargs)
+            outputs["padding_mask"] = ops.ones_like(
+                outputs["padding_mask"], dtype="bool"
+            )
+            return outputs
+
+        with mock.patch.object(
+            GPT2CausalLM, "generate", generate_with_full_mask
+        ):
+            with self.assertRaises(AssertionError):
+                self.run_early_stopping_test(
+                    GPT2CausalLM, self.init_kwargs, self.prompt
+                )
+
+    def test_early_stopping_checks_catch_unchanged_prompt(self):
+        def return_prompt(self, inputs, **kwargs):
+            return inputs
+
+        with mock.patch.object(GPT2CausalLM, "generate", return_prompt):
+            with self.assertRaises(AssertionError):
+                self.run_early_stopping_test(
+                    GPT2CausalLM, self.init_kwargs, self.prompt
+                )
 
 
 class TestCaseTest(TestCase):

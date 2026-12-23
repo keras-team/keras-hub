@@ -180,6 +180,41 @@ class MuseGlimmerVisionEncoderTest(TestCase):
 
         self.assertAllClose(output, expected, atol=1e-6, rtol=1e-6)
 
+    def test_position_embedding_interpolation_reads_transposed_grid(self):
+        patch_dim = 3
+        patch_embedder = MuseGlimmerVisionPatchEmbedder(
+            hidden_size=1,
+            pos_emb_height=2,
+            pos_emb_width=2,
+        )
+        patch_embedder.build((None, patch_dim))
+        patch_embedder.patch_embedding.kernel.assign(
+            np.zeros((patch_dim, 1), dtype="float32")
+        )
+        patch_embedder.position_embedding_table.embeddings.assign(
+            np.arange(4, dtype="float32")[:, np.newaxis]
+        )
+
+        pixel_values = np.ones((8, patch_dim), dtype="float32")
+        grid_thw = np.array([[1, 2, 4]], dtype="int32")
+        output = ops.convert_to_numpy(patch_embedder(pixel_values, grid_thw))[
+            :, 0
+        ]
+
+        expected = np.array(
+            [0.0, 0.75, 0.5, 1.5, 1.5, 2.5, 1.5, 2.25],
+            dtype="float32",
+        )
+        self.assertAllClose(output, expected, atol=1e-6, rtol=1e-6)
+
+        # offsets are per-frame: the second frame must repeat the values.
+        pixel_values = np.ones((16, patch_dim), dtype="float32")
+        grid_thw = np.array([[2, 2, 4]], dtype="int32")
+        output = ops.convert_to_numpy(patch_embedder(pixel_values, grid_thw))[
+            :, 0
+        ]
+        self.assertAllClose(output, np.tile(expected, 2), atol=1e-6, rtol=1e-6)
+
     def test_rotary_positions_use_one_based_coordinates(self):
         cos, sin = self.encoder._rot_pos_emb(
             _per_patch_coordinates(

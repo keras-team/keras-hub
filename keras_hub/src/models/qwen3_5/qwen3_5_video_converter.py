@@ -117,12 +117,12 @@ class Qwen3_5VideoConverter(VideoConverter):
 
         # Step 2: Check T * H * W against pixel budget; scale H, W only.
         total_thw = tf.cast(t_bar * h_bar * w_bar, "float32")
-        orig_thw = tf.cast(frame_count * orig_h * orig_w, "float32")
+        padded_thw = tf.cast(t_bar * orig_h * orig_w, "float32")
         min_pix = tf.cast(self.min_pixels, "float32")
         max_pix = tf.cast(self.max_pixels, "float32")
 
         def _scale_down():
-            beta = tf.sqrt(orig_thw / max_pix)
+            beta = tf.sqrt(padded_thw / max_pix)
             new_h = tf.maximum(
                 stride_int,
                 tf.cast(
@@ -142,7 +142,7 @@ class Qwen3_5VideoConverter(VideoConverter):
             return new_h, new_w
 
         def _scale_up():
-            beta = tf.sqrt(min_pix / orig_thw)
+            beta = tf.sqrt(min_pix / padded_thw)
             new_h = tf.cast(
                 tf.math.ceil(tf.cast(orig_h, "float32") * beta / stride)
                 * stride,
@@ -259,7 +259,7 @@ class Qwen3_5VideoConverter(VideoConverter):
 
         # Step 2: Check T * H * W against pixel budget; scale H, W only.
         if t_bar * h_bar * w_bar > self.max_pixels:
-            beta = math.sqrt((frame_count * orig_h * orig_w) / self.max_pixels)
+            beta = math.sqrt((t_bar * orig_h * orig_w) / self.max_pixels)
             h_bar = max(
                 stride,
                 math.floor(orig_h / beta / stride) * stride,
@@ -269,7 +269,7 @@ class Qwen3_5VideoConverter(VideoConverter):
                 math.floor(orig_w / beta / stride) * stride,
             )
         elif t_bar * h_bar * w_bar < self.min_pixels:
-            beta = math.sqrt(self.min_pixels / (frame_count * orig_h * orig_w))
+            beta = math.sqrt(self.min_pixels / (t_bar * orig_h * orig_w))
             h_bar = math.ceil(orig_h * beta / stride) * stride
             w_bar = math.ceil(orig_w * beta / stride) * stride
 

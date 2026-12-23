@@ -213,13 +213,15 @@ class MockGemmaTokenizersTest(TestCase):
                     py_scalar = tokenizer._tokenize_python(scalar_input)
                     if dtype != "string":
                         self.assertEqual(str(py_scalar.dtype), dtype)
-                        # JAX truncates int64 to int32 in `convert_to_tensor`
-                        # without x64, so compare against the same conversion.
+                        # Match `convert_preprocessing_outputs`, which passes
+                        # `dtype` explicitly (JAX without x64 still truncates
+                        # int64 to int32 on both sides, while Keras 3.16 Torch
+                        # preserves explicit int64 under x64_mode="off").
                         tf_scalar = ops.convert_to_numpy(tf_scalar)
                         self.assertEqual(
                             tf_scalar.dtype,
                             ops.convert_to_numpy(
-                                ops.convert_to_tensor(py_scalar)
+                                ops.convert_to_tensor(py_scalar, dtype=dtype)
                             ).dtype,
                         )
                         tf_scalar = tf_scalar.tolist()

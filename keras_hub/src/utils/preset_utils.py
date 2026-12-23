@@ -4,6 +4,7 @@ import glob
 import inspect
 import json
 import os
+import posixpath
 import re
 
 import keras
@@ -73,6 +74,8 @@ HF_CONFIG_FILE = "config.json"
 HF_TOKENIZER_CONFIG_FILE = "tokenizer_config.json"
 SAFETENSOR_CONFIG_FILE = "model.safetensors.index.json"
 SAFETENSOR_FILE = "model.safetensors"
+# Diffusers pipeline repos have this instead of a root `config.json`.
+DIFFUSERS_MODEL_INDEX_FILE = "model_index.json"
 
 # Global state for preset registry.
 BUILTIN_PRESETS = {}
@@ -280,7 +283,7 @@ def tf_copy_gfile_to_cache(preset, path):
     if not os.access(base_dir, os.W_OK):
         base_dir = os.path.join("/tmp", ".keras")
 
-    url = os.path.join(preset, path)
+    url = posixpath.join(preset, path)
     model_dir = preset.replace("://", "_").replace("-", "_").replace("/", "_")
     target_dir = os.path.abspath(os.path.join(base_dir, "models", model_dir))
     local_path = os.path.abspath(os.path.join(target_dir, path))
@@ -566,6 +569,14 @@ def set_dtype_in_config(config, dtype=None):
 
 def get_preset_loader(preset):
     if not check_file_exists(preset, CONFIG_FILE):
+        if check_file_exists(preset, DIFFUSERS_MODEL_INDEX_FILE):
+            # Avoid circular import.
+            from keras_hub.src.utils.diffusers.preset_loader import (
+                DiffusersPresetLoader,
+            )
+
+            config = load_json(preset, DIFFUSERS_MODEL_INDEX_FILE)
+            return DiffusersPresetLoader(preset, config)
         raise ValueError(
             f"Preset {preset} has no {CONFIG_FILE}. Make sure the URI or "
             "directory you are trying to load is a valid KerasHub preset and "

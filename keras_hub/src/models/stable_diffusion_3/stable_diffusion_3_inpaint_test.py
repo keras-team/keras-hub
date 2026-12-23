@@ -126,14 +126,14 @@ class StableDiffusion3InpaintTest(TestCase):
         # String input.
         prompt = ["airplane"]
         negative_prompt = [""]
-        output = inpaint.generate(
-            {
-                "images": image,
-                "masks": mask,
-                "prompts": prompt,
-                "negative_prompts": negative_prompt,
-            },
-            seed=seed,
+        inputs = {
+            "images": image,
+            "masks": mask,
+            "prompts": prompt,
+            "negative_prompts": negative_prompt,
+        }
+        output = self.assert_generate_does_not_mutate_inputs(
+            inpaint, inputs, seed=seed
         )
         # Int tensor input.
         prompt_ids = self.preprocessor.generate_preprocess(prompt)
