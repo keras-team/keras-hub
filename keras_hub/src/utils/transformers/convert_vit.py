@@ -22,6 +22,7 @@ def convert_backbone_config(transformers_config):
             "attention_probs_dropout_prob"
         ],
         "use_mha_bias": transformers_config["qkv_bias"],
+        "layer_norm_epsilon": transformers_config["layer_norm_eps"],
     }
 
 
