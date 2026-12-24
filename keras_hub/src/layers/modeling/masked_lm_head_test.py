@@ -1,3 +1,5 @@
+import copy
+
 import keras
 from keras import random
 
@@ -9,6 +11,14 @@ from keras_hub.src.tests.test_case import TestCase
 
 
 class MaskedLMHeadTest(TestCase):
+    def test_from_config_does_not_modify_config(self):
+        embedding = ReversibleEmbedding(100, 16)
+        embedding.build((None, None))
+        config = MaskedLMHead(token_embedding=embedding).get_config()
+        original = copy.deepcopy(config)
+        MaskedLMHead.from_config(config)
+        self.assertEqual(config, original)
+
     def test_dynamic_mask_positions(self):
         inputs = keras.Input(shape=(None, 16))
         mask_positions = keras.Input(shape=(None,), dtype="int32")

@@ -131,6 +131,7 @@ class Preprocessor(PreprocessingLayer):
 
     @classmethod
     def from_config(cls, config):
+        config = config.copy()
         if "tokenizer" in config and isinstance(config["tokenizer"], dict):
             config["tokenizer"] = keras.layers.deserialize(config["tokenizer"])
         if "audio_converter" in config and isinstance(
