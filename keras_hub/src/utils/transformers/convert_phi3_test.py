@@ -82,11 +82,13 @@ class TestPhi3Converter(TestCase):
             "original_max_position_embeddings": 4096,
             "rope_theta": 10000.0,
             "rope_scaling": None,
+            "sliding_window": 2047,
         }
         keras_config = convert_phi3.convert_backbone_config(transformers_config)
         self.assertEqual(keras_config["rope_max_wavelength"], 10000.0)
         self.assertEqual(keras_config["max_sequence_length"], 4096)
         self.assertEqual(keras_config["pretraining_sequence_length"], 4096)
+        self.assertEqual(keras_config["sliding_window"], 2047)
         self.assertNotIn("rope_scaling_type", keras_config)
         self.assertEqual(keras_config["num_query_heads"], 4)
         self.assertEqual(keras_config["num_key_value_heads"], 2)
@@ -100,9 +102,11 @@ class TestPhi3Converter(TestCase):
                     "short_factor": [1.05, 1.05],
                     "long_factor": [1.0299, 1.0499],
                 },
+                "sliding_window": 262144,
             }
         )
         keras_config = convert_phi3.convert_backbone_config(transformers_config)
+        self.assertEqual(keras_config["sliding_window"], 262144)
         self.assertEqual(keras_config["rope_scaling_type"], "su")
         self.assertEqual(
             keras_config["rope_scaling_short_factor"], [1.05, 1.05]

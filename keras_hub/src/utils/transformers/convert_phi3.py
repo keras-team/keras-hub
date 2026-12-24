@@ -28,6 +28,7 @@ def convert_backbone_config(transformers_config):
             "original_max_position_embeddings", max_sequence_length
         ),
         "rope_max_wavelength": rope_theta,
+        "sliding_window": transformers_config.get("sliding_window"),
     }
 
     rope_scaling = _get_rope_scaling(transformers_config)
