@@ -103,11 +103,7 @@ class Qwen3VLAttention(keras.layers.Layer):
             name="query",
         )
         self._query_dense.build(inputs_shape)
-        self._query_norm = Qwen3VLLayerNorm(
-            epsilon=self.layer_norm_epsilon,
-            dtype=self.dtype_policy,
-            name="query_norm",
-        )
+        self._query_norm = self._make_qk_norm("query_norm")
         self._query_norm.build((None, None, None, self.head_dim))
         self._key_dense = keras.layers.EinsumDense(
             equation="bkm,mvh->bkvh",
@@ -117,11 +113,7 @@ class Qwen3VLAttention(keras.layers.Layer):
             name="key",
         )
         self._key_dense.build(inputs_shape)
-        self._key_norm = Qwen3VLLayerNorm(
-            epsilon=self.layer_norm_epsilon,
-            dtype=self.dtype_policy,
-            name="key_norm",
-        )
+        self._key_norm = self._make_qk_norm("key_norm")
         self._key_norm.build((None, None, None, self.head_dim))
         self._value_dense = keras.layers.EinsumDense(
             equation="bkm,mvh->bkvh",
@@ -147,16 +139,28 @@ class Qwen3VLAttention(keras.layers.Layer):
         self._output_dense.build(
             (None, None, self.num_query_heads, self.head_dim)
         )
-        self._rotary_embedding = MultimodalRotaryEmbedding(
+        self._rotary_embedding = self._make_rotary_embedding()
+        self._rotary_embedding.build(
+            (None, None, self.num_query_heads, self.head_dim)
+        )
+        self.built = True
+
+    def _make_qk_norm(self, name):
+        """Create a query or key normalization layer."""
+        return Qwen3VLLayerNorm(
+            epsilon=self.layer_norm_epsilon,
+            dtype=self.dtype_policy,
+            name=name,
+        )
+
+    def _make_rotary_embedding(self):
+        """Create the rotary embedding layer."""
+        return MultimodalRotaryEmbedding(
             mrope_section=self.mrope_section,
             max_wavelength=self.rope_max_wavelength,
             dtype=self.dtype_policy,
             name="rotary_embedding",
         )
-        self._rotary_embedding.build(
-            (None, None, self.num_query_heads, self.head_dim)
-        )
-        self.built = True
 
     def call(
         self,

@@ -17,6 +17,13 @@ from keras_hub.src.models.qwen3_vl.qwen3_vl_layers import (
 from keras_hub.src.models.qwen3_vl.qwen3_vl_layers import Qwen3VLLayerNorm
 
 
+def split_vision_outputs(outputs):
+    """Split encoder outputs into image embeddings and DeepStack features."""
+    if isinstance(outputs, (list, tuple)):
+        return outputs[0], list(outputs[1:])
+    return outputs, []
+
+
 @keras_hub_export("keras_hub.models.Qwen3VLBackbone")
 class Qwen3VLBackbone(Backbone):
     """The Qwen3-VL Transformer core architecture with hyperparameters.
@@ -130,7 +137,7 @@ class Qwen3VLBackbone(Backbone):
             name="token_embedding",
         )
         # Builds the rotary tables once per call, shared by every layer.
-        self.rotary_embedding = MultimodalRotaryEmbedding(
+        self.rotary_embedding = self._make_rotary_embedding(
             mrope_section=mrope_section,
             max_wavelength=rope_max_wavelength,
             dtype=dtype,
@@ -138,7 +145,7 @@ class Qwen3VLBackbone(Backbone):
         )
         self.transformer_layers = []
         for i in range(num_layers):
-            layer = Qwen3VLTransformerDecoder(
+            layer = self._make_decoder_layer(
                 intermediate_dim=intermediate_dim,
                 head_dim=head_dim,
                 num_query_heads=num_query_heads,
@@ -161,16 +168,12 @@ class Qwen3VLBackbone(Backbone):
 
         self.vision_encoder = vision_encoder
         text_only_model = vision_encoder is None
+        self.deepstack_inject = None
         if not text_only_model:
             self.interleave_embeddings = Qwen3VLInterleaveEmbeddings(
                 hidden_dim=hidden_dim,
                 dtype=dtype,
                 name="interleave_embeddings",
-            )
-            self.deepstack_inject = Qwen3VLDeepStackInject(
-                hidden_dim=hidden_dim,
-                dtype=dtype,
-                name="deepstack_inject",
             )
 
         # === Functional Model ===
@@ -215,12 +218,20 @@ class Qwen3VLBackbone(Backbone):
                     "vision_indices": vision_indices_input,
                 }
             )
-            image_embeddings, *deepstack_features = self.vision_encoder(
-                {
-                    "pixel_values": pixel_values_input,
-                    "image_grid_thw": image_grid_thw_input,
-                }
+            image_embeddings, deepstack_features = split_vision_outputs(
+                self.vision_encoder(
+                    {
+                        "pixel_values": pixel_values_input,
+                        "image_grid_thw": image_grid_thw_input,
+                    }
+                )
             )
+            if deepstack_features:
+                self.deepstack_inject = Qwen3VLDeepStackInject(
+                    hidden_dim=hidden_dim,
+                    dtype=dtype,
+                    name="deepstack_inject",
+                )
             x = self.interleave_embeddings(
                 image_embeddings=image_embeddings,
                 text_embeddings=x,
@@ -267,8 +278,21 @@ class Qwen3VLBackbone(Backbone):
         self.mrope_section = mrope_section
         self.text_only_model = text_only_model
 
+    def _make_rotary_embedding(self, **kwargs):
+        """Create the rotary embedding layer."""
+        return MultimodalRotaryEmbedding(**kwargs)
+
+    def _make_decoder_layer(self, **kwargs):
+        """Create one transformer decoder layer."""
+        return Qwen3VLTransformerDecoder(**kwargs)
+
     def __call__(self, inputs, *args, **kwargs):
         return super().__call__(self._fill_inputs(inputs), *args, **kwargs)
+
+    def compute_output_spec(self, inputs, *args, **kwargs):
+        return super().compute_output_spec(
+            self._fill_inputs(inputs), *args, **kwargs
+        )
 
     def call(self, inputs, *args, **kwargs):
         # The JAX trainer runs `predict`, `fit` and `evaluate` through

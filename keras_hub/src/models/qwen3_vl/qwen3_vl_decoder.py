@@ -87,6 +87,14 @@ class Qwen3VLTransformerDecoder(Qwen3TransformerDecoder):
             name=name,
         )
 
+    def _apply_attention_output_norm(self, x):
+        """Transform the attention output before the residual addition."""
+        return x
+
+    def _apply_feedforward_output_norm(self, x):
+        """Transform the feed-forward output before the residual addition."""
+        return x
+
     def call(
         self,
         decoder_sequence,
@@ -137,7 +145,7 @@ class Qwen3VLTransformerDecoder(Qwen3TransformerDecoder):
         )
         if cache is not None:
             x, cache = x
-        x = x + residual
+        x = self._apply_attention_output_norm(x) + residual
 
         residual = x
         x = self._feedforward_layernorm(x)
@@ -146,7 +154,7 @@ class Qwen3VLTransformerDecoder(Qwen3TransformerDecoder):
         gate = ops.cast(self.activation(gate), self.compute_dtype)
         x = self._feedforward_intermediate_dense(x)
         x = self._feedforward_output_dense(ops.multiply(x, gate))
-        x = x + residual
+        x = self._apply_feedforward_output_norm(x) + residual
 
         if cache is not None:
             return x, cache

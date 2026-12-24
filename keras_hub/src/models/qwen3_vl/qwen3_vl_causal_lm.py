@@ -5,6 +5,7 @@ from keras import ops
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.causal_lm import CausalLM
 from keras_hub.src.models.qwen3_vl.qwen3_vl_backbone import Qwen3VLBackbone
+from keras_hub.src.models.qwen3_vl.qwen3_vl_backbone import split_vision_outputs
 from keras_hub.src.models.qwen3_vl.qwen3_vl_causal_lm_preprocessor import (
     Qwen3VLCausalLMPreprocessor,
 )
@@ -175,11 +176,13 @@ class Qwen3VLCausalLM(CausalLM):
             backbone.vision_encoder is not None
             and inputs["pixel_values"].shape[1] != 0
         ):
-            image_embeddings, *deepstack_features = backbone.vision_encoder(
-                {
-                    "pixel_values": inputs["pixel_values"],
-                    "image_grid_thw": inputs["image_grid_thw"],
-                }
+            image_embeddings, deepstack_features = split_vision_outputs(
+                backbone.vision_encoder(
+                    {
+                        "pixel_values": inputs["pixel_values"],
+                        "image_grid_thw": inputs["image_grid_thw"],
+                    }
+                )
             )
             x = backbone.interleave_embeddings(
                 image_embeddings=image_embeddings,
@@ -420,11 +423,13 @@ class Qwen3VLCausalLM(CausalLM):
             and pixel_values is not None
             and pixel_values.shape[1] != 0
         ):
-            img_embeddings, *deepstack_features = self.backbone.vision_encoder(
-                {
-                    "pixel_values": pixel_values,
-                    "image_grid_thw": inputs["image_grid_thw"],
-                }
+            img_embeddings, deepstack_features = split_vision_outputs(
+                self.backbone.vision_encoder(
+                    {
+                        "pixel_values": pixel_values,
+                        "image_grid_thw": inputs["image_grid_thw"],
+                    }
+                )
             )
 
         prompt_embeddings, prompt_updates = self._embed_prompt(

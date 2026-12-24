@@ -22,6 +22,7 @@ from keras_hub.src.utils.transformers import convert_gemma3
 from keras_hub.src.utils.transformers import convert_gemma3n
 from keras_hub.src.utils.transformers import convert_gemma4
 from keras_hub.src.utils.transformers import convert_gemma4_assistant
+from keras_hub.src.utils.transformers import convert_glm_ocr
 from keras_hub.src.utils.transformers import convert_gpt2
 from keras_hub.src.utils.transformers import convert_gpt_neo_x
 from keras_hub.src.utils.transformers import convert_gpt_oss
@@ -101,6 +102,8 @@ class TransformersPresetLoader(PresetLoader):
             self.converter = convert_embedding_gemma2
         elif model_type == "gemma4_assistant":
             self.converter = convert_gemma4_assistant
+        elif model_type == "glm_ocr":
+            self.converter = convert_glm_ocr
         elif model_type == "gpt2":
             self.converter = convert_gpt2
         elif model_type == "gpt_oss":
