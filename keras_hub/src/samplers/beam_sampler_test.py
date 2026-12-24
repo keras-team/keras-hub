@@ -96,3 +96,38 @@ class BeamSamplerTest(TestCase):
             stop_token_ids=[self.char_lookup["t"]],
         )
         self.assertEqual(self.join_as_string(output), ["sequentzzzzz"])
+
+    def test_masked_tokens_keep_beams_distinct(self):
+        # A bigram model over "abc". Position 2 is fixed by `mask`, as for the
+        # rest of a longer prompt in a ragged batch.
+        transitions = ops.log(
+            ops.array(
+                [
+                    [0.0, 0.6, 0.4],  # After "a".
+                    [0.9, 0.0, 0.1],  # After "b".
+                    [0.05, 0.05, 0.9],  # After "c".
+                ]
+            )
+        )
+
+        def next(prompt, cache, index):
+            batch_size = ops.shape(prompt)[0]
+            hidden_states = ops.ones([batch_size, 5])
+            previous = ops.take(prompt, index - 1, axis=1)
+            logits = ops.take(transitions, previous, axis=0)
+            return logits, hidden_states, cache
+
+        prompt = ops.array([[0, 0, 2]])  # "a?c"
+        mask = ops.array([[True, False, True]])
+        sampler = BeamSampler(num_beams=2, return_all_beams=True)
+        sorted_prompts, sorted_log_probs = sampler(
+            next=next,
+            prompt=prompt,
+            mask=mask,
+            index=1,
+        )
+        # "acc" has likelihood 0.4 * 0.9 and "abc" has 0.6 * 0.1.
+        self.assertEqual(self.join_as_string(sorted_prompts[0]), ["acc", "abc"])
+        self.assertAllClose(
+            sorted_log_probs, [[ops.log(0.36), ops.log(0.06)]], atol=1e-5
+        )
