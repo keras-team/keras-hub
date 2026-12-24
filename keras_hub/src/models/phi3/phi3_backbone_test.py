@@ -14,6 +14,7 @@ class Phi3Test(TestCase):
             "num_key_value_heads": 2,
             "hidden_dim": 8,
             "intermediate_dim": 8,
+            "sliding_window": 3,
         }
         self.su_rotary_init_kwargs = {
             "vocabulary_size": 10,
@@ -56,6 +57,40 @@ class Phi3Test(TestCase):
             input_data=self.input_data,
             expected_output_shape=(2, 5, 8),
         )
+
+    def test_sliding_window_mask(self):
+        backbone = Phi3Backbone(**self.init_kwargs)
+        decoder = backbone.transformer_layers[0]
+        mask = decoder._compute_self_attention_mask(
+            decoder_sequence=ops.ones((1, 5, 8)),
+            decoder_padding_mask=None,
+            decoder_attention_mask=None,
+            attention_cache=None,
+            attention_cache_update_index=None,
+        )
+        expected_mask = ops.array(
+            [
+                [
+                    [1, 0, 0, 0, 0],
+                    [1, 1, 0, 0, 0],
+                    [1, 1, 1, 0, 0],
+                    [0, 1, 1, 1, 0],
+                    [0, 0, 1, 1, 1],
+                ]
+            ],
+            dtype="int32",
+        )
+        self.assertAllEqual(mask, expected_mask)
+
+        cached_mask = decoder._compute_self_attention_mask(
+            decoder_sequence=ops.ones((1, 1, 8)),
+            decoder_padding_mask=None,
+            decoder_attention_mask=None,
+            attention_cache=ops.zeros((1, 2, 6, 2, 2)),
+            attention_cache_update_index=4,
+        )
+        expected_cached_mask = ops.array([[[0, 0, 1, 1, 1, 0]]], dtype="int32")
+        self.assertAllEqual(cached_mask, expected_cached_mask)
 
     @pytest.mark.large
     def test_saved_model_with_su_rotary(self):
