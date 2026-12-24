@@ -1,13 +1,16 @@
+from unittest import mock
+
 import numpy as np
 import pytest
 
 from keras_hub.src.models.clip.clip_image_converter import CLIPImageConverter
 from keras_hub.src.models.clip.clip_preprocessor import CLIPPreprocessor
 from keras_hub.src.models.clip.clip_tokenizer import CLIPTokenizer
+from keras_hub.src.tests import image_text_preprocessor_test_utils
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.utils.tensor_utils import tf
 
 
-@pytest.mark.requires_tf
 class CLIPPreprocessorTest(TestCase):
     def setUp(self):
         merges = ["a i", "p l", "n e</w>", "p o", "r t</w>", "ai r", "pl a"]
@@ -88,6 +91,79 @@ class CLIPPreprocessorTest(TestCase):
         x = preprocessor(input_data, sequence_length=5)
         self.assertAllEqual(x["token_ids"], [1, 4, 14, 4, 0])
 
+    def test_prompt_normalization(self):
+        preprocessor = CLIPPreprocessor(**self.init_kwargs, to_lower=True)
+        real = preprocessor(
+            {
+                "prompts": [" AIRPLANE AIRPORT"],
+                "images": self.input_data["images"],
+            }
+        )
+        self.assertAllEqual(real["token_ids"], [[1, 4, 14, 4, 16, 0, 0, 0]])
+        self.assertAllEqual(real["padding_mask"], [[1, 1, 1, 1, 1, 1, 0, 0]])
+
+        seen, _ = image_text_preprocessor_test_utils.capture_tokenizer_prompts(
+            preprocessor,
+            [{"prompts": np.array(["AIRPLANE", "CAFÉ"]), "images": None}],
+        )
+        self.assertEqual(seen, [["airplane", "cafÉ"]])
+
+        no_lower = CLIPPreprocessor(**self.init_kwargs, to_lower=False)
+        seen, (_, y_out, sw_out) = (
+            image_text_preprocessor_test_utils.capture_tokenizer_prompts(
+                no_lower,
+                [{"prompts": ["AIRPLANE"], "images": None}],
+                y=[1],
+                sample_weight=[2.0],
+            )
+        )
+        self.assertEqual(seen, [["AIRPLANE"]])
+        self.assertAllEqual(y_out, [1])
+        self.assertAllEqual(sw_out, [2.0])
+        ids = [[1, 4, 14, 0, 0, 0, 0, 0], [1, 4, 16, 0, 0, 0, 0, 0]]
+        self.assertAllEqual(
+            no_lower({"prompts": b" airplane", "images": None})["token_ids"],
+            ids[0],
+        )
+        self.assertAllEqual(
+            no_lower({"prompts": [" airplane", b" airport"], "images": None})[
+                "token_ids"
+            ],
+            ids,
+        )
+        image_text_preprocessor_test_utils.assert_prompt_and_numeric_inputs(
+            self,
+            CLIPPreprocessor,
+            self.init_kwargs,
+            [" AIRPLANE", " AIRPORT"],
+            disabled=no_lower,
+        )
+
+    def test_invalid_prompts(self):
+        for lower in (True, False):
+            layer = CLIPPreprocessor(**self.init_kwargs, to_lower=lower)
+            with self.assertRaises(ValueError):
+                layer({"prompts": [[" airplane", " airport"]], "images": None})
+            image_text_preprocessor_test_utils.assert_invalid_bytes(self, layer)
+        image_text_preprocessor_test_utils.assert_none_images_converter_call(
+            self, CLIPPreprocessor, self.init_kwargs, " airplane"
+        )
+
+    @pytest.mark.requires_tf
+    def test_tf_workflow_routing(self):
+        pair_tensor = tf.constant([[" airplane", " airport"]])
+        for lower in (True, False):
+            layer = CLIPPreprocessor(**self.init_kwargs, to_lower=lower)
+            with self.assertRaises(ValueError):
+                layer({"prompts": pair_tensor, "images": None})
+        image_text_preprocessor_test_utils.assert_tf_inputs_and_routing(
+            self,
+            CLIPPreprocessor,
+            self.init_kwargs,
+            [" airplane", " airport"],
+            disable_norm_kwargs={"to_lower": False},
+        )
+
     @pytest.mark.kaggle_key_required
     @pytest.mark.extra_large
     def test_all_presets(self):
@@ -100,7 +176,24 @@ class CLIPPreprocessorTest(TestCase):
             )
 
 
+@pytest.mark.requires_tf
 class CLIPPreprocessorDisallowPythonWorkflowTest(CLIPPreprocessorTest):
+    def test_tokenizer_routing(self):
+        layer = CLIPPreprocessor(**self.init_kwargs)
+        with mock.patch.object(
+            self.tokenizer, "_tokenize_tf", wraps=self.tokenizer._tokenize_tf
+        ) as tokenize_tf:
+            self.assertAllEqual(
+                layer(
+                    {
+                        "prompts": [np.array("AIRPLANE"), "AIRPORT"],
+                        "images": None,
+                    }
+                )["token_ids"],
+                [[1, 4, 14, 0, 0, 0, 0, 0], [1, 4, 16, 0, 0, 0, 0, 0]],
+            )
+            tokenize_tf.assert_called_once()
+
     def setUp(self):
         merges = ["a i", "p l", "n e</w>", "p o", "r t</w>", "ai r", "pl a"]
         merges += ["po rt</w>", "pla ne</w>"]

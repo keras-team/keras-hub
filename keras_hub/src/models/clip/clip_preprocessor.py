@@ -1,18 +1,14 @@
-import keras
-
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
 from keras_hub.src.models.causal_lm_preprocessor import CausalLMPreprocessor
 from keras_hub.src.models.clip.clip_backbone import CLIPBackbone
 from keras_hub.src.models.clip.clip_image_converter import CLIPImageConverter
 from keras_hub.src.models.clip.clip_tokenizer import CLIPTokenizer
-from keras_hub.src.utils.tensor_utils import assert_tf_installed
+from keras_hub.src.utils.image_text_preprocessor_utils import (
+    call_image_text_python,
+)
+from keras_hub.src.utils.image_text_preprocessor_utils import call_image_text_tf
 from keras_hub.src.utils.tensor_utils import preprocessing_function
-
-try:
-    import tensorflow as tf
-except ImportError:
-    tf = None
 
 
 @keras_hub_export("keras_hub.models.CLIPPreprocessor")
@@ -36,9 +32,10 @@ class CLIPPreprocessor(CausalLMPreprocessor):
         to_lower: bool. Whether to lower the inputs.
 
     Call arguments:
-        x: A dict with `"prompts"` and `"images"` keys, where `"prompts"` is
-            `tf.Tensor` or list of python strings and `"images"` are the image
-            tensors.
+        x: A dict with `"prompts"` and `"images"` keys. `"prompts"` accepts
+            `str`, valid UTF-8 `bytes`, or a `list`, `tuple`, 0-D, or 1-D array
+            or tensor of those; 2-D batches raise `ValueError`. `"images"` are
+            image tensors or `None`.
         y: Label data. Should always be `None` since SigLIP doesn't need the
             label to calculate the loss.
         sample_weight: Label weights.
@@ -106,34 +103,16 @@ class CLIPPreprocessor(CausalLMPreprocessor):
         )
         self.built = True
 
-    @preprocessing_function
-    def call(
-        self,
-        x,
-        y=None,
-        sample_weight=None,
-        sequence_length=None,
-    ):
-        sequence_length = sequence_length or self.sequence_length
-        images, prompts = x["images"], x["prompts"]
-        if self.to_lower:
-            assert_tf_installed("CLIPPreprocessor with to_lower=True")
-            prompts = tf.strings.lower(prompts)
-        prompts = self.tokenizer(prompts)
-        if images is not None and self.image_converter:
-            images = self.image_converter(images)
-        token_ids, padding_mask = self.packer(
-            prompts,
-            sequence_length=sequence_length,
-            add_start_value=self.add_start_token,
-            add_end_value=self.add_end_token,
+    def _call_python(self, x, y=None, sample_weight=None, sequence_length=None):
+        return call_image_text_python(
+            self, x, y, sample_weight, sequence_length, normalize=self.to_lower
         )
-        x = {
-            "token_ids": token_ids,
-            "padding_mask": padding_mask,
-            "images": images,
-        }
-        return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
+
+    @preprocessing_function
+    def _call_tf(self, x, y=None, sample_weight=None, sequence_length=None):
+        return call_image_text_tf(
+            self, x, y, sample_weight, sequence_length, normalize=self.to_lower
+        )
 
     def get_config(self):
         config = super().get_config()

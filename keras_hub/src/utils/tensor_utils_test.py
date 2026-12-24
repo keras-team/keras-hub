@@ -10,6 +10,7 @@ from keras import tree
 
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.tensor_utils import any_equal
+from keras_hub.src.utils.tensor_utils import ascii_lower_python_strings
 from keras_hub.src.utils.tensor_utils import canonicalize_python_string_inputs
 from keras_hub.src.utils.tensor_utils import canonicalize_python_token_inputs
 from keras_hub.src.utils.tensor_utils import casefold_utf8
@@ -597,6 +598,61 @@ class CanonicalizePythonInputsTest(TestCase):
         restored = restore_outer_shape(np.arange(8).reshape(4, 2), (2, 2))
         self.assertEqual(restored.shape, (2, 2, 2))
         self.assertAllEqual(restored, np.arange(8).reshape(2, 2, 2))
+
+    def test_ascii_lower_python_strings(self):
+        for raw, expected in (
+            ("CAFÉ", "cafÉ"),
+            ("İSTANBUL", "İstanbul"),
+            ("ẞ", "ẞ"),
+            ("ABC\x00DEF", "abc\x00def"),
+            (b"HELLO", "hello"),
+            (np.array("HI"), "hi"),
+            (np.array(b"B"), "b"),
+        ):
+            self.assertEqual(ascii_lower_python_strings(raw), expected)
+        lowered_np = ascii_lower_python_strings(np.str_("HELLO"))
+        self.assertIs(type(lowered_np), str)
+        self.assertEqual(lowered_np, "hello")
+        for batch in ([np.array("A"), b"B"], np.array(["A", "B"])):
+            self.assertEqual(ascii_lower_python_strings(batch), ["a", "b"])
+        self.assertEqual(
+            ascii_lower_python_strings(np.array([["A", "B"], ["C", "D"]])),
+            [["a", "b"], ["c", "d"]],
+        )
+        self.assertEqual(
+            ascii_lower_python_strings(
+                [["AIR\x00", "PLANE"], ["CAT\x00", "DOG"]]
+            ),
+            [["air\x00", "plane"], ["cat\x00", "dog"]],
+        )
+        self.assertEqual(
+            ascii_lower_python_strings([[np.array("A"), "B"], ["C"]]),
+            [["a", "b"], ["c"]],
+        )
+        self.assertEqual(ascii_lower_python_strings([]), [])
+        self.assertEqual(ascii_lower_python_strings([[], []]), [[], []])
+        self.assertEqual(
+            ascii_lower_python_strings(
+                ["  A! "], transform=lambda s: s.strip(" !")
+            ),
+            ["a"],
+        )
+        with self.assertRaises(UnicodeDecodeError):
+            ascii_lower_python_strings(b"a\xffb")
+        with self.assertRaises(ValueError):
+            ascii_lower_python_strings([1, 2])
+
+    @pytest.mark.requires_tf
+    def test_ascii_lower_python_strings_tf(self):
+        for raw, expected in (
+            (tf.constant("CAFÉ"), "cafÉ"),
+            (tf.constant([["A", "B"], ["C", "D"]]), [["a", "b"], ["c", "d"]]),
+            (tf.ragged.constant([["A", "B"], ["C"]]), [["a", "b"], ["c"]]),
+            ((tf.constant("AIRPLANE"), "AIRPORT"), ["airplane", "airport"]),
+            ((tf.constant("AIRPLANE"), b"AIRPORT"), ["airplane", "airport"]),
+            ([[tf.constant("A"), "B"], ["C"]], [["a", "b"], ["c"]]),
+        ):
+            self.assertEqual(ascii_lower_python_strings(raw), expected)
 
     def test_token_inputs(self):
         self.assertEqual(canonicalize_python_token_inputs(1), ([[1]], False))
