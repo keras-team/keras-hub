@@ -14,6 +14,12 @@ import pytest
 from keras import ops
 
 from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
+from keras_hub.src.models.bart.bart_backbone import BartBackbone
+from keras_hub.src.models.bart.bart_seq_2_seq_lm import BartSeq2SeqLM
+from keras_hub.src.models.bart.bart_seq_2_seq_lm_preprocessor import (
+    BartSeq2SeqLMPreprocessor,
+)
+from keras_hub.src.models.bart.bart_tokenizer import BartTokenizer
 from keras_hub.src.models.gpt2.gpt2_backbone import GPT2Backbone
 from keras_hub.src.models.gpt2.gpt2_causal_lm import GPT2CausalLM
 from keras_hub.src.models.gpt2.gpt2_causal_lm_preprocessor import (
@@ -643,6 +649,50 @@ class EarlyStoppingHarnessTest(TestCase):
             with self.assertRaises(AssertionError):
                 self.run_early_stopping_test(
                     GPT2CausalLM, self.init_kwargs, self.prompt
+                )
+
+
+class Seq2SeqEarlyStoppingHarnessTest(TestCase):
+    def setUp(self):
+        vocab = {
+            token: i
+            for i, token in enumerate(["<s>", "</s>", "<pad>", "a", "b", "ab"])
+        }
+        preprocessor = BartSeq2SeqLMPreprocessor(
+            BartTokenizer(vocabulary=vocab, merges=["a b"]),
+            encoder_sequence_length=8,
+            decoder_sequence_length=8,
+        )
+        backbone = BartBackbone(
+            vocabulary_size=len(vocab),
+            num_layers=1,
+            num_heads=2,
+            hidden_dim=4,
+            intermediate_dim=8,
+            max_sequence_length=8,
+        )
+        self.init_kwargs = {"preprocessor": preprocessor, "backbone": backbone}
+        self.prompt = {
+            "encoder_text": ["ab", "ab"],
+            "decoder_text": ["aba", "a"],
+        }
+
+    def test_early_stopping_checks_pass_when_generation_stops(self):
+        self.run_early_stopping_test(
+            BartSeq2SeqLM, self.init_kwargs, self.prompt
+        )
+
+    def test_early_stopping_checks_catch_sampler_that_does_not_stop(self):
+        sampler_call = Sampler.__call__
+
+        def call_without_stopping(self, *args, **kwargs):
+            kwargs["stop_token_ids"] = None
+            return sampler_call(self, *args, **kwargs)
+
+        with mock.patch.object(Sampler, "__call__", call_without_stopping):
+            with self.assertRaises(AssertionError):
+                self.run_early_stopping_test(
+                    BartSeq2SeqLM, self.init_kwargs, self.prompt
                 )
 
 

@@ -4,6 +4,7 @@ from unittest.mock import patch
 import keras
 import numpy as np
 import pytest
+from keras import ops
 
 from keras_hub.src.models.moonshine.moonshine_audio_converter import (
     MoonshineAudioConverter,
@@ -85,42 +86,24 @@ class MoonshineAudioToTextTest(TestCase):
         )
 
     def test_generate(self):
-        inputs = {"audio": keras.random.normal((1, 16000, 1)), "text": "quick"}
-        seq_2_seq_lm = MoonshineAudioToText(**self.init_kwargs)
-        output = seq_2_seq_lm.generate(inputs)
-        self.assertTrue("quick" in output)
-
-        seq_2_seq_lm.preprocessor = None
-        preprocessed = self.preprocessor.generate_preprocess(inputs)
-        outputs = seq_2_seq_lm.generate(preprocessed, stop_token_ids=None)
-        self.assertAllEqual(
-            outputs["decoder_token_ids"][:, :2],
-            preprocessed["decoder_token_ids"][:, :2],
+        self.run_generate_test(
+            cls=MoonshineAudioToText,
+            init_kwargs=self.init_kwargs,
+            prompt={
+                "audio": keras.random.normal((1, 16000, 1)),
+                "text": "quick",
+            },
         )
 
     def test_early_stopping(self):
-        seq_2_seq_lm = MoonshineAudioToText(**self.init_kwargs)
-        call_decoder_with_cache = seq_2_seq_lm.call_decoder_with_cache
-
-        def wrapper(*args, **kwargs):
-            logits, hidden_states, self_cache, cross_cache = (
-                call_decoder_with_cache(*args, **kwargs)
-            )
-            index = self.preprocessor.tokenizer.end_token_id
-            update = keras.ops.ones_like(logits)[:, :, index] * 1.0e9
-            update = keras.ops.expand_dims(update, axis=-1)
-            logits = keras.ops.slice_update(logits, (0, 0, index), update)
-            return logits, hidden_states, self_cache, cross_cache
-
-        with patch.object(
-            seq_2_seq_lm, "call_decoder_with_cache", wraps=wrapper
-        ):
-            inputs = {
+        self.run_early_stopping_test(
+            cls=MoonshineAudioToText,
+            init_kwargs=self.init_kwargs,
+            prompt={
                 "audio": keras.random.normal((2, 16000, 1)),
                 "text": ["quick", "earth"],
-            }
-            output = seq_2_seq_lm.generate(inputs)
-            self.assertAllEqual(inputs["text"], output)
+            },
+        )
 
     def test_generate_compilation(self):
         self.run_generate_compilation_test(
@@ -128,6 +111,30 @@ class MoonshineAudioToTextTest(TestCase):
             init_kwargs=self.init_kwargs,
             prompt={"audio": keras.random.normal((1, 16000, 1))},
         )
+
+    def test_generate_masks_tokens_after_each_stop(self):
+        model = MoonshineAudioToText(**self.init_kwargs)
+        model.compile(sampler="greedy")
+        call_decoder = model.call_decoder_with_cache
+        eos = self.tokenizer.end_token_id
+        ordinary = self.tokenizer.token_to_id("▁quick")
+
+        def stagger_stops(*args, **kwargs):
+            logits, *rest = call_decoder(*args, **kwargs)
+            index = kwargs["self_attention_cache_update_index"]
+            # Audio-only preprocessing supplies two initial tokens.
+            stop = ops.equal(index, ops.array([1, 4]))
+            tokens = ops.where(stop, eos, ordinary)
+            forced = ops.one_hot(
+                tokens, ops.shape(logits)[-1], dtype=logits.dtype
+            )
+            return ops.broadcast_to(
+                forced[:, None, :], ops.shape(logits)
+            ), *rest
+
+        with patch.object(model, "call_decoder_with_cache", stagger_stops):
+            output = model.generate({"audio": np.ones((2, 16000, 1))})
+        self.assertEqual(output, ["", "quick quick quick"])
 
     def test_beam_search(self):
         seq_2_seq_lm = MoonshineAudioToText(**self.init_kwargs)
