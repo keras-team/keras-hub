@@ -21,7 +21,7 @@ def convert_backbone_config(transformers_config):
         "attention_dropout": transformers_config[
             "attention_probs_dropout_prob"
         ],
-        "use_mha_bias": transformers_config["qkv_bias"],
+        "use_mha_bias": transformers_config.get("qkv_bias", True),
     }
 
 
@@ -99,28 +99,28 @@ def convert_weights(backbone, loader, transformers_config):
 
     loader.port_weight(
         keras_variable=backbone.layers[1].patch_embedding.kernel,
-        hf_weight_key="vit.embeddings.patch_embeddings.projection.weight",
+        hf_weight_key="embeddings.patch_embeddings.projection.weight",
         hook_fn=lambda x, _: np.transpose(x, (2, 3, 1, 0)),
     )
 
     loader.port_weight(
         backbone.layers[1].patch_embedding.bias,
-        "vit.embeddings.patch_embeddings.projection.bias",
+        "embeddings.patch_embeddings.projection.bias",
     )
 
     loader.port_weight(
         backbone.layers[1].class_token,
-        "vit.embeddings.cls_token",
+        "embeddings.cls_token",
     )
 
     loader.port_weight(
         backbone.layers[1].position_embedding.embeddings,
-        "vit.embeddings.position_embeddings",
+        "embeddings.position_embeddings",
         hook_fn=lambda x, _: x[0],
     )
     encoder_layers = backbone.layers[2].encoder_layers
     for i, encoder_block in enumerate(encoder_layers):
-        prefix = "vit.encoder.layer"
+        prefix = "encoder.layer"
         num_heads = encoder_block.num_heads
         hidden_dim = encoder_block.hidden_dim
 
@@ -137,7 +137,7 @@ def convert_weights(backbone, loader, transformers_config):
             encoder_block.mlp.dense_1, f"{prefix}.{i}.intermediate.dense"
         )
         port_dense(encoder_block.mlp.dense_2, f"{prefix}.{i}.output.dense")
-    port_ln(backbone.layers[2].layer_norm, "vit.layernorm")
+    port_ln(backbone.layers[2].layer_norm, "layernorm")
 
 
 def convert_head(task, loader, transformers_config):
