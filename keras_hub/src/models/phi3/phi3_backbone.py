@@ -59,6 +59,10 @@ class Phi3Backbone(Backbone):
             be of length `hidden_dim//num_query_heads//2`. It is used when
             `sequence_length` is larger than `original_max_sequence_length`.
             Defaults to `None`.
+        sliding_window (int, optional): The sliding window size for attention.
+            If set, each token attends to at most the previous
+            `sliding_window - 1` tokens plus itself. If `None`, full causal
+            attention is used. Defaults to `None`.
         dtype: string or `keras.mixed_precision.DTypePolicy`. The dtype to use
             for model computations and weights. Note that some computations,
             such as softmax and layer normalization, will always be done at
@@ -109,6 +113,7 @@ class Phi3Backbone(Backbone):
         rope_scaling_type=None,
         rope_scaling_short_factor=None,
         rope_scaling_long_factor=None,
+        sliding_window=None,
         dtype=None,
         **kwargs,
     ):
@@ -138,6 +143,7 @@ class Phi3Backbone(Backbone):
                 rope_scaling_type=rope_scaling_type,
                 rope_scaling_short_factor=rope_scaling_short_factor,
                 rope_scaling_long_factor=rope_scaling_long_factor,
+                sliding_window=sliding_window,
                 dtype=dtype,
                 name=f"transformer_layer_{i}",
             )
@@ -185,6 +191,7 @@ class Phi3Backbone(Backbone):
         self.rope_scaling_type = rope_scaling_type
         self.rope_scaling_short_factor = rope_scaling_short_factor
         self.rope_scaling_long_factor = rope_scaling_long_factor
+        self.sliding_window = sliding_window
 
     def get_config(self):
         config = super().get_config()
@@ -204,6 +211,7 @@ class Phi3Backbone(Backbone):
                 "rope_scaling_type": self.rope_scaling_type,
                 "rope_scaling_short_factor": self.rope_scaling_short_factor,
                 "rope_scaling_long_factor": self.rope_scaling_long_factor,
+                "sliding_window": self.sliding_window,
             }
         )
         return config

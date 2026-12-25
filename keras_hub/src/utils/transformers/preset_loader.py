@@ -37,6 +37,7 @@ from keras_hub.src.utils.transformers import convert_muse_glimmer
 from keras_hub.src.utils.transformers import convert_muse_glimmer_assistant
 from keras_hub.src.utils.transformers import convert_openai_privacy_filter
 from keras_hub.src.utils.transformers import convert_pali_gemma
+from keras_hub.src.utils.transformers import convert_phi3
 from keras_hub.src.utils.transformers import convert_qwen
 from keras_hub.src.utils.transformers import convert_qwen2_5_vl
 from keras_hub.src.utils.transformers import convert_qwen2_vl
@@ -124,6 +125,8 @@ class TransformersPresetLoader(PresetLoader):
             self.converter = convert_muse_glimmer_assistant
         elif model_type == "paligemma":
             self.converter = convert_pali_gemma
+        elif model_type == "phi3":
+            self.converter = convert_phi3
         elif model_type == "vit":
             self.converter = convert_vit
         elif model_type == "qwen2":

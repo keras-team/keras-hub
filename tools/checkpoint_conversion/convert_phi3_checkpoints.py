@@ -1,434 +1,188 @@
-import argparse
+"""Convert Phi-3 checkpoints from Hugging Face to KerasHub format.
+
+Usage:
+```shell
+python tools/checkpoint_conversion/convert_phi3_checkpoints.py \
+    --preset phi3_mini_4k_instruct_en
+```
+"""
+
 import gc
-import json
 import os
-import re
-import sys
+import random
 
 os.environ["KERAS_BACKEND"] = "torch"
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
-import huggingface_hub  # noqa: E402
-import keras  # noqa: E402
-import torch  # noqa: E402
-import transformers  # noqa: E402
+import numpy as np
+import torch
+from absl import app
+from absl import flags
+from keras import ops
+from transformers import AutoModelForCausalLM
+from transformers import AutoTokenizer
 
-from keras_hub import upload_preset  # noqa: E402
-from keras_hub.src.models import Phi3Backbone  # noqa: E402
-from keras_hub.src.models import Phi3Preprocessor  # noqa: E402
-from keras_hub.src.models import Phi3Tokenizer  # noqa: E402
+import keras_hub
+
+random.seed(123)
+np.random.seed(123)
+torch.manual_seed(123)
 
 PRESET_MAP = {
     "phi3_mini_4k_instruct_en": "microsoft/Phi-3-mini-4k-instruct",
     "phi3_mini_128k_instruct_en": "microsoft/Phi-3-mini-128k-instruct",
 }
 
+TEXT_PROMPT = "What is Keras?"
 
-def download_hf_model(hf_model_name, extract_dir):
-    hf_model_dir = huggingface_hub.snapshot_download(
-        repo_id=hf_model_name,
-        allow_patterns=["*.json", "*.safetensors", "*.py", "*.model"],
-        ignore_patterns=["*/*"],
-        local_dir=extract_dir,
-    )
+FLAGS = flags.FLAGS
+flags.DEFINE_string(
+    "preset", None, f"Must be one of {','.join(PRESET_MAP.keys())}"
+)
+flags.DEFINE_bool(
+    "skip_generation",
+    False,
+    "If True, skip text generation and only run logit validation.",
+)
 
-    return hf_model_dir
+
+def _count_keras_params(backbone):
+    unique = {id(w): w for w in backbone.weights}.values()
+    return sum(int(np.prod(w.shape)) for w in unique)
 
 
-def convert_tokenizer(hf_model_dir):
-    # We can't import `sentencepiece_model_pb2` from `sentencepiece` because of
-    # this protobuffer lib error
-    # `TypeError: Couldn't build proto file into descriptor pool: duplicate
-    # file name sentencepiece_model.proto`
-    # transformers library build `sentencepiece_model.proto` once. we can't
-    # import again because it will try to build the proto again into the
-    # descriptor pool and protobuffer forbids that.
-    sp_pb2_module = sys.modules.get(
-        "transformers.utils.sentencepiece_model_pb2_new", None
-    )
-    if sp_pb2_module is None:
-        sp_pb2_module = sys.modules.get(
-            "transformers.utils.sentencepiece_model_pb2", None
+def precompute_hf_outputs(hf_model, hf_tokenizer):
+    hf_ids = hf_tokenizer(TEXT_PROMPT, return_tensors="np")["input_ids"]
+    hf_ids = hf_ids.astype(np.int32)
+
+    with torch.no_grad():
+        hf_out = hf_model(
+            input_ids=torch.tensor(hf_ids, dtype=torch.long),
         )
-    if sp_pb2_module is None:
-        from sentencepiece import sentencepiece_model_pb2 as sp_pb2_module
-    model_path = os.path.join(hf_model_dir, "tokenizer.model")
-    added_tokens_path = os.path.join(hf_model_dir, "added_tokens.json")
-    with open(model_path, "rb") as sp_model_file:
-        model_proto = sp_pb2_module.ModelProto()
-        model_proto.ParseFromString(sp_model_file.read())
-    with open(added_tokens_path, "rb") as added_tokens_file:
-        added_tokens = json.load(added_tokens_file)
-    # Add the new tokens to the model as user defined pieces.
-    for token in added_tokens.keys():
-        new_token = sp_pb2_module.ModelProto().SentencePiece()
-        new_token.piece = token
-        new_token.score = 0.0
-        new_token.type = 4  # user defined symbols.
-        model_proto.pieces.append(new_token)
-    tokenizer = Phi3Tokenizer(model_proto.SerializeToString())
-    for key, value in added_tokens.items():
-        assert key == tokenizer.id_to_token(value), (
-            f"{key} token have different id in the tokenizer"
-        )
-
-    return tokenizer
-
-
-def convert_model(hf_model, device, dtype):
-    hf_config = hf_model.config.to_dict()
-
-    kwargs = {}
-    kwargs["vocabulary_size"] = hf_config["vocab_size"]
-    kwargs["num_layers"] = hf_config["num_hidden_layers"]
-    kwargs["num_query_heads"] = hf_config["num_attention_heads"]
-    kwargs["num_key_value_heads"] = hf_config["num_key_value_heads"]
-    kwargs["hidden_dim"] = hf_config["hidden_size"]
-    kwargs["intermediate_dim"] = hf_config["intermediate_size"]
-    kwargs["dropout"] = hf_config["attention_dropout"]
-    kwargs["layer_norm_epsilon"] = hf_config["rms_norm_eps"]
-    kwargs["max_sequence_length"] = hf_config["max_position_embeddings"]
-    kwargs["original_max_sequence_length"] = hf_config[
-        "original_max_position_embeddings"
-    ]
-    rope_theta = hf_config.get("rope_parameters", {}).get("rope_theta")
-    if rope_theta is None:
-        rope_theta = hf_config["rope_theta"]
-    kwargs["rope_max_wavelength"] = rope_theta
-    if hf_config["rope_scaling"] is not None:
-        kwargs["rope_scaling_type"] = hf_config["rope_scaling"]["type"]
-        kwargs["rope_scaling_short_factor"] = hf_config["rope_scaling"][
-            "short_factor"
-        ]
-        kwargs["rope_scaling_long_factor"] = hf_config["rope_scaling"][
-            "long_factor"
-        ]
-    kwargs["dtype"] = dtype
-
-    with keras.device(device):
-        keras_model = Phi3Backbone(**kwargs)
-
-    return keras_model
-
-
-def convert_weights(keras_model, hf_model):
-    hidden_dim = keras_model.hidden_dim
-    intermediate_dim = keras_model.intermediate_dim
-    num_query_heads = keras_model.num_query_heads
-    num_key_value_heads = keras_model.num_key_value_heads
-    head_dim = hidden_dim // num_query_heads
-
-    # get huggingface model weights.
-    hf_wts = hf_model.state_dict()
-
-    # Embedding layer.
-    keras_model.token_embedding.embeddings.assign(
-        hf_wts["model.embed_tokens.weight"]
-    )
-    keras_model.token_embedding.reverse_embeddings.assign(
-        hf_wts["lm_head.weight"].t()
-    )
-    # LayerNorm.
-    keras_model.layer_norm.scale.assign(hf_wts["model.norm.weight"])
-
-    # Decoder layers.
-    for i, decoder_layer in enumerate(keras_model.transformer_layers):
-        # LayrNorm.
-        decoder_layer.pre_attention_layernorm.scale.assign(
-            hf_wts[f"model.layers.{i}.input_layernorm.weight"]
-        )
-        decoder_layer.post_attention_layernorm.scale.assign(
-            hf_wts[f"model.layers.{i}.post_attention_layernorm.weight"]
-        )
-
-        # Attention layer.
-        attention_layer = decoder_layer.attention
-        fused_qkv_kernel = hf_wts[
-            f"model.layers.{i}.self_attn.qkv_proj.weight"
-        ].t()
-
-        query_kernel = fused_qkv_kernel[:, :hidden_dim]
-        query_kernel = query_kernel.reshape(
-            hidden_dim, num_query_heads, head_dim
-        )
-        key_kernel = fused_qkv_kernel[
-            :, hidden_dim : hidden_dim + num_key_value_heads * head_dim
-        ]
-        key_kernel = key_kernel.reshape(
-            hidden_dim, num_key_value_heads, head_dim
-        )
-        value_kernel = fused_qkv_kernel[
-            :, hidden_dim + num_key_value_heads * head_dim :
-        ]
-        value_kernel = value_kernel.reshape(
-            hidden_dim, num_key_value_heads, head_dim
-        )
-
-        attention_layer.query_dense._kernel.assign(query_kernel)
-        attention_layer.key_dense._kernel.assign(key_kernel)
-        attention_layer.value_dense._kernel.assign(value_kernel)
-
-        attention_layer.output_dense.kernel.assign(
-            hf_wts[f"model.layers.{i}.self_attn.o_proj.weight"]
-            .t()
-            .reshape(num_query_heads, head_dim, hidden_dim)
-        )
-
-        # feed dorward layer.
-        fused_intermediate_gate_ff_kernel = hf_wts[
-            f"model.layers.{i}.mlp.gate_up_proj.weight"
-        ].t()
-        decoder_layer.feedforward_gate_dense._kernel.assign(
-            fused_intermediate_gate_ff_kernel[:, :intermediate_dim]
-        )
-        decoder_layer.feedforward_intermediate_dense._kernel.assign(
-            fused_intermediate_gate_ff_kernel[:, intermediate_dim:]
-        )
-        decoder_layer.feedforward_output_dense._kernel.assign(
-            hf_wts[f"model.layers.{i}.mlp.down_proj.weight"].t()
-        )
-
-
-def validate_output(
-    hf_model,
-    keras_model,
-    hf_device,
-    keras_device,
-    hf_tokenizer,
-    keras_preprocessor,
-):
-    # Hf
-    tokens = hf_tokenizer(
-        ["<|user|>How to win?<|end|><|assistant|>"],
-        max_length=9,
-        padding="max_length",
-        return_tensors="pt",
-    )
-
-    hf_model_input = {
-        "input_ids": tokens["input_ids"].to(hf_device),
-        "attention_mask": tokens["attention_mask"].to(hf_device),
-        "use_cache": False,
-        "output_attentions": False,
-        "output_hidden_states": False,
-        "return_dict": False,
+    results = {
+        "token_ids": hf_ids,
+        "logits": hf_out.logits.detach().cpu().float().numpy(),
     }
 
-    hf_model_outputs = hf_model(**hf_model_input)[0]
-
-    # KerasHub
-    keras_model_input = keras_preprocessor(
-        ["<|user|>How to win?<|end|><|assistant|>"]
-    )
-    keras_model_input = {
-        k: v.to(keras_device) for k, v in keras_model_input.items()
-    }
-    keras_model_outputs = keras_model(keras_model_input)
-
-    # Comparing the outputs.
-    print("🔶 KerasHub output:", keras_model_outputs[0, 0, :10])
-    print("🔶 HF output:", hf_model_outputs[0, 0, :10])
-    print(
-        "🔶 Difference:",
-        torch.mean(
-            torch.abs(
-                keras_model_outputs.detach().cpu()
-                - hf_model_outputs.detach().cpu()
+    if not FLAGS.skip_generation:
+        with torch.no_grad():
+            hf_gen = hf_model.generate(
+                input_ids=torch.tensor(hf_ids, dtype=torch.long),
+                max_new_tokens=16,
+                do_sample=False,
             )
-        ),
+        results["generated"] = hf_tokenizer.decode(
+            hf_gen[0], skip_special_tokens=True
+        )
+    return results
+
+
+def test_parameter_count(keras_backbone, hf_param_count):
+    print("\n" + "=" * 50)
+    print("PARAMETER COUNT COMPARISON")
+    print("=" * 50)
+
+    keras_params = _count_keras_params(keras_backbone)
+    print(f"  KerasHub params: {keras_params:,}")
+    print(f"  HF params:       {hf_param_count:,}")
+    assert keras_params == hf_param_count, (
+        f"Parameter count mismatch: KerasHub={keras_params:,}, "
+        f"HF={hf_param_count:,}"
     )
+    print("  ✓ Parameter counts match!")
 
 
-def get_torch_dtype(str_dtype):
-    if str_dtype == "float32":
-        return torch.float32
-    elif str_dtype == "float16":
-        return torch.float16
-    elif str_dtype == "bfloat16":
-        return torch.bfloat16
+def validate_text_output(keras_model, hf_results, label=""):
+    print("\n" + "=" * 50)
+    print(f"TEXT VALIDATION{label}")
+    print("=" * 50)
 
-
-def convert_and_validate(
-    hf_model_dir,
-    hf_device,
-    keras_device,
-    validate_dtype,
-    hf_tokenizer,
-    keras_preprocessor,
-):
-    print(f"✅ Numerics Validation in {validate_dtype}.")
-    # Load the causal model to convert lm_head weights.
-    hf_causal_model = transformers.AutoModelForCausalLM.from_pretrained(
-        hf_model_dir,
-        device_map=hf_device,
-        torch_dtype=get_torch_dtype(validate_dtype),
-        trust_remote_code=True,
+    token_ids = ops.convert_to_tensor(hf_results["token_ids"])
+    padding_mask = ops.ones_like(token_ids)
+    keras_hidden = keras_model.backbone(
+        {"token_ids": token_ids, "padding_mask": padding_mask}
     )
-    hf_model = hf_causal_model.model
-    print("✅ Huggingface model loaded.")
-
-    keras_model = convert_model(hf_causal_model, keras_device, validate_dtype)
-    print("✅ Keras model loaded.")
-
-    convert_weights(keras_model, hf_causal_model)
-    print("✅ Weights converted")
-
-    validate_output(
-        hf_model,
-        keras_model,
-        hf_device,
-        keras_device,
-        hf_tokenizer,
-        keras_preprocessor,
+    keras_logits = keras_model.backbone.token_embedding(
+        keras_hidden, reverse=True
     )
-    print("✅ Numerics validated")
+    keras_logits = ops.convert_to_numpy(keras_logits).astype(np.float32)
 
-    # Clean memory.
-    del keras_model
-    del hf_causal_model
+    hf_logits = hf_results["logits"]
+    abs_diff = np.abs(keras_logits - hf_logits)
+    print(f"  Logit mean absolute diff: {abs_diff.mean():.6f}")
+    print(f"  Logit max absolute diff:  {abs_diff.max():.6f}")
+    np.testing.assert_allclose(keras_logits, hf_logits, atol=1e-3)
+    print("  ✓ Logits match within atol=1e-3.")
+
+    if not FLAGS.skip_generation:
+        print("\n  Generating text...")
+        keras_output = keras_model.generate(TEXT_PROMPT, max_length=64)
+        if isinstance(keras_output, list):
+            keras_output = keras_output[0]
+        print(f"  KerasHub: {keras_output}")
+        print(f"  HF:       {hf_results.get('generated', 'N/A')}")
+        print("  ✓ Text generation completed.")
+
+
+def save_preset(keras_model, preset_name):
+    print(f"\n-> Saving KerasHub preset to ./{preset_name}...")
+    keras_model.save_to_preset(f"./{preset_name}")
+    print(f"  ✓ Preset saved to ./{preset_name}")
+
+
+def main(_):
+    preset = FLAGS.preset
+    if preset not in PRESET_MAP:
+        raise ValueError(
+            f"Invalid preset '{preset}'. Must be one of "
+            f"{', '.join(PRESET_MAP.keys())}"
+        )
+    hf_preset = PRESET_MAP[preset]
+
+    print("-> Loading HF model...")
+    hf_model = AutoModelForCausalLM.from_pretrained(
+        hf_preset,
+        torch_dtype=torch.float32,
+    )
+    hf_model.eval()
+    hf_tokenizer = AutoTokenizer.from_pretrained(hf_preset)
+    hf_params = sum(p.numel() for p in hf_model.parameters())
+    print(f"   HF model loaded: {hf_params:,} params")
+
+    print("\n-> Precomputing HF outputs...")
+    hf_results = precompute_hf_outputs(hf_model, hf_tokenizer)
+    hf_results["hf_param_count"] = hf_params
+
+    print("\n-> Releasing HF model to free memory...")
     del hf_model
+    del hf_tokenizer
     gc.collect()
-    if not (hf_device == "cpu" and keras_device == "cpu"):
+    if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-
-def convert_and_save(
-    preset,
-    hf_model_dir,
-    hf_device,
-    keras_device,
-    save_dtype,
-    keras_preprocessor,
-):
-    print(f"✅ Saving model in {save_dtype}.")
-    # Load the causal model to convert lm_head weights.
-    hf_causal_model = transformers.AutoModelForCausalLM.from_pretrained(
-        hf_model_dir,
-        device_map=hf_device,
-        torch_dtype=get_torch_dtype(save_dtype),
-        trust_remote_code=True,
+    print("\n-> Loading KerasHub model from HF preset...")
+    keras_model = keras_hub.models.Phi3CausalLM.from_preset(
+        f"hf://{hf_preset}", dtype="float32"
     )
-    print("✅ Huggingface model loaded.")
+    print("   KerasHub model loaded!")
 
-    keras_model = convert_model(hf_causal_model, keras_device, save_dtype)
-    print("✅ Keras model loaded.")
+    test_parameter_count(keras_model.backbone, hf_results["hf_param_count"])
+    validate_text_output(keras_model, hf_results, label=" (hf:// preset)")
 
-    convert_weights(keras_model, hf_causal_model)
-    print("✅ Weights converted")
+    save_preset(keras_model, preset)
 
-    keras_model.save_to_preset(preset)
-    keras_preprocessor.tokenizer.save_to_preset(preset)
-    print("✅ Preset saved")
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--preset",
-        default="phi3_mini_4k_instruct_en",
-        choices=PRESET_MAP.keys(),
-        required=True,
-        help=f"Preset must be one of {', '.join(PRESET_MAP.keys())}",
+    print("\n-> Loading saved KerasHub preset...")
+    saved_model = keras_hub.models.Phi3CausalLM.from_preset(
+        f"./{preset}", dtype="float32"
     )
+    print("   Saved preset loaded!")
 
-    def device_regex(arg_value, pattern=re.compile(r"^cpu$|^cuda:[0-9]+$")):
-        if not pattern.match(arg_value):
-            raise argparse.ArgumentTypeError(
-                "The device must be one of: "
-                "'cpu', 'cuda:0', 'cuda:1', ...'cuda:n'"
-            )
-        return arg_value
+    test_parameter_count(saved_model.backbone, hf_results["hf_param_count"])
+    validate_text_output(saved_model, hf_results, label=" (saved preset)")
 
-    parser.add_argument(
-        "--hf_device",
-        default="cpu",
-        type=device_regex,
-        help=(
-            "The device where huggingface model will be loaded. can be one of: "
-            "'cpu', 'cuda:0', 'cuda:1', ...'cuda:n'"
-        ),
-    )
-    parser.add_argument(
-        "--keras_device",
-        default="cpu",
-        type=device_regex,
-        help=(
-            "The device where keras model will be loaded. can be one of: "
-            "'cpu', 'cuda:0', 'cuda:1', ...'cuda:n'"
-        ),
-    )
-    parser.add_argument(
-        "--validate_dtype",
-        choices=["float32", "float16", "bfloat16"],
-        default="float32",
-        help=(
-            "The dtype of the two models while validating numerics. "
-            "can be 'float32', 'float16', or 'bfloat16'"
-        ),
-    )
-    parser.add_argument(
-        "--save_dtype",
-        choices=["float32", "float16", "bfloat16"],
-        default="bfloat16",
-        help=(
-            "The dtype that keras model will be saved with. "
-            "can be 'float32', 'float16', or 'bfloat16'"
-        ),
-    )
-    parser.add_argument(
-        "--upload_link",
-        type=str,
-        help=(
-            "The link to upload the model. can be in these formats: "
-            "`kaggle://<KAGGLE_USERNAME>/<MODEL>/<FRAMEWORK>/<VARIATION>`, "
-            "`hf://[<HF_USERNAME>/]<MODEL>`"
-        ),
-    )
-
-    args = parser.parse_args()
-    preset = args.preset
-    hf_device = args.hf_device
-    keras_device = args.keras_device
-    validate_dtype = args.validate_dtype
-    save_dtype = args.save_dtype
-    upload_link = args.upload_link
-
-    print(f"✅ Coverting {preset}.")
-
-    hf_model_name = PRESET_MAP[preset]
-    hf_model_dir = download_hf_model(hf_model_name, f"./{preset}_hf_model")
-    print("✅ Huggingface model downloaded from the hub.")
-
-    keras_tokenizer = convert_tokenizer(hf_model_dir)
-    keras_preprocessor = Phi3Preprocessor(
-        tokenizer=keras_tokenizer, sequence_length=9
-    )
-    # phi3 uses llama tokenizer
-    hf_tokenizer = transformers.LlamaTokenizer.from_pretrained(
-        hf_model_dir, padding_side="right"
-    )
-
-    convert_and_validate(
-        hf_model_dir=hf_model_dir,
-        hf_device=hf_device,
-        keras_device=keras_device,
-        validate_dtype=validate_dtype,
-        hf_tokenizer=hf_tokenizer,
-        keras_preprocessor=keras_preprocessor,
-    )
-
-    convert_and_save(
-        preset=preset,
-        hf_device=hf_device,
-        keras_device=keras_device,
-        save_dtype=save_dtype,
-        hf_model_dir=hf_model_dir,
-        keras_preprocessor=keras_preprocessor,
-    )
-
-    if upload_link is not None:
-        upload_preset(upload_link, preset)
-        print("✅ Preset uploaded")
+    print("\n=== Done! ===")
 
 
 if __name__ == "__main__":
-    main()
+    flags.mark_flag_as_required("preset")
+    app.run(main)
