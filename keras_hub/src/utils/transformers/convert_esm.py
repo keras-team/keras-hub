@@ -151,6 +151,42 @@ def convert_weights(backbone, loader, transformers_config):
         )
 
 
+def convert_head(task, loader, transformers_config):
+    # Backbone-only checkpoints have no masked language modeling head.
+    if not loader.has_tensor("lm_head.dense.weight"):
+        return
+
+    head = task.masked_lm_head
+    loader.port_weight(
+        keras_variable=head._intermediate_dense.kernel,
+        hf_weight_key="lm_head.dense.weight",
+        hook_fn=lambda x, _: x.T,
+    )
+    loader.port_weight(
+        keras_variable=head._intermediate_dense.bias,
+        hf_weight_key="lm_head.dense.bias",
+    )
+    loader.port_weight(
+        keras_variable=head._intermediate_layer_norm.gamma,
+        hf_weight_key="lm_head.layer_norm.weight",
+    )
+    loader.port_weight(
+        keras_variable=head._intermediate_layer_norm.beta,
+        hf_weight_key="lm_head.layer_norm.bias",
+    )
+    # Safetensors may omit the decoder when it shares the input embeddings.
+    decoder_key = "lm_head.decoder.weight"
+    tied = transformers_config.get("tie_word_embeddings", True)
+    if tied and not loader.has_tensor(decoder_key):
+        decoder_key = "embeddings.word_embeddings.weight"
+    loader.port_weight(
+        keras_variable=head._kernel,
+        hf_weight_key=decoder_key,
+        hook_fn=lambda x, _: x.T,
+    )
+    loader.port_weight(keras_variable=head._bias, hf_weight_key="lm_head.bias")
+
+
 def convert_tokenizer(cls, preset, **kwargs):
     return cls(
         get_file(preset, "vocab.txt"),
