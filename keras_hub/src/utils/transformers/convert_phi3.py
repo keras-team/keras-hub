@@ -179,11 +179,8 @@ def convert_tokenizer(cls, preset, **kwargs):
 
     model_proto = sp_pb2.ModelProto()
     proto_path = get_file(preset, "tokenizer.model")
-    if isinstance(proto_path, bytes):
-        model_proto.ParseFromString(proto_path)
-    else:
-        with open(proto_path, "rb") as proto_file:
-            model_proto.ParseFromString(proto_file.read())
+    with open(proto_path, "rb") as proto_file:
+        model_proto.ParseFromString(proto_file.read())
 
     for token, token_id in sorted(added_tokens.items(), key=lambda x: x[1]):
         if token_id < len(model_proto.pieces):
