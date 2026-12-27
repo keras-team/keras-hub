@@ -13,6 +13,16 @@ from keras_hub.src.utils import tensor_utils
 from keras_hub.src.utils.tensor_utils import tf
 
 
+@keras.saving.register_keras_serializable(package="random_deletion_test")
+def _skip_zero(token):
+    return token == 0
+
+
+@keras.saving.register_keras_serializable(package="random_deletion_test")
+def _skip_zero_tf(token):
+    return tf.equal(token, 0)
+
+
 class RandomDeletionTest(TestCase):
     def test_layer_basics(self):
         # `rate=1.0` always deletes every token, so the result doesn't
@@ -281,3 +291,114 @@ class RandomDeletionTest(TestCase):
                 ImportError, "skip_py_fn.*requires `tensorflow`"
             ):
                 RandomDeletion(rate=0.5, max_deletions=1, skip_fn=skip_fn)
+
+    def test_skip_py_fn_serialization_roundtrip(self):
+        layer = RandomDeletion(rate=0.5, seed=3, skip_py_fn=_skip_zero)
+        x = [1, 0, 2, 3, 4, 5, 6, 7]
+        before = layer(x)
+
+        restored = keras.layers.deserialize(keras.layers.serialize(layer))
+        self.assertIs(restored.skip_py_fn, _skip_zero)
+        after = restored(x)
+        self.assertEqual(after, before)
+        self.assertIn(0, after)
+        self.assertGreater(len(after), 1)
+        self.assertLess(len(after), len(x))
+        self.assertEqual(
+            restored(x, rng=np.random.default_rng(0)),
+            layer(x, rng=np.random.default_rng(0)),
+        )
+        self.assertIsNone(restored._generator)
+
+        # Direct `from_config(layer.get_config())` keeps raw callables intact.
+        from_cfg = RandomDeletion.from_config(layer.get_config())
+        self.assertIs(from_cfg.skip_py_fn, _skip_zero)
+        self.assertEqual(from_cfg(x), before)
+
+    @pytest.mark.requires_tf
+    def test_skip_fn_serialization_roundtrip(self):
+        # Output is compared at `rate=1.0` because the TensorFlow path's draw
+        # depends on earlier calls; check `seed` directly for round-trip parity.
+        layer = RandomDeletion(rate=1.0, seed=3, skip_fn=_skip_zero_tf)
+        x = [1, 0, 2]
+        before = layer(x)
+
+        restored = keras.layers.deserialize(keras.layers.serialize(layer))
+        self.assertIs(restored.skip_fn, _skip_zero_tf)
+        self.assertEqual(restored.seed, layer.seed)
+        after = restored(x)
+        self.assertAllEqual(after, [0])
+        self.assertAllEqual(after, before)
+        with self.assertRaisesRegex(ValueError, "`rng` is only supported"):
+            restored(x, rng=np.random.default_rng(0))
+
+        from_cfg = RandomDeletion.from_config(layer.get_config())
+        self.assertIs(from_cfg.skip_fn, _skip_zero_tf)
+
+    def test_from_config_skip_callback_edge_cases(self):
+        x = [1, 0, 2]
+        registered_key = "random_deletion_test>_skip_zero"
+
+        # Keras 3.16+ serialized function shape; caller config is not mutated.
+        cfg_316 = {
+            "rate": 1.0,
+            "seed": 3,
+            "skip_py_fn": {
+                "module": None,
+                "class_name": "function",
+                "config": registered_key,
+                "registered_name": registered_key,
+            },
+        }
+        restored_316 = RandomDeletion.from_config(cfg_316)
+        self.assertIs(restored_316.skip_py_fn, _skip_zero)
+        self.assertEqual(restored_316(x), [0])
+        self.assertIsInstance(cfg_316["skip_py_fn"], dict)
+
+        # Keras 3.15 serialized function shape.
+        cfg_315 = {
+            "rate": 1.0,
+            "seed": 3,
+            "skip_py_fn": {
+                "module": "builtins",
+                "class_name": "function",
+                "config": registered_key,
+                "registered_name": "function",
+            },
+        }
+        restored_315 = RandomDeletion.from_config(cfg_315)
+        self.assertIs(restored_315.skip_py_fn, _skip_zero)
+        self.assertEqual(restored_315(x), [0])
+
+        # `TrackedDict` (as produced by Keras layer attribute assignment).
+        holder = keras.layers.Layer()
+        holder.fn_cfg = dict(cfg_316["skip_py_fn"])
+        self.assertEqual(type(holder.fn_cfg).__name__, "TrackedDict")
+        restored_td = RandomDeletion.from_config(
+            {"rate": 1.0, "seed": 3, "skip_py_fn": holder.fn_cfg}
+        )
+        self.assertIs(restored_td.skip_py_fn, _skip_zero)
+        self.assertEqual(restored_td(x), [0])
+
+        # Explicit `None` entries remain `None`.
+        restored_none = RandomDeletion.from_config(
+            {"rate": 1.0, "seed": 3, "skip_fn": None, "skip_py_fn": None}
+        )
+        self.assertIsNone(restored_none.skip_fn)
+        self.assertIsNone(restored_none.skip_py_fn)
+
+        # Unregistered function fails by default, restores under custom scope.
+        def _unreg_skip(token):
+            return token == 0
+
+        # Put `_unreg_skip` in `__main__` so Keras serializes it as a user
+        # function outside `keras_hub` rather than importing this test module.
+        _unreg_skip.__module__ = "__main__"
+        unreg_layer = RandomDeletion(rate=1.0, seed=3, skip_py_fn=_unreg_skip)
+        serialized = keras.layers.serialize(unreg_layer)
+        with self.assertRaisesRegex(TypeError, "Could not locate function"):
+            keras.layers.deserialize(serialized)
+        with keras.saving.custom_object_scope({"_unreg_skip": _unreg_skip}):
+            restored_unreg = keras.layers.deserialize(serialized)
+        self.assertIs(restored_unreg.skip_py_fn, _unreg_skip)
+        self.assertEqual(restored_unreg(x), [0])
