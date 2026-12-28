@@ -70,15 +70,13 @@ AUDIO_FILE_PATH = os.path.join(
 
 # Text-only prompt (no media placeholder) for KH-preprocessed token-id check.
 PROMPT_TEXT = (
-    "<start_of_turn>user\nWhat is the capital of France?"
-    "<end_of_turn>\n<start_of_turn>model\n"
+    "<|turn>user\nWhat is the capital of France?<turn|>\n<|turn>model\n"
 )
 
 # Image prompt: use HF-preprocessed inputs for numerics (HF uses PIL resize,
 # KH uses its own image converter, so pixel values differ slightly).
 PROMPT_IMAGE = (
-    "<start_of_turn>user\n\n<|image|>\nWhat is in this image?"
-    "<end_of_turn>\n<start_of_turn>model\n"
+    "<|turn>user\n<|image|>What is in this image?<turn|>\n<|turn>model\n"
 )
 
 PROMPT_AUDIO = (
@@ -344,16 +342,21 @@ def _precompute_hf_outputs(
     )
 
     if not skip_generate:
+        # Greedy, like the KerasHub model. Without `do_sample=False`, HF uses
+        # the checkpoint's `generation_config.json`, which samples.
         with torch.no_grad():
             generated_ids = hf_model.generate(
                 **hf_inputs,
                 max_new_tokens=64,
+                do_sample=False,
             )
         prompt_length = hf_inputs["input_ids"].shape[1]
+        hf_generated_ids = generated_ids[:, prompt_length:].cpu().numpy()
         hf_generated_text = hf_tokenizer.decode(
             generated_ids[0, prompt_length:], skip_special_tokens=True
         )
     else:
+        hf_generated_ids = None
         hf_generated_text = "(skipped)"
 
     ret = {
@@ -364,6 +367,7 @@ def _precompute_hf_outputs(
         "image_position_ids": hf_image_position_ids,
         "hf_audio_features": hf_audio_features,
         "hf_video_embeddings": hf_video_embeddings,
+        "generated_ids": hf_generated_ids,
         "generated_text": hf_generated_text,
         "param_count": _count_hf_params(hf_model),
     }
@@ -535,13 +539,17 @@ def _test_audio_preprocessor(preprocessor, raw_audio, hf_input_features):
     print("✓ [Audio] Mel features within 1e-3 tolerance.")
 
 
-def _test_numerics(label, backbone, keras_hub_inputs, hf_logits):
-    """Assert backbone logits match HF logits within 1e-3 tolerance.
+def _test_numerics(label, backbone, keras_hub_inputs, hf_logits, strict=True):
+    """Assert backbone logits match HF logits (`atol=1e-3, rtol=1e-3`).
 
     `backbone.token_embedding(..., reverse=True)` already applies
     `final_logit_soft_cap` (via `logit_soft_cap` on `ReversibleEmbedding`), so
     the KH logits are already in the same softcapped space as HF's logits.
     No extra transformation is needed here.
+
+    With `strict=False` a mismatch is reported but does not fail the run; use
+    it only where the inputs are known to differ (e.g. KH vs HF video
+    preprocessing).
     """
     if isinstance(keras_hub_inputs, tuple):
         keras_hub_inputs = keras_hub_inputs[0]
@@ -580,25 +588,20 @@ def _test_numerics(label, backbone, keras_hub_inputs, hf_logits):
     abs_diff = np.abs(kh_logits - hf_logits)
     max_diff = float(np.max(abs_diff))
     mean_diff = float(np.mean(abs_diff))
+    # Same criterion as `np.testing.assert_allclose(atol=1e-3, rtol=1e-3)`.
+    mismatched = int(np.sum(abs_diff > 1e-3 + 1e-3 * np.abs(hf_logits)))
+    stats = f"max={max_diff:.6f}, mean={mean_diff:.6f}"
 
-    try:
-        np.testing.assert_allclose(kh_logits, hf_logits, atol=1e-3, rtol=1e-3)
-        print(
-            f"✅ [{label}] Logits within 1e-3 tolerance "
-            f"(max={max_diff:.6f}, mean={mean_diff:.6f})."
-        )
-    except AssertionError:
-        diff = np.abs(kh_logits - hf_logits)
-        tol = 1e-3 + 1e-3 * np.abs(hf_logits)
-        mismatched = int(np.sum(diff > tol))
-        total = hf_logits.size
-        pct = 100.0 * (1.0 - mismatched / total)
-        print(
-            f"⚠️  [{label}] Logits exceed 1e-3 tolerance — "
-            f"max={max_diff:.6f}, mean={mean_diff:.6f}, "
-            f"matching={pct:.2f}% ({total - mismatched}/{total}).\n"
-            "    NOTE: Generated text comparison is the authoritative check."
-        )
+    if mismatched == 0:
+        print(f"✅ [{label}] Logits within atol=1e-3, rtol=1e-3 ({stats}).")
+        return
+    message = (
+        f"[{label}] Logits exceed atol=1e-3, rtol=1e-3 ({stats}, "
+        f"{mismatched}/{hf_logits.size} elements)."
+    )
+    if strict:
+        raise AssertionError(message)
+    print(f"⚠️  {message} Expected here: the inputs differ.")
 
 
 def _test_generate(
@@ -641,6 +644,55 @@ def _test_generate(
 
     print(f"\n[{label}]🔶 HF generate output:\n  {hf_generated_text}")
     print(f"[{label}]🔶 KH generate output:\n  {kh_text}")
+
+
+def _test_generate_from_hf_inputs(label, gemma4_lm, hf_data, tokenizer):
+    """Greedy-generate from the HF-processed inputs and compare token IDs.
+
+    Uses the same token IDs, pixel values and audio features that HF generated
+    from, so a mismatch points at the converted weights rather than at
+    preprocessing differences (e.g. image resizing).
+    """
+    hf_ids = hf_data["generated_ids"]
+    num_new_tokens = hf_ids.shape[1]
+    inputs = _build_preprocessor_free_inputs(
+        gemma4_lm.backbone,
+        hf_data,
+        tokenizer.image_placeholder_id,
+        tokenizer.audio_placeholder_id,
+    )
+    inputs.pop("position_ids")
+    prompt_length = inputs["token_ids"].shape[1]
+    for key in ("token_ids", "padding_mask", "vision_mask", "audio_mask"):
+        if key in inputs:
+            inputs[key] = ops.pad(inputs[key], [[0, 0], [0, num_new_tokens]])
+
+    # Generate to the full length; HF stops at its stop token, so only the
+    # first `num_new_tokens` KerasHub tokens are compared.
+    preprocessor = gemma4_lm.preprocessor
+    gemma4_lm.preprocessor = None
+    try:
+        outputs = gemma4_lm.generate(inputs, stop_token_ids=None)
+    finally:
+        gemma4_lm.preprocessor = preprocessor
+    kh_ids = ops.convert_to_numpy(outputs["token_ids"])[
+        :, prompt_length : prompt_length + num_new_tokens
+    ]
+
+    hf_text = tokenizer.detokenize(hf_ids[0])
+    kh_text = tokenizer.detokenize(kh_ids[0])
+    print(f"\n[{label}]🔶 HF generate output:\n  {hf_text}")
+    print(f"[{label}]🔶 KH generate output:\n  {kh_text}")
+    mismatches = np.flatnonzero(kh_ids[0] != hf_ids[0])
+    if mismatches.size == 0:
+        print(
+            f"✓ [{label}] Greedy generation matches ({num_new_tokens} tokens)."
+        )
+    else:
+        print(
+            f"⚠️  [{label}] Greedy generation diverges at token "
+            f"{mismatches[0]} of {num_new_tokens}."
+        )
 
 
 def _load_test_assets():
@@ -979,6 +1031,7 @@ def _precompute_assistant_hf_outputs(
                     **proc_inputs,
                     assistant_model=hf_model,
                     max_new_tokens=max_new_tokens,
+                    do_sample=False,
                 )
             return hf_tokenizer.decode(
                 gen_ids[0, prompt_len:], skip_special_tokens=True
@@ -1028,6 +1081,7 @@ def _precompute_assistant_hf_outputs(
             input_ids,
             assistant_model=hf_model,
             max_new_tokens=64,
+            do_sample=False,
         )
         hf_generated_text = hf_tokenizer.decode(
             gen_ids[0, input_ids.shape[1] :], skip_special_tokens=True
@@ -1083,7 +1137,7 @@ def _verify_assistant_mode(
       2. Logit numerics on finite positions (atol=1e-3, rtol=1e-3).
       3. Speculative generation comparison for text, image, audio, and video.
     """
-    print("\n--- Section 1: Parameter count ---")
+    print("\n--- Parameter count ---")
     kh_params = _count_keras_hub_assistant_params(kh_assistant)
     hf_params = hf_data["param_count"]
     print(f"   KH params: {kh_params:,}")
@@ -1091,7 +1145,7 @@ def _verify_assistant_mode(
     np.testing.assert_equal(kh_params, hf_params)
     print("✓ Parameter counts match.")
 
-    print("\n--- Section 2: Logit numerics ---")
+    print("\n--- Logit numerics ---")
     input_ids = hf_data["input_ids"]  # (1, seq_len) numpy
     shared_kv_states = hf_data[
         "shared_kv_states"
@@ -1179,14 +1233,13 @@ def _verify_assistant_mode(
     )
     print("✓ Logits within tolerance (atol=1e-3, rtol=1e-3).")
 
-    # ── Section 3: Speculative generation comparison ────────────────────────
     if skip_generate or keras_hub_target_preset is None:
         print(
             "\n--- Generation Comparison: SKIPPED "
             "(--skip_generate or no target preset) ---"
         )
     else:
-        print("\n--- Section 3: Speculative generation ---")
+        print("\n--- Speculative generation ---")
 
         # Load the KH target model once for all modality comparisons.
         kh_target = keras_hub.models.Gemma4CausalLM.from_preset(
@@ -1291,13 +1344,12 @@ def _verify_model(
 ):
     """Run all four verification stages and return the assembled
     Gemma4CausalLM."""
-    # ── 1. Parameter count ────────────────────────────────────────────────────
+
     kh_params = _count_keras_hub_params(backbone)
     hf_params = hf_data_image["param_count"]
     np.testing.assert_equal(kh_params, hf_params)
     print(f"\n✓ Parameter count: {kh_params:,}")
 
-    # ── 2. Token ID verification (all modalities) ─────────────────────────────
     print("\n--- Token ID Verification ---")
 
     _test_token_ids(
@@ -1355,7 +1407,6 @@ def _verify_model(
         preprocessor.num_frames_per_video = saved_num_frames_per_video
         preprocessor.packer.sequence_length = saved_packer_seq_len
 
-    # ── 3. Numerics / logit verification ──────────────────────────────────────
     print("\n--- Numerics Verification ---")
 
     # Text: token IDs match HF so feed through KH preprocessor directly.
@@ -1420,12 +1471,14 @@ def _verify_model(
             },
             sequence_length=hf_video_seq_len + 1,
         )
-        # Test 1: end-to-end with KH preprocessor.
+        # Test 1: end-to-end with KH preprocessor. Not strict: KH and HF
+        # resize/normalize the frames differently (see above).
         _test_numerics(
             "video (KH preproc)",
             backbone,
             kh_inputs_video,
             hf_data_video["logits"],
+            strict=False,
         )
         # Test 2: inject HF vision-encoder outputs to verify decoder
         # correctness.
@@ -1448,7 +1501,6 @@ def _verify_model(
         preprocessor.num_frames_per_video = saved_num_frames_per_video
         preprocessor.packer.sequence_length = saved_packer_seq_len
 
-    # ── 4. Generation comparison (all modalities) ─────────────────────────────
     # The final logit soft-cap is applied by the backbone, so it is not passed
     # to the task again.
     gemma4_lm = keras_hub.models.Gemma4CausalLM(
@@ -1462,27 +1514,14 @@ def _verify_model(
         return gemma4_lm
 
     print("\n--- Generation Comparison ---")
-    _test_generate(
-        "text", gemma4_lm, PROMPT_TEXT, hf_data_text["generated_text"]
-    )
-
-    preprocessor.num_vision_tokens_per_image = actual_num_tokens
-    _test_generate(
-        "image",
-        gemma4_lm,
-        PROMPT_IMAGE,
-        hf_data_image["generated_text"],
-        images=raw_image,
-    )
-    preprocessor.num_vision_tokens_per_image = saved_num_tokens
+    # Text, image and audio generate from the HF-processed inputs, so the
+    # outputs must match token for token.
+    _test_generate_from_hf_inputs("text", gemma4_lm, hf_data_text, tokenizer)
+    _test_generate_from_hf_inputs("image", gemma4_lm, hf_data_image, tokenizer)
 
     if is_audio_model and hf_data_audio is not None:
-        _test_generate(
-            "audio",
-            gemma4_lm,
-            PROMPT_AUDIO,
-            hf_data_audio["generated_text"],
-            audio=raw_audio,
+        _test_generate_from_hf_inputs(
+            "audio", gemma4_lm, hf_data_audio, tokenizer
         )
 
     if is_video_model and hf_data_video is not None:
@@ -1626,7 +1665,6 @@ def main(_):
         )
         return
 
-    # --- Non-assistant path (unchanged from master) ---
     hf_data_text, hf_data_image, hf_data_audio, hf_data_video = (
         _precompute_all_hf_outputs(
             hf_model,
