@@ -7,10 +7,15 @@ import numpy as np
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.models.rwkv7.rwkv7_backbone import RWKV7Backbone
 from keras_hub.src.tokenizers import tokenizer
-from keras_hub.src.utils.tensor_utils import assert_tf_installed
+from keras_hub.src.utils.tensor_utils import canonicalize_python_string_inputs
+from keras_hub.src.utils.tensor_utils import canonicalize_python_token_inputs
+from keras_hub.src.utils.tensor_utils import (
+    convert_preprocessing_outputs_python,
+)
 from keras_hub.src.utils.tensor_utils import is_int_dtype
 from keras_hub.src.utils.tensor_utils import is_string_dtype
 from keras_hub.src.utils.tensor_utils import preprocessing_function
+from keras_hub.src.utils.tensor_utils import restore_outer_shape
 from keras_hub.src.utils.tensor_utils import tensor_to_list
 from keras_hub.src.utils.tensor_utils import tf
 
@@ -257,8 +262,6 @@ class RWKVTokenizer(tokenizer.Tokenizer):
                 "Output dtype must be an integer type or a string. "
                 f"Received: dtype={dtype}"
             )
-        # `tokenize` and `detokenize` are implemented with TensorFlow ops only.
-        assert_tf_installed("RWKVTokenizer")
 
         super().__init__(dtype=dtype, **kwargs)
 
@@ -329,7 +332,7 @@ class RWKVTokenizer(tokenizer.Tokenizer):
             Current vocabulary list.
         """
         self._check_vocabulary()
-        return tensor_to_list(self.vocabulary)
+        return list(self.vocabulary)
 
     def id_to_token(self, id):
         """Convert token ID to string representation.
@@ -371,7 +374,7 @@ class RWKVTokenizer(tokenizer.Tokenizer):
         return config
 
     @preprocessing_function
-    def tokenize(self, inputs):
+    def _tokenize_tf(self, inputs):
         self._check_vocabulary()
 
         if not tf.executing_eagerly() and tf.is_tensor(inputs):
@@ -449,8 +452,43 @@ class RWKVTokenizer(tokenizer.Tokenizer):
         else:
             return tf.ragged.constant(tokens, dtype=self.compute_dtype)
 
+    def _tokenize_python(self, inputs):
+        inputs, batched, outer_shape = canonicalize_python_string_inputs(
+            inputs, errors="ignore"
+        )
+        tokens = self._tokenizer.encode(inputs)
+
+        if is_string_dtype(self.dtype):
+            result = [
+                [
+                    self.id_to_token(i).decode("utf-8", errors="replace")
+                    for i in ts
+                ]
+                for ts in tokens
+            ]
+            if outer_shape is not None:
+                return restore_outer_shape(result, outer_shape)
+            if not batched:
+                return result[0]
+            return result
+
+        if outer_shape is not None:
+            return restore_outer_shape(tokens, outer_shape)
+        if not batched:
+            return convert_preprocessing_outputs_python(
+                np.array(tokens[0], dtype=self.compute_dtype)
+            )
+        return tokens
+
+    def tokenize(self, inputs):
+        self._check_vocabulary()
+        if self._use_tf_workflow():
+            return self._tokenize_tf(inputs)
+        else:
+            return self._tokenize_python(inputs)
+
     @preprocessing_function
-    def detokenize(self, inputs):
+    def _detokenize_tf(self, inputs):
         """Convert tokens back to text.
 
         Args:
@@ -476,6 +514,32 @@ class RWKVTokenizer(tokenizer.Tokenizer):
         result = self._tokenizer.decode(strip_zero_inputs)
 
         return tf.convert_to_tensor(result, dtype=tf.string)
+
+    def _detokenize_python(self, inputs):
+        if (isinstance(inputs, (list, tuple)) and len(inputs) == 0) or (
+            hasattr(inputs, "shape")
+            and len(inputs.shape) > 0
+            and inputs.shape[0] == 0
+        ):
+            return []
+        seqs, _ = canonicalize_python_token_inputs(inputs)
+        strip_zero_inputs = [[x for x in seq if x != 0] for seq in seqs]
+        return self._tokenizer.decode(strip_zero_inputs)
+
+    def detokenize(self, inputs):
+        """Convert tokens back to text.
+
+        Args:
+            inputs: Tokens to convert.
+
+        Returns:
+            Detokenized text.
+        """
+        self._check_vocabulary()
+        if self._use_tf_workflow():
+            return self._detokenize_tf(inputs)
+        else:
+            return self._detokenize_python(inputs)
 
     def compute_output_spec(self, input_spec):
         """Compute output specification.
