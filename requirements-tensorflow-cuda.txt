@@ -3,7 +3,7 @@
 # the L4 GPU CI runner with "No GPUs discovered", and `2.22.0` aborts in XLA
 # GPU (`AlgebraicSimplifierVisitor::HandleReduceWindow` CHECK failure) on
 # `DiffusionGemmaBlockDiffusionLMTest::test_generate_passes_stop_token_ids_to_postprocess_none`.
-# `2.22.1` has the XLA fix.
+# That test passes on `2.22.1`.
 tensorflow[and-cuda]==2.22.1
 # `tensorflow-text` must match the TF minor version.
 tensorflow-text==2.22.0
