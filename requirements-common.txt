@@ -6,7 +6,8 @@ regex==2026.12.19
 rich==15.0.0
 kagglehub==1.0.3
 kagglesdk==0.1.40
-tokenizers==1.0.0
+# Held below 1.0: `transformers==5.27.1` requires `tokenizers<0.24`.
+tokenizers==0.23.3
 sentencepiece==0.2.3
 # Tooling deps.
 pre-commit==4.7.0
