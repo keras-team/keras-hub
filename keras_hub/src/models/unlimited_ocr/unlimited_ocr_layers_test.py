@@ -253,16 +253,33 @@ class UnlimitedOCRExpertsTest(TestCase):
         gate_up = ops.matmul(hidden_states, layer.gate_up_kernel[0])
         gate, up = ops.split(gate_up, 2, axis=-1)
         activated = ops.cast(ops.silu(ops.cast(gate, "float32")), "bfloat16")
-        expected = ops.matmul(up * activated, layer.down_kernel[0])
+        expected_dense = ops.matmul(up * activated, layer.down_kernel[0])
         dense = layer(x, routing_weights)
-        gathered = layer(x, routing_weights, np.zeros((64, 1), "int32"))
-        for output in (dense, gathered):
-            self.assertAllClose(
-                ops.cast(output, "float32"),
-                ops.cast(expected, "float32"),
-                atol=1e-6,
-                rtol=1e-6,
-            )
+        self.assertAllClose(
+            ops.cast(dense, "float32"),
+            ops.cast(expected_dense, "float32"),
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
+        top_indices = np.zeros((64, 1), "int32")
+        selected_gate_up = ops.take(
+            layer.gate_up_kernel, top_indices[:, 0], axis=0
+        )
+        selected_down = ops.take(layer.down_kernel, top_indices[:, 0], axis=0)
+        gate_up = ops.einsum("th,thf->tf", hidden_states, selected_gate_up)
+        gate, up = ops.split(gate_up, 2, axis=-1)
+        activated = ops.cast(ops.silu(ops.cast(gate, "float32")), "bfloat16")
+        expected_gathered = ops.einsum(
+            "ti,tih->th", up * activated, selected_down
+        )
+        gathered = layer(x, routing_weights, top_indices)
+        self.assertAllClose(
+            ops.cast(gathered, "float32"),
+            ops.cast(expected_gathered, "float32"),
+            atol=1e-6,
+            rtol=1e-6,
+        )
 
 
 class UnlimitedOCRResizeTest(TestCase):

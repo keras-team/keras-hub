@@ -44,19 +44,21 @@ class RandomSwap(PreprocessingLayer):
             with another random token.
         max_swaps: The maximum number of swaps to be performed.
         skip_list: A list of token values that should not be considered
-            candidates for deletion.
+            candidates for swapping.
         skip_fn: A function that takes as input a scalar tensor token and
             returns as output a scalar tensor True/False value. A value of
             True indicates that the token should not be considered a
-            candidate for deletion. This function must be tracable--it
-            should consist of tensorflow operations. Setting this forces the
-            layer onto the TensorFlow code path, which cannot run in a Grain
-            worker; prefer `skip_py_fn`.
-        skip_py_fn: A function that takes as input a python token value and
-            returns as output `True` or `False`. A value of True
-            indicates that should not be considered a candidate for deletion.
-            Unlike the `skip_fn` argument, this argument need not be
-            tracable--it can be any python function.
+            candidate for swapping. This function must be traceable--it
+            should consist of TensorFlow operations. Requires TensorFlow and
+            forces the layer onto the TensorFlow code path, which cannot run
+            in a Grain worker; use `skip_py_fn` instead to run without
+            TensorFlow.
+        skip_py_fn: A function that takes as input a Python token value and
+            returns as output `True` or `False`. A value of `True`
+            indicates that the token should not be considered a candidate for
+            swapping. Unlike `skip_fn`, this can be any Python function; it
+            runs on the pure Python code path by default (without requiring
+            TensorFlow) and also works in `tf.data` pipelines.
         seed: A seed for the random number generator.
 
     Call arguments:
@@ -180,7 +182,10 @@ class RandomSwap(PreprocessingLayer):
             # `skip_fn` consists of TensorFlow ops, so the layer can only run
             # on the TensorFlow path. Check up front rather than failing
             # cryptically on first call.
-            assert_tf_installed(f"{self.__class__.__name__} with `skip_fn`")
+            assert_tf_installed(
+                f"{self.__class__.__name__} with `skip_fn` "
+                "(use `skip_py_fn` to run without TensorFlow)"
+            )
 
         self._skip_set = (
             {

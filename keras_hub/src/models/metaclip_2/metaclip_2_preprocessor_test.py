@@ -13,10 +13,10 @@ from keras_hub.src.models.metaclip_2.metaclip_2_image_converter import (
 from keras_hub.src.models.metaclip_2.metaclip_2_tokenizer import (
     MetaCLIP2Tokenizer,
 )
+from keras_hub.src.tests import image_text_preprocessor_test_utils
 from keras_hub.src.tests.test_case import TestCase
 
 
-@pytest.mark.requires_tf
 class MetaCLIP2CausalLMPreprocessorTest(TestCase):
     def setUp(self):
         # Use the XLM-RoBERTa test vocab since MetaCLIP 2 uses XLM-V
@@ -57,13 +57,65 @@ class MetaCLIP2CausalLMPreprocessorTest(TestCase):
         preprocessor = MetaCLIP2CausalLMPreprocessor(
             **self.init_kwargs, to_lower=True
         )
-        output = preprocessor(
-            {
-                "prompts": ["THE QUICK BROWN FOX"],
-                "images": np.ones((1, 64, 64, 3), dtype="float32"),
-            }
+        raw = {
+            "prompts": ["THE QUICK BROWN FOX", "CAFÉ"],
+            "images": np.ones((2, 64, 64, 3), dtype="float32"),
+        }
+        lower_raw = {
+            "prompts": ["the quick brown fox", "cafÉ"],
+            "images": raw["images"],
+        }
+        output = preprocessor(raw)
+        lower_output = preprocessor(lower_raw)
+        self.assertEqual(output["token_ids"].shape, (2, 16))
+        self.assertAllEqual(output["token_ids"], lower_output["token_ids"])
+
+        seen, (_, y_out, sw_out) = (
+            image_text_preprocessor_test_utils.capture_tokenizer_prompts(
+                preprocessor, [raw], y=[1, 0], sample_weight=[1.0, 2.0]
+            )
         )
-        self.assertEqual(output["token_ids"].shape, (1, 16))
+        self.assertEqual(seen, [["the quick brown fox", "cafÉ"]])
+        self.assertAllEqual(y_out, [1, 0])
+        self.assertAllEqual(sw_out, [1.0, 2.0])
+
+        no_lower = MetaCLIP2CausalLMPreprocessor(
+            **self.init_kwargs, to_lower=False
+        )
+        seen, res = (
+            image_text_preprocessor_test_utils.capture_tokenizer_prompts(
+                no_lower, [{"prompts": ["CAFÉ"], "images": None}]
+            )
+        )
+        self.assertIsNone(res["images"])
+        self.assertEqual(seen, [["CAFÉ"]])
+        image_text_preprocessor_test_utils.assert_prompt_and_numeric_inputs(
+            self,
+            MetaCLIP2CausalLMPreprocessor,
+            self.init_kwargs,
+            ["THE QUICK", "BROWN FOX"],
+            disabled=no_lower,
+        )
+
+    def test_invalid_prompts(self):
+        regular = MetaCLIP2CausalLMPreprocessor(**self.init_kwargs)
+        image_text_preprocessor_test_utils.assert_invalid_bytes(self, regular)
+        image_text_preprocessor_test_utils.assert_none_images_converter_call(
+            self,
+            MetaCLIP2CausalLMPreprocessor,
+            self.init_kwargs,
+            "the quick brown fox",
+        )
+
+    @pytest.mark.requires_tf
+    def test_tf_workflow_routing(self):
+        image_text_preprocessor_test_utils.assert_tf_inputs_and_routing(
+            self,
+            MetaCLIP2CausalLMPreprocessor,
+            self.init_kwargs,
+            ["the quick brown fox", "the fox slept"],
+            disable_norm_kwargs={"to_lower": False},
+        )
 
     def test_start_end_tokens(self):
         preprocessor = MetaCLIP2CausalLMPreprocessor(**self.init_kwargs)

@@ -97,6 +97,18 @@ class RandomDeletionTest(TestCase):
         output = tf.strings.reduce_join(augmented, separator=" ", axis=-1)
         self.assertAllEqual(output, exp_output)
 
+    def test_python_skip_options(self):
+        inputs = [["Hey", "I", "like"], ["Keras", "and", "Tensorflow"]]
+        expected = [["like"], ["Tensorflow"]]
+        augmenter = RandomDeletion(rate=1.0, skip_list=["Tensorflow", "like"])
+        self.assertEqual(augmenter(inputs), expected)
+
+        def skip_py_fn(word):
+            return word in ("Tensorflow", "like")
+
+        augmenter = RandomDeletion(rate=1.0, skip_py_fn=skip_py_fn)
+        self.assertEqual(augmenter(inputs), expected)
+
     @pytest.mark.requires_tf
     def test_augment_first_batch_second(self):
         # Only skip_fn/skip_py_fn are covered; the no-skip path is already
@@ -265,5 +277,7 @@ class RandomDeletionTest(TestCase):
             return tf.equal(word, "like")
 
         with mock.patch.object(tensor_utils, "tf", None):
-            with self.assertRaisesRegex(ImportError, "requires `tensorflow`"):
+            with self.assertRaisesRegex(
+                ImportError, "skip_py_fn.*requires `tensorflow`"
+            ):
                 RandomDeletion(rate=0.5, max_deletions=1, skip_fn=skip_fn)
