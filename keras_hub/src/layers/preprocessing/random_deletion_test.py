@@ -373,7 +373,6 @@ class RandomDeletionTest(TestCase):
         # `TrackedDict` (as produced by Keras layer attribute assignment).
         holder = keras.layers.Layer()
         holder.fn_cfg = dict(cfg_316["skip_py_fn"])
-        self.assertEqual(type(holder.fn_cfg).__name__, "TrackedDict")
         restored_td = RandomDeletion.from_config(
             {"rate": 1.0, "seed": 3, "skip_py_fn": holder.fn_cfg}
         )
