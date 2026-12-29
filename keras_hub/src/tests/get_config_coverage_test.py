@@ -89,6 +89,7 @@ KNOWN_GAPS = {
         "Gemma4VisionAttention": ["use_clipped_linears"],
     },
     "keras_hub.src.models.gemma4.gemma4_causal_lm": {
+        # Deprecated: drop this entry with the argument; don't serialize it.
         "Gemma4CausalLM": ["final_logit_cap"],
     },
     "keras_hub.src.models.gemma4.gemma4_decoder_block": {
