@@ -162,6 +162,11 @@ class RWKV7CausalLMPreprocessor(CausalLMPreprocessor):
         generate_length = sequence_length
         if sequence_length is None:
             raise ValueError("`sequence_length` must be specified.")
+        if generate_length < 0:
+            raise ValueError(
+                "`sequence_length` must be non-negative. "
+                f"Received: sequence_length={generate_length}"
+            )
         sequence_length = self.sequence_length
 
         x, _, outer_shape = canonicalize_python_string_inputs(
@@ -172,21 +177,28 @@ class RWKV7CausalLMPreprocessor(CausalLMPreprocessor):
                 "Input to `generate_preprocess` must be a scalar string or a "
                 f"1-D batch of strings. Received outer shape: {outer_shape}"
             )
+        if not x:
+            raise ValueError(
+                "Input to `generate_preprocess` cannot be an empty batch."
+            )
 
         tokens = [
             t if isinstance(t, list) else convert_to_numpy(t).tolist()
             for t in self.tokenizer(x)
         ]
         x = [t[-sequence_length:] for t in tokens]
-        y = np.zeros((len(x), generate_length), dtype="int32")
+        if any(len(t) == 0 for t in x):
+            raise ValueError(
+                "Input prompt cannot be empty or tokenize to empty tokens."
+            )
         # Utilize RNN characteristics where prefill and decode are two sequences
         # But the first token of decode should be the last token of prefill
-        start_token = np.array([[t[-1]] for t in x], dtype="int32")
+        y = np.zeros((len(x), generate_length + 1), dtype="int32")
+        y[:, 0] = [t[-1] for t in x]
         x = [t[:-1] if len(t) > 1 else [0] for t in x]
         token_ids, input_padding_mask = self.packer(
             x, sequence_length=sequence_length, add_end_value=False
         )
-        y = np.concatenate([start_token, y], axis=1)
         padding_mask = np.not_equal(y, 0)
 
         return convert_preprocessing_outputs_python(

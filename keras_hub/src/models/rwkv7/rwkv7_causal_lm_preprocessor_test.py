@@ -116,6 +116,20 @@ class RWKV7CausalLMPreprocessorTest(TestCase):
             ValueError, "`sequence_length` must be specified."
         ):
             preprocessor.generate_preprocess(self.input_data)
+        for n in (-1, -2):
+            with self.assertRaisesRegex(ValueError, "non-negative"):
+                preprocessor.generate_preprocess(
+                    self.input_data, sequence_length=n
+                )
+
+        for empty_prompt in ([""], "", ["the", ""]):
+            with self.assertRaisesRegex(ValueError, "prompt cannot be empty"):
+                preprocessor.generate_preprocess(
+                    empty_prompt, sequence_length=4
+                )
+        for empty_batch in ([], (), np.array([], dtype=str)):
+            with self.assertRaisesRegex(ValueError, "empty batch"):
+                preprocessor.generate_preprocess(empty_batch, sequence_length=4)
 
     def test_generate_postprocess(self):
         input_tokens = {
@@ -284,6 +298,26 @@ class RWKV7CausalLMPreprocessorTest(TestCase):
             self.assertAllEqual(
                 x["token_ids"],
                 [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 6, 1]],
+            )
+            uneven_ds = (
+                tf.data.Dataset.from_tensor_slices(["the python code", "the"])
+                .batch(2)
+                .map(preprocessor)
+            )
+            uneven_x, uneven_y, _ = next(iter(uneven_ds))
+            self.assertAllEqual(
+                uneven_x["token_ids"],
+                [
+                    [0] * 12 + [3, 1, 6, 1],
+                    [0] * 16,
+                ],
+            )
+            self.assertAllEqual(
+                uneven_y,
+                [
+                    [0] * 11 + [3, 1, 6, 1, 7],
+                    [0] * 15 + [3],
+                ],
             )
 
         tf_preprocessor = RWKV7CausalLMPreprocessor(

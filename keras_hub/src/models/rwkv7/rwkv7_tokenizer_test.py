@@ -58,6 +58,16 @@ class RWKVTokenizerTest(TestCase):
         self.assertEqual(
             str_tokenizer(["hello world"]), [["hello", " ", "world"]]
         )
+        self.assertEqual(
+            str_tokenizer([["hello world"], ["the python"]]),
+            [[["hello", " ", "world"]], [["the", " ", "python"]]],
+        )
+
+        one_based_str = RWKVTokenizer(
+            vocabulary=["1 'a' 1", "2 'b' 1"], dtype="string"
+        )
+        self.assertEqual(one_based_str("b"), ["b"])
+        self.assertEqual(one_based_str.id_to_token(2), b"b")
 
     def test_tokenize_list(self):
         result = self.tokenizer(["hello world", "the python code"])
@@ -114,6 +124,12 @@ class RWKVTokenizerTest(TestCase):
             self.tokenizer.id_to_token(100)
         with self.assertRaises(ValueError):
             self.tokenizer.id_to_token(-1)
+
+        one_based = RWKVTokenizer(vocabulary=["1 'a' 1", "2 'b' 1"])
+        with self.assertRaises(ValueError):
+            one_based.id_to_token(0)
+        with self.assertRaises(ValueError):
+            one_based.id_to_token(3)
 
     def test_config(self):
         self.run_serialization_test(self.tokenizer)
@@ -189,6 +205,16 @@ class RWKVTokenizerTest(TestCase):
                 tf_tokenizer.detokenize([[5, 1, 6, 0]]), ["hello world"]
             )
 
+        tf_one_based = RWKVTokenizer(
+            vocabulary=["1 'a' 1", "2 'b' 1"],
+            dtype="string",
+            _allow_python_workflow=False,
+        )
+        with mock.patch.object(
+            tf_one_based, "_tokenize_python", side_effect=AssertionError
+        ):
+            self.assertEqual(tf_one_based("b"), ["b"])
+
         with mock.patch.object(
             self.tokenizer, "_tokenize_python", side_effect=AssertionError
         ):
@@ -198,6 +224,14 @@ class RWKVTokenizerTest(TestCase):
             self.assertAllEqual(
                 list(ds.as_numpy_iterator()), [[5, 1, 6], [2, 1, 7]]
             )
+            uneven_ds = (
+                tf.data.Dataset.from_tensor_slices(["hello world", "the"])
+                .batch(2)
+                .map(self.tokenizer)
+            )
+            uneven_batch = next(iter(uneven_ds))
+            self.assertIsInstance(uneven_batch, tf.RaggedTensor)
+            self.assertEqual(uneven_batch.to_list(), [[5, 1, 6], [2]])
 
     @pytest.mark.requires_tf
     def test_tf_data_map_string_dtype(self):
@@ -220,3 +254,21 @@ class RWKVTokenizerTest(TestCase):
         self.assertEqual(
             batched, [[["hello", " ", "world"], ["the", " ", "python"]]]
         )
+        uneven_ds = tf.data.Dataset.from_tensor_slices(["hello world", "the"])
+        uneven_batched = [
+            [[x.decode("utf-8") for x in row] for row in batch]
+            for batch in uneven_ds.batch(2)
+            .map(str_tokenizer)
+            .as_numpy_iterator()
+        ]
+        self.assertEqual(uneven_batched, [[["hello", " ", "world"], ["the"]]])
+
+        one_based_str = RWKVTokenizer(
+            vocabulary=["1 'a' 1", "2 'b' 1"], dtype="string"
+        )
+        one_based_ds = tf.data.Dataset.from_tensor_slices(["b", "ab"])
+        one_based_out = [
+            [x.decode("utf-8") for x in row]
+            for row in one_based_ds.map(one_based_str).as_numpy_iterator()
+        ]
+        self.assertEqual(one_based_out, [["b"], ["a", "b"]])

@@ -344,11 +344,8 @@ class RWKVTokenizer(tokenizer.Tokenizer):
             String representation of token.
         """
         self._check_vocabulary()
-        if id >= self.vocabulary_size() or id < 0:
-            raise ValueError(
-                f"`id` must be in range [0, {self.vocabulary_size() - 1}]. "
-                f"Received: {id}"
-            )
+        if id not in self._tokenizer.idx2token:
+            raise ValueError(f"`id` must be in the vocabulary. Received: {id}")
         return self._tokenizer.idx2token[id]
 
     def token_to_id(self, token):
@@ -401,34 +398,27 @@ class RWKVTokenizer(tokenizer.Tokenizer):
                 else:
                     return tf.constant(tokens[0], dtype=self.compute_dtype)
 
+            out_dtype = (
+                tf.string if is_string_dtype(self.dtype) else self.compute_dtype
+            )
+
+            def _py_tokenize(x):
+                out = tf.py_function(tokenize_wrapper, [x], Tout=out_dtype)
+                out.set_shape([None])
+                return out
+
             if inputs.shape.rank == 0:
-                output = tf.py_function(
-                    tokenize_wrapper,
-                    [inputs],
-                    Tout=tf.string
-                    if is_string_dtype(self.dtype)
-                    else self.compute_dtype,
-                )
-                output.set_shape([None])
-                return output
+                return _py_tokenize(inputs)
             else:
-                output = tf.map_fn(
-                    lambda x: tf.py_function(
-                        tokenize_wrapper,
-                        [x],
-                        Tout=tf.string
-                        if is_string_dtype(self.dtype)
-                        else self.compute_dtype,
-                    ),
+                return tf.map_fn(
+                    _py_tokenize,
                     inputs,
-                    fn_output_signature=tf.TensorSpec(
-                        [None],
-                        dtype=tf.string
-                        if is_string_dtype(self.dtype)
-                        else self.compute_dtype,
+                    fn_output_signature=tf.RaggedTensorSpec(
+                        shape=[None],
+                        dtype=out_dtype,
+                        ragged_rank=0,
                     ),
                 )
-                return output
 
         if tf.is_tensor(inputs):
             inputs = tensor_to_list(inputs)
@@ -466,19 +456,18 @@ class RWKVTokenizer(tokenizer.Tokenizer):
                 ]
                 for ts in tokens
             ]
-            if outer_shape is not None:
-                return restore_outer_shape(result, outer_shape)
-            if not batched:
-                return result[0]
-            return result
+        else:
+            result = tokens
 
         if outer_shape is not None:
-            return restore_outer_shape(tokens, outer_shape)
+            return restore_outer_shape(result, outer_shape)
         if not batched:
+            if is_string_dtype(self.dtype):
+                return result[0]
             return convert_preprocessing_outputs_python(
-                np.array(tokens[0], dtype=self.compute_dtype)
+                np.array(result[0], dtype=self.compute_dtype)
             )
-        return tokens
+        return result
 
     def tokenize(self, inputs):
         self._check_vocabulary()
