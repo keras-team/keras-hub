@@ -9,6 +9,7 @@ import re
 
 import keras
 from absl import logging
+from keras.src.utils import file_utils
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.utils import tensor_utils
@@ -296,21 +297,27 @@ def tf_copy_gfile_to_cache(preset, path):
     if not os.path.exists(local_path):
         print_msg(f"Downloading data from {url}")
         try:
-            import tensorflow as tf
-
             os.makedirs(os.path.dirname(local_path), exist_ok=True)
-            tf.io.gfile.copy(url, local_path)
+            file_utils.copy(url, local_path)
         except Exception as e:
-            # gfile.copy will leave an empty file after an error.
-            # Work around this bug.
-            os.remove(local_path)
-            if isinstance(
-                e, (tf.errors.PermissionDeniedError, tf.errors.NotFoundError)
+            # gfile.copy can leave an empty file after an error.
+            # Work around this bug without masking errors before creation.
+            if os.path.exists(local_path):
+                os.remove(local_path)
+            if isinstance(e, (FileNotFoundError, PermissionError)) or (
+                tensor_utils.tf is not None
+                and isinstance(
+                    e,
+                    (
+                        tensor_utils.tf.errors.PermissionDeniedError,
+                        tensor_utils.tf.errors.NotFoundError,
+                    ),
+                )
             ):
                 raise FileNotFoundError(
                     f"`{path}` doesn't exist in preset directory `{preset}`.",
                 ) from e
-            raise e
+            raise
 
     return local_path
 

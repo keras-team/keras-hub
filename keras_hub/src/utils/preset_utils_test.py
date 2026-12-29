@@ -6,6 +6,7 @@ from unittest import mock
 import keras
 import pytest
 from absl.testing import parameterized
+from keras.src.utils import file_utils
 
 from keras_hub.src.models.albert.albert_text_classifier import (
     AlbertTextClassifier,
@@ -16,6 +17,7 @@ from keras_hub.src.models.gemma.gemma_backbone import GemmaBackbone
 from keras_hub.src.models.preprocessor import Preprocessor
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.tokenizers.tokenizer import Tokenizer
+from keras_hub.src.utils import tensor_utils
 from keras_hub.src.utils.keras_utils import sharded_weights_available
 from keras_hub.src.utils.preset_utils import CONFIG_FILE
 from keras_hub.src.utils.preset_utils import get_file
@@ -302,3 +304,57 @@ class PresetUtilsTest(TestCase):
         self.assertEqual(
             copy_url, "gs://bucket/model/assets/tokenizer/vocabulary.txt"
         )
+
+    def test_tf_copy_gfile_to_cache_without_tf_uses_file_utils(self):
+        keras_home = self.get_temp_dir()
+        with (
+            mock.patch.object(tensor_utils, "tf", None),
+            mock.patch.object(file_utils, "copy") as mock_copy,
+            mock.patch.dict("os.environ", {"KERAS_HOME": keras_home}),
+        ):
+            local_path = tf_copy_gfile_to_cache(
+                "gs://bucket/model", "config.json"
+            )
+        mock_copy.assert_called_once_with(
+            "gs://bucket/model/config.json", local_path
+        )
+
+    @parameterized.parameters(FileNotFoundError, PermissionError)
+    def test_tf_copy_gfile_to_cache_without_tf_maps_missing_errors(
+        self, error_cls
+    ):
+        keras_home = self.get_temp_dir()
+        with (
+            mock.patch.object(tensor_utils, "tf", None),
+            mock.patch.object(
+                file_utils, "copy", side_effect=error_cls("denied or missing")
+            ),
+            mock.patch.dict("os.environ", {"KERAS_HOME": keras_home}),
+            self.assertRaisesRegex(
+                FileNotFoundError, "doesn't exist in preset directory"
+            ),
+        ):
+            tf_copy_gfile_to_cache("gs://bucket/model", "missing.json")
+
+    @parameterized.parameters(False, True)
+    def test_tf_copy_gfile_to_cache_does_not_mask_error(self, create_partial):
+        keras_home = self.get_temp_dir()
+        created = []
+
+        def _failing_copy(src, dst):
+            del src
+            if create_partial:
+                with open(dst, "wb") as f:
+                    f.write(b"")
+                created.append(dst)
+            raise RuntimeError("boom")
+
+        with (
+            mock.patch.object(tensor_utils, "tf", None),
+            mock.patch.object(file_utils, "copy", side_effect=_failing_copy),
+            mock.patch.dict("os.environ", {"KERAS_HOME": keras_home}),
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            tf_copy_gfile_to_cache("gs://bucket/model", "broken.json")
+        for path in created:
+            self.assertFalse(os.path.exists(path))
