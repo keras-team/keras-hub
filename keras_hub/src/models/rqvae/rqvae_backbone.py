@@ -140,7 +140,7 @@ class RQVAEBackbone(Backbone):
 
     def compute_loss(self, x, y, y_pred, sample_weight=None):
         reconstructions = y_pred["reconstructions"]
-        quantization_loss = y_pred["quantization_loss"]
+        quantization_loss = ops.reshape(y_pred["quantization_loss"], ())
         target = y if y is not None else x
         reconstruction_loss = (
             ops.mean((reconstructions - target) ** 2) / self.data_variance
