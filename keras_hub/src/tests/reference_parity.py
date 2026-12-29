@@ -467,9 +467,13 @@ def check_negative_control(backbone, task, inputs, reference, padding_mask):
 
     Returns `(error, problems)`: the largest error with the rows rolled, and
     a problem if the comparison is invalid or not above
-    `NEGATIVE_CONTROL_MIN_ERROR`.
+    `NEGATIVE_CONTROL_MIN_ERROR`. If the backbone has no token embedding,
+    returns `0.0` and reports the missing layer.
     """
-    embeddings = backbone.token_embedding.embeddings
+    token_embedding = backbone.token_embedding
+    if token_embedding is None:
+        return 0.0, ["negative control: backbone has no token embedding."]
+    embeddings = token_embedding.embeddings
     original = np.array(keras.ops.convert_to_numpy(embeddings.value))
     embeddings.assign(np.roll(original, 1, axis=0))
     try:

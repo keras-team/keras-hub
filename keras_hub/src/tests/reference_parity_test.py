@@ -269,6 +269,16 @@ class ReferenceParityTest(TestCase):
             keras.ops.convert_to_numpy(embeddings.value), original
         )
 
+    def test_negative_control_without_token_embedding(self):
+        backbone = mock.Mock(token_embedding=None)
+        error, problems = reference_parity.check_negative_control(
+            backbone, None, {}, {}, None
+        )
+        self.assertEqual(error, 0.0)
+        self.assertEqual(
+            problems, ["negative control: backbone has no token embedding."]
+        )
+
     def test_reference_outputs_skips_head_when_not_requested(self):
         import torch
 
