@@ -1,3 +1,5 @@
+import math
+
 import pytest
 from keras import ops
 
@@ -49,6 +51,15 @@ class RQVAEBackboneTest(TestCase):
             run_mixed_precision_check=False,
             run_quantization_check=False,  # Skip for now
         )
+
+    def test_fit_returns_scalar_loss(self):
+        model = RQVAEBackbone(**self.init_kwargs)
+        model.compile(optimizer="adam")
+        history = model.fit(
+            self.input_data, batch_size=1, epochs=1, verbose=0
+        )
+        self.assertLen(history.history["loss"], 1)
+        self.assertTrue(math.isfinite(history.history["loss"][0]))
 
     @pytest.mark.large
     def test_saved_model(self):
