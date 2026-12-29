@@ -33,20 +33,15 @@ from keras_hub.src.models.backbone import Backbone
 # noise: that is what their known epsilon defects leave, the same on every
 # backend, and it drops to 2.3e-6 and 1.6e-6 once the defect is fixed.
 PARITY_THRESHOLD = 1e-4
-# The negative control must move the outputs by more than this. The smallest
-# value measured over the parity tests of 18 families was 0.3.
+# The negative control must move every output by more than this.
 NEGATIVE_CONTROL_MIN_ERROR = 1e-2
-# The parity checks: "revealing" compares the outputs on the redrawn weights.
-CHECKS = ("revealing",)
-# Where to look first when the outputs differ under a check.
-FAILURE_HINTS = {
-    "revealing": (
-        "Weights drawn at full scale: look for a swapped, transposed or "
-        "mis-split tensor, layers in the wrong order, or a computation that "
-        "differs from transformers (an activation, an attention scale, mask "
-        "or window, a position encoding)."
-    ),
-}
+# Where to look first when the outputs differ.
+FAILURE_HINT = (
+    "Weights drawn at full scale: look for a swapped, transposed or "
+    "mis-split tensor, layers in the wrong order, or a computation that "
+    "differs from transformers (an activation, an attention scale, mask "
+    "or window, a position encoding)."
+)
 # Length of the four input rows, long enough for every padding pattern.
 SEQUENCE_LENGTH = 17
 # Input ids are drawn from [MIN_TOKEN_ID, vocab_size), so that no special
@@ -71,17 +66,14 @@ def judge_checks(comparisons):
     outputs.
 
     Returns:
-        A list of strings: the failures, each with the hint of its check.
+        A list of strings: the failures, each with a hint.
     """
-    failures = []
-    for check in CHECKS:
-        if check not in comparisons:
-            continue
-        failure = check_parity(comparisons[check])
-        hint = FAILURE_HINTS[check]
-        if failure is not None:
-            failures.append(f"{check}: {failure}\n  {hint}")
-    return failures
+    if "revealing" not in comparisons:
+        return []
+    failure = check_parity(comparisons["revealing"])
+    if failure is None:
+        return []
+    return [f"revealing: {failure}\n  {FAILURE_HINT}"]
 
 
 def unit_draw(seed, key, shape):
@@ -121,16 +113,18 @@ def marker_roles(model, directory):
     """
     import torch
 
+    state_keys = set(model.state_dict())
     sources, seen = {}, set()
     with torch.no_grad():
-        for module in model.modules():
+        for module_name, module in model.named_modules():
+            prefix = f"{module_name}." if module_name else ""
             tensors = [
                 ("parameter", name, tensor)
                 for name, tensor in module.named_parameters(recurse=False)
             ] + [
                 ("buffer", name, tensor)
                 for name, tensor in module.named_buffers(recurse=False)
-                if name not in module._non_persistent_buffers_set
+                if prefix + name in state_keys
             ]
             for kind, name, tensor in tensors:
                 if (
@@ -368,10 +362,11 @@ def compare_outputs(keras_outputs, reference_outputs, padding_mask):
         elif name not in keras_outputs:
             comparison[name] = ("missing_keras", None)
         else:
+            reference = reference_outputs[name]
             comparison[name] = per_position_error(
                 keras_outputs[name],
-                reference_outputs[name],
-                None if name == "pooled" else padding_mask,
+                reference,
+                padding_mask if np.ndim(reference) == 3 else None,
             )
     return comparison
 
@@ -419,17 +414,28 @@ def load_model(directory, task_cls=None):
 def describe_load_failure(load_call, error):
     """Describes an exception raised by `from_preset`.
 
-    The last three frames outside this file usually hold the converter line.
+    Prints the exception chain, with up to the last three frames outside
+    this file for each exception.
     """
     import transformers
 
-    frames = [
-        frame
-        for frame in traceback.extract_tb(error.__traceback__)
-        if frame.filename != __file__
-    ]
-    lines = [f"load: `{load_call}` raised {type(error).__name__}: {error}"]
-    lines += [line.rstrip("\n") for line in traceback.format_list(frames[-3:])]
+    lines = []
+    prefix = f"load: `{load_call}` raised "
+    exc = traceback.TracebackException.from_exception(error, compact=True)
+    while exc is not None:
+        lines.append(prefix + "".join(exc.format_exception_only()).rstrip())
+        frames = [frame for frame in exc.stack if frame.filename != __file__]
+        lines += [
+            line.rstrip("\n") for line in traceback.format_list(frames[-3:])
+        ]
+        if exc.__cause__ is not None:
+            exc = exc.__cause__
+            prefix = "Caused by: "
+        elif not exc.__suppress_context__ and exc.__context__ is not None:
+            exc = exc.__context__
+            prefix = "During handling of: "
+        else:
+            exc = None
     lines.append(
         "  The checkpoint was written by `save_pretrained` of transformers "
         f"{transformers.__version__}. No check after the load ran."
@@ -465,8 +471,9 @@ def checked_load(directory, backbone_cls, task_cls):
 def check_negative_control(backbone, task, inputs, reference, padding_mask):
     """Rolls the rows of the token embedding by one and compares again.
 
-    Returns `(error, problems)`: the largest error with the rows rolled, and
-    a problem if the comparison is invalid or not above
+    Returns `(error, problems)`: the smallest per-output error with the rows
+    rolled (or `inf` if the comparison is invalid), and a problem if the
+    comparison is invalid or any output is not above
     `NEGATIVE_CONTROL_MIN_ERROR`. If the backbone has no token embedding,
     returns `0.0` and reports the missing layer.
     """
@@ -481,17 +488,17 @@ def check_negative_control(backbone, task, inputs, reference, padding_mask):
     finally:
         embeddings.assign(original)
     comparison = compare_outputs(rolled, reference, padding_mask)
-    error = largest_error(comparison)
-    if not math.isfinite(error):
-        return error, [
+    if not math.isfinite(largest_error(comparison)):
+        return float("inf"), [
             f"negative control: invalid comparison after rolling "
             f"`{embeddings.path}`: {format_comparison(comparison)}"
         ]
+    name, (_, error) = min(comparison.items(), key=lambda item: item[1][1])
     if error > NEGATIVE_CONTROL_MIN_ERROR:
         return error, []
     return error, [
         f"negative control: rolling the rows of `{embeddings.path}` moved "
-        f"the outputs by only {error:.2e} (needs more than "
+        f"{name} by only {error:.2e} (needs more than "
         f"{NEGATIVE_CONTROL_MIN_ERROR:.0e}). The comparison is blind: a bug "
         "in the parity test machinery, not in the model."
     ]
@@ -516,56 +523,44 @@ def run_checks(
     measured.
     """
     problems, comparisons, notes = [], {}, []
-    # The checkpoints, each in a folder of the name of its check.
-    references = {
-        check: build_reference(
-            reference_class, config, os.path.join(directory, check)
-        )
-        for check in CHECKS
-    }
-    saved_model_type = references["revealing"].config.model_type
+    path = os.path.join(directory, "revealing")
+    model = build_reference(reference_class, config, path)
+    saved_model_type = model.config.model_type
     if saved_model_type != model_type:
         problems.append(
             f"`{reference_class}` saves model_type `{saved_model_type}`, not "
             f"`{model_type}`."
         )
         return problems, comparisons, notes
-    token_ids, padding_mask = text_inputs(
-        references["revealing"].config.vocab_size
-    )
-    controlled = False
+    token_ids, padding_mask = text_inputs(model.config.vocab_size)
 
     # Every Keras load and call runs on the CPU: on a GPU, JAX and
     # TensorFlow compute float32 matmuls in reduced precision by default.
     with keras.device("cpu"):
-        for check in CHECKS:
-            path = os.path.join(directory, check)
-            backbone, task, problem = checked_load(path, backbone_cls, task_cls)
-            if problem is not None:
-                problems.append(problem)
-                break
-            inputs = keras_inputs(backbone, token_ids, padding_mask)
-            reference = reference_outputs(
-                references[check], inputs, include_logits=task_cls is not None
+        backbone, task, problem = checked_load(path, backbone_cls, task_cls)
+        if problem is not None:
+            problems.append(problem)
+            return problems, comparisons, notes
+        inputs = keras_inputs(backbone, token_ids, padding_mask)
+        reference = reference_outputs(
+            model, inputs, include_logits=task_cls is not None
+        )
+        if task_cls is not None and "logits" not in reference:
+            problems.append(
+                f"`{reference_class}` has no logits to compare with "
+                f"`{task_cls.__name__}`; save a class with a head."
             )
-            outputs = keras_outputs(backbone, task, inputs)
-            comparison = compare_outputs(outputs, reference, padding_mask)
-            comparisons[check] = comparison
-            if check == "revealing":
-                if task_cls is not None and "logits" not in reference:
-                    problems.append(
-                        f"`{reference_class}` has no logits to compare with "
-                        f"`{task_cls.__name__}`; save a class with a head."
-                    )
-            notes.append(f"{check}: {format_comparison(comparison)}")
-            if not controlled and check_parity(comparison) is None:
-                # Once, under the first run whose parity passed.
-                controlled = True
-                error, control_problems = check_negative_control(
-                    backbone, task, inputs, reference, padding_mask
-                )
-                notes.append(f"negative control under {check}: {error:.2g}")
-                problems += control_problems
-    if comparisons and not controlled:
-        notes.append("negative control: not run, as no parity check passed")
+            return problems, comparisons, notes
+        outputs = keras_outputs(backbone, task, inputs)
+        comparison = compare_outputs(outputs, reference, padding_mask)
+        comparisons["revealing"] = comparison
+        notes.append(f"revealing: {format_comparison(comparison)}")
+        if check_parity(comparison) is None:
+            error, control_problems = check_negative_control(
+                backbone, task, inputs, reference, padding_mask
+            )
+            notes.append(f"negative control minimum: {error:.2g}")
+            problems += control_problems
+        else:
+            notes.append("negative control: not run, as no parity check passed")
     return problems, comparisons, notes

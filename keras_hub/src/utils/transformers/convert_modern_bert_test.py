@@ -587,5 +587,7 @@ class TestConvertModernBert(TestCase):
                 "bos_token_id": 1,
                 "eos_token_id": 2,
             },
+            # `task_cls` is omitted because this helper does not generate
+            # `mask_positions`, which ModernBertMaskedLM requires.
             backbone_cls=ModernBertBackbone,
         )

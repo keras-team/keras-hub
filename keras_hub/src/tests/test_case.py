@@ -1935,16 +1935,21 @@ class TestCase(KerasTestCase):
           `reference_parity.PARITY_THRESHOLD` times the root mean square of
           the transformers output, at every valid position.
 
-        A negative control checks the test itself.
+        A negative control checks the test itself. This helper supports text
+        models with `token_ids`, `padding_mask`, and optional
+        `segment_ids`. The backbone must expose `token_embedding`. The
+        load, forward pass, and negative control run on the CPU. Rolling
+        the token embedding rows must change every compared output.
 
         Args:
             model_type: string. The `model_type` keras-hub dispatches on.
             reference_class: string. The transformers class to save, e.g.
                 `"GPT2LMHeadModel"`.
             config: dict. Small values for fields of the reference config.
-            backbone_cls: The keras-hub backbone class the load must return.
-            task_cls: Optional keras-hub task class to load through, whose
-                logits are then compared too.
+            backbone_cls: `type[Backbone]`. The keras-hub backbone class the
+                load must return.
+            task_cls: Optional `type[Task]`. The keras-hub task class to load
+                through, whose logits are then compared too.
         """
         if keras.config.backend() == "openvino":
             self.skipTest("Reference parity tests do not run on OpenVINO.")

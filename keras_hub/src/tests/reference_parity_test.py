@@ -9,6 +9,7 @@ from absl.testing import parameterized
 
 from keras_hub.src.models.gpt2.gpt2_backbone import GPT2Backbone
 from keras_hub.src.models.gpt2.gpt2_causal_lm import GPT2CausalLM
+from keras_hub.src.models.qwen.qwen_backbone import QwenBackbone
 from keras_hub.src.tests import reference_parity
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.transformers import convert_gpt2
@@ -51,18 +52,27 @@ class ReferenceParityTest(TestCase):
     def test_redraw_rules(self):
         from safetensors.numpy import save_file
 
+        inv_freq = np.array([0.25, 0.5, 1.0, 2.0], dtype="float32")
         tensors = {
-            "dense.weight": np.zeros((8, 4), dtype="float32"),
-            "dense.bias": np.zeros((4,), dtype="float32"),
+            "square.weight": np.zeros((9, 9), dtype="float32"),
+            "wide.weight": np.zeros((2, 8), dtype="float32"),
+            "dense.bias": np.array([3.0, 4.0, 5.0, 6.0], dtype="float32"),
             "norm.weight": np.ones((4,), dtype="float32"),
             "norm.bias": np.zeros((4,), dtype="float32"),
+            "bn.running_mean": np.zeros((4,), dtype="float32"),
+            "running_var": np.ones((32,), dtype="float32"),
+            "inv_freq": inv_freq,
             "position_ids": np.arange(4, dtype="int64"),
         }
         roles = {
-            "dense.weight": ("parameter", "weight"),
+            "square.weight": ("parameter", "weight"),
+            "wide.weight": ("parameter", "weight"),
             "dense.bias": ("parameter", "bias"),
             "norm.weight": ("parameter", "weight"),
             "norm.bias": ("parameter", "bias"),
+            "bn.running_mean": ("buffer", "running_mean"),
+            "running_var": ("buffer", "running_var"),
+            "inv_freq": ("buffer", "inv_freq"),
             "position_ids": None,
         }
 
@@ -77,7 +87,10 @@ class ReferenceParityTest(TestCase):
             redrawn, metadata = reference_parity.read_safetensors(path)
             self.assertEqual(metadata, {"format": "pt"})
             self.assertAllClose(
-                redrawn["dense.weight"], 0.6 * draw("dense.weight")
+                redrawn["square.weight"], 0.4 * draw("square.weight")
+            )
+            self.assertAllClose(
+                redrawn["wide.weight"], 0.6 * draw("wide.weight")
             )
             self.assertAllClose(
                 redrawn["dense.bias"], 0.25 * draw("dense.bias")
@@ -86,6 +99,16 @@ class ReferenceParityTest(TestCase):
                 redrawn["norm.weight"], 1.0 + 0.25 * draw("norm.weight")
             )
             self.assertAllClose(redrawn["norm.bias"], 0.25 * draw("norm.bias"))
+            self.assertAllClose(
+                redrawn["bn.running_mean"], 0.25 * draw("bn.running_mean")
+            )
+            expected_var = 0.5 + np.clip(
+                draw("running_var") / np.sqrt(12.0) + 0.5, 0.0, 1.0
+            )
+            self.assertAllClose(redrawn["running_var"], expected_var)
+            self.assertIn(0.5, redrawn["running_var"])
+            self.assertIn(1.5, redrawn["running_var"])
+            self.assertAllEqual(redrawn["inv_freq"], inv_freq)
             self.assertAllEqual(redrawn["position_ids"], np.arange(4))
 
     def test_marker_roles_rejects_mixed_tensor(self):
@@ -107,6 +130,49 @@ class ReferenceParityTest(TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, "Cannot tell"):
                 reference_parity.marker_roles(TinyModel(), directory)
+
+    def test_marker_roles_uses_state_dict(self):
+        import torch
+        from safetensors.torch import save_file
+
+        class Child(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("running_mean", torch.zeros(2))
+
+        class TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(2, 2))
+                self.child = Child()
+                # Same leaf name as child.running_mean, but non-persistent.
+                self.register_buffer(
+                    "running_mean", torch.full((2,), -7.0), persistent=False
+                )
+                self.register_buffer(
+                    "position_ids", torch.arange(2, dtype=torch.int64)
+                )
+
+            def save_pretrained(self, directory):
+                save_file(
+                    self.state_dict(),
+                    os.path.join(directory, "model.safetensors"),
+                )
+
+        model = TinyModel()
+        with tempfile.TemporaryDirectory() as directory:
+            roles = reference_parity.marker_roles(model, directory)
+        self.assertEqual(
+            roles,
+            {
+                "weight": ("parameter", "weight"),
+                "child.running_mean": ("buffer", "running_mean"),
+                "position_ids": None,
+            },
+        )
+        self.assertAllEqual(
+            model.running_mean.numpy(), np.full((2,), -7.0, "float32")
+        )
 
     def test_text_inputs(self):
         token_ids, padding_mask = reference_parity.text_inputs(211)
@@ -169,7 +235,11 @@ class ReferenceParityTest(TestCase):
             "hidden 2.00e-04",
             check({"hidden": ("ok", 2e-4), "logits": ("ok", 0)}),
         )
-        # A failing value never prints as the threshold itself.
+        # Threshold compares the unrounded value, even if rounded when printed.
+        self.assertEqual(
+            check({"hidden": ("ok", 1.001e-4)}),
+            "per-position error above 1e-04: hidden 1.00e-04",
+        )
         self.assertEqual(
             check({"hidden": ("ok", 1.04e-4)}),
             "per-position error above 1e-04: hidden 1.04e-04",
@@ -234,6 +304,25 @@ class ReferenceParityTest(TestCase):
         )
 
     @parameterized.named_parameters(
+        ("matches_mask", 2),
+        ("differs_from_mask", 3),
+    )
+    def test_classifier_logits_have_no_sequence_axis(self, num_classes):
+        ones = np.ones((1, 2, 1))
+        reference_logits = np.ones((1, num_classes))
+        keras_logits = reference_logits.copy()
+        keras_logits[0, 1] = 2.0
+        mask = np.array([[1, 0]])
+        comparison = reference_parity.compare_outputs(
+            {"hidden": ones, "logits": keras_logits},
+            {"hidden": ones, "logits": reference_logits},
+            mask,
+        )
+        self.assertEqual(
+            comparison, {"hidden": ("ok", 0.0), "logits": ("ok", 1.0)}
+        )
+
+    @parameterized.named_parameters(
         (
             "nonfinite",
             {"hidden": np.array([[[np.nan, 2.0], [3.0, 4.0]]])},
@@ -244,30 +333,75 @@ class ReferenceParityTest(TestCase):
         (
             "no_movement",
             {"hidden": np.array([[[1.0, 2.0], [3.0, 4.0]]])},
-            "moved the outputs by only",
+            "moved hidden by only",
         ),
     )
     def test_check_negative_control_invalid_and_no_movement(
         self, rolled, expected_text
     ):
-        original = np.array([[1.0, 2.0], [3.0, 4.0]], dtype="float32")
+        original = np.array(
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype="float32"
+        )
         embeddings = keras.Variable(original.copy(), name="embeddings")
         backbone = mock.Mock()
         backbone.token_embedding.embeddings = embeddings
         reference = {"hidden": np.array([[[1.0, 2.0], [3.0, 4.0]]])}
         mask = np.ones((1, 2), dtype="int32")
+        seen = []
+
+        def fake_outputs(*args, **kwargs):
+            seen.append(np.array(keras.ops.convert_to_numpy(embeddings.value)))
+            return rolled
+
         with mock.patch.object(
-            reference_parity, "keras_outputs", return_value=rolled
+            reference_parity, "keras_outputs", side_effect=fake_outputs
         ):
             _, problems = reference_parity.check_negative_control(
                 backbone, None, {}, reference, mask
             )
+        self.assertLen(seen, 1)
+        self.assertAllEqual(seen[0], np.roll(original, 1, axis=0))
         self.assertLen(problems, 1)
         self.assertIn("negative control:", problems[0])
         self.assertIn(expected_text, problems[0])
         self.assertAllEqual(
             keras.ops.convert_to_numpy(embeddings.value), original
         )
+
+    @parameterized.named_parameters(
+        ("logits_unmoved", "logits", True, False, "logits"),
+        ("pooled_unmoved", "pooled", True, False, "pooled"),
+        ("hidden_unmoved", "logits", False, True, "hidden"),
+        ("both_moved", "logits", True, True, None),
+    )
+    def test_check_negative_control_checks_each_output(
+        self, second_name, move_hidden, move_second, unmoved_name
+    ):
+        original = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], "float32")
+        embeddings = keras.Variable(original.copy(), name="embeddings")
+        backbone = mock.Mock()
+        backbone.token_embedding.embeddings = embeddings
+        hidden = np.array([[[1.0, 1.0], [2.0, 2.0]]], "float32")
+        second = np.array([[1.0, 1.0]], "float32")
+        reference = {"hidden": hidden, second_name: second}
+        rolled = {
+            "hidden": hidden * (2.0 if move_hidden else 1.0),
+            second_name: second * (1.5 if move_second else 1.0),
+        }
+        mask = np.ones((1, 2), dtype="int32")
+        with mock.patch.object(
+            reference_parity, "keras_outputs", return_value=rolled
+        ):
+            error, problems = reference_parity.check_negative_control(
+                backbone, None, {}, reference, mask
+            )
+        if unmoved_name is None:
+            self.assertEqual(problems, [])
+            self.assertAllClose(error, 0.5)
+        else:
+            self.assertEqual(error, 0.0)
+            self.assertLen(problems, 1)
+            self.assertIn(f"moved {unmoved_name} by only 0.00e+00", problems[0])
 
     def test_negative_control_without_token_embedding(self):
         backbone = mock.Mock(token_embedding=None)
@@ -323,8 +457,15 @@ class ReferenceParityTest(TestCase):
         self.run_with_errors(passing)
         with self.assertRaisesRegex(
             AssertionError, "revealing: per-position error above 1e-04"
-        ):
+        ) as caught:
             self.run_with_errors(failing)
+        message = str(caught.exception)
+        self.assertStartsWith(
+            message,
+            "Reference parity of model_type `gpt2` "
+            "(GPT2LMHeadModel against GPT2Backbone):",
+        )
+        self.assertIn("\nMeasured:\n  converter: convert_gpt2", message)
         # Problems fail the test, even when every parity check passes.
         with self.assertRaisesRegex(AssertionError, "negative control"):
             self.run_with_errors(passing, ["negative control: blind"])
@@ -333,11 +474,19 @@ class ReferenceParityTest(TestCase):
         def convert_weights():
             raise KeyError("h.0.attn.c_attn.weight")
 
+        class BrokenTask:
+            @staticmethod
+            def from_preset(directory, preprocessor):
+                convert_weights()
+
+        def load():
+            reference_parity.load_model("dir", BrokenTask)
+
         try:
-            convert_weights()
+            load()
         except KeyError as e:
             description = reference_parity.describe_load_failure(
-                "Backbone.from_preset", e
+                "BrokenTask.from_preset", e
             )
         # The frame that raised is named, with its file and line.
         self.assertIn("raised KeyError: 'h.0.attn.c_attn.weight'", description)
@@ -345,6 +494,41 @@ class ReferenceParityTest(TestCase):
         self.assertIn(
             'in convert_weights\n    raise KeyError("h.0', description
         )
+        # Keeps the last three frames outside reference_parity.py.
+        self.assertIn("in load\n", description)
+        self.assertIn("in from_preset", description)
+        self.assertIn("in convert_weights", description)
+        self.assertNotIn("in test_describe_load_failure", description)
+        self.assertNotIn(f'File "{reference_parity.__file__}"', description)
+
+    @parameterized.named_parameters(
+        ("explicit_cause", "cause", "Caused by: KeyError: 'root'"),
+        (
+            "implicit_context",
+            "context",
+            "During handling of: KeyError: 'root'",
+        ),
+        ("suppressed_context", "suppressed", None),
+    )
+    def test_describe_load_failure_exception_chain(self, mode, expected):
+        try:
+            try:
+                raise KeyError("root")
+            except KeyError as root:
+                if mode == "cause":
+                    raise RuntimeError("wrapper") from root
+                if mode == "context":
+                    raise RuntimeError("wrapper")
+                raise RuntimeError("wrapper") from None
+        except RuntimeError as e:
+            description = reference_parity.describe_load_failure(
+                "Backbone.from_preset", e
+            )
+        self.assertIn("raised RuntimeError: wrapper", description)
+        if expected is None:
+            self.assertNotIn("root", description)
+        else:
+            self.assertIn(expected, description)
 
     def test_misplaced_position_embeddings(self):
         import torch
@@ -400,3 +584,45 @@ class ReferenceParityTest(TestCase):
                 r"'h.0.attn.c_attn.weight'\n(.*\n)*.*in convert_weights",
             ):
                 self.run_reference_parity_test(**arguments)
+
+    @parameterized.named_parameters(
+        (
+            "model_type_mismatch",
+            "bert",
+            GPT2Backbone,
+            None,
+            "`GPT2Model` saves model_type `gpt2`, not `bert`.",
+        ),
+        (
+            "wrong_backbone_class",
+            "gpt2",
+            QwenBackbone,
+            None,
+            "returned GPT2Backbone, expected QwenBackbone.",
+        ),
+        (
+            "missing_logits",
+            "gpt2",
+            GPT2Backbone,
+            GPT2CausalLM,
+            "`GPT2Model` has no logits to compare with `GPT2CausalLM`; "
+            "save a class with a head.",
+        ),
+    )
+    def test_run_reference_parity_test_argument_errors(
+        self, model_type, backbone_cls, task_cls, expected
+    ):
+        with self.assertRaises(AssertionError) as caught:
+            self.run_reference_parity_test(
+                model_type=model_type,
+                reference_class="GPT2Model",
+                config=GPT2_CONFIG,
+                backbone_cls=backbone_cls,
+                task_cls=task_cls,
+            )
+        message = str(caught.exception)
+        self.assertStartsWith(message, "Reference parity of model_type `")
+        self.assertIn(expected, message)
+        self.assertNotIn("missing from reference", message)
+        self.assertNotIn("swapped", message)
+        self.assertNotIn("Measured:", message)
