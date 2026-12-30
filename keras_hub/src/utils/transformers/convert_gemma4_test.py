@@ -15,6 +15,9 @@ from keras_hub.src.utils.transformers.convert_gemma4 import (
 )
 from keras_hub.src.utils.transformers.convert_gemma4 import convert_tokenizer
 from keras_hub.src.utils.transformers.convert_gemma4 import (
+    load_image_converter_config,
+)
+from keras_hub.src.utils.transformers.convert_gemma4 import (
     load_preprocessor_config,
 )
 from keras_hub.src.utils.transformers.convert_gemma4 import (
@@ -108,6 +111,19 @@ class ConvertGemma4Test(TestCase):
             with open(os.path.join(preset, "tokenizer.json"), "w") as f:
                 json.dump(tokenizer_config, f)
         return preset
+
+    def test_gemma4_without_vision_encoder(self):
+        # Transformers may serialize an absent vision encoder as JSON null.
+        preset = self._write_preset()
+        config = {"model_type": "gemma4", "text_config": _tiny_text_config()}
+        for cfg in (config, {**config, "vision_config": None}):
+            with self.subTest(vision_config_present="vision_config" in cfg):
+                self.assertIsNone(
+                    convert_backbone_config(cfg)["vision_encoder"]
+                )
+                self.assertIsNone(load_image_converter_config(preset, cfg))
+                self.assertIsNone(load_video_converter_config(preset, cfg))
+                self.assertEqual(load_preprocessor_config(preset, cfg), {})
 
     def test_video_preset_reads_video_processor(self):
         # 1. `vision_config` absent (e.g. `gemma4_text`). The video hooks must
