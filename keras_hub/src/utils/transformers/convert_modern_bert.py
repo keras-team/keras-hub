@@ -23,6 +23,40 @@ _SENTENCE_TRANSFORMERS_POOLING_FLAGS = {
 }
 
 
+def _global_attention_interval(config):
+    if "global_attn_every_n_layers" in config:
+        return config["global_attn_every_n_layers"]
+
+    layer_types = config.get("layer_types")
+    num_layers = config["num_hidden_layers"]
+    if (
+        not isinstance(layer_types, list)
+        or not layer_types
+        or len(layer_types) != num_layers
+    ):
+        raise ValueError(
+            "Expected `layer_types` to contain one entry per hidden layer "
+            "when `global_attn_every_n_layers` is absent."
+        )
+
+    # If only layer zero is global, the next one falls outside the model.
+    try:
+        interval = layer_types.index("full_attention", 1)
+    except ValueError:
+        interval = num_layers
+    expected = [
+        "full_attention" if i % interval == 0 else "sliding_attention"
+        for i in range(num_layers)
+    ]
+    if layer_types != expected:
+        raise ValueError(
+            "ModernBERT `layer_types` must use `full_attention` every N "
+            "layers starting at layer 0 and `sliding_attention` elsewhere. "
+            f"Received: {layer_types}."
+        )
+    return interval
+
+
 def convert_backbone_config(transformers_config):
     """Convert a Hugging Face ModernBERT config to KerasHub backbone params."""
 
@@ -44,9 +78,9 @@ def convert_backbone_config(transformers_config):
         "num_layers": transformers_config["num_hidden_layers"],
         "num_heads": transformers_config["num_attention_heads"],
         "local_attention_window": transformers_config["local_attention"],
-        "global_attn_every_n_layers": transformers_config[
-            "global_attn_every_n_layers"
-        ],
+        "global_attn_every_n_layers": _global_attention_interval(
+            transformers_config
+        ),
         "rotary_max_wavelength": float(rotary_max_wavelength),
         "local_rotary_max_wavelength": float(local_rotary_max_wavelength),
         "layer_norm_epsilon": transformers_config["norm_eps"],

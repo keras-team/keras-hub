@@ -33,6 +33,9 @@ from keras_hub.src.models.text_embedder import TextEmbedder
 from keras_hub.src.tests.test_case import TestCase
 from keras_hub.src.utils.keras_utils import running_on_gpu
 from keras_hub.src.utils.transformers.convert_modern_bert import (
+    _global_attention_interval,
+)
+from keras_hub.src.utils.transformers.convert_modern_bert import (
     convert_tokenizer,
 )
 from keras_hub.src.utils.transformers.convert_modern_bert import (
@@ -565,6 +568,33 @@ class TestConvertModernBert(TestCase):
                 hf_embeddings, keras_embeddings, atol=tol, rtol=tol
             )
 
+    @parameterized.named_parameters(
+        ("all_global", ["full_attention"] * 4, 1),
+        ("alternating", ["full_attention", "sliding_attention"] * 2, 2),
+        ("first_only", ["full_attention"] + ["sliding_attention"] * 3, 4),
+    )
+    def test_global_attention_interval(self, layer_types, expected):
+        config = {"num_hidden_layers": 4, "layer_types": layer_types}
+        self.assertEqual(_global_attention_interval(config), expected)
+
+    def test_explicit_global_attention_interval(self):
+        config = {"global_attn_every_n_layers": 2}
+        self.assertEqual(_global_attention_interval(config), 2)
+
+    @parameterized.named_parameters(
+        ("wrong_length", ["full_attention"]),
+        ("no_global", ["sliding_attention"] * 4),
+        (
+            "irregular",
+            ["full_attention", "sliding_attention"] + ["full_attention"] * 2,
+        ),
+        ("unknown_type", ["full_attention"] + ["unknown"] * 3),
+    )
+    def test_invalid_layer_types(self, layer_types):
+        config = {"num_hidden_layers": 4, "layer_types": layer_types}
+        with self.assertRaisesRegex(ValueError, "layer_types"):
+            _global_attention_interval(config)
+
     def test_reference_parity(self):
         self.run_reference_parity_test(
             model_type="modernbert",
@@ -577,10 +607,6 @@ class TestConvertModernBert(TestCase):
                 "num_attention_heads": 4,
                 "max_position_embeddings": 64,
                 "local_attention": 8,
-                # Set, so that it is saved: otherwise the config holds only
-                # `layer_types`, which convert_modern_bert does not read, and
-                # the load fails.
-                "global_attn_every_n_layers": 2,
                 "pad_token_id": 0,
                 "cls_token_id": 1,
                 "sep_token_id": 2,
