@@ -31,6 +31,7 @@ class Phi3Decoder(keras.layers.Layer):
         rope_scaling_type=None,
         rope_scaling_short_factor=None,
         rope_scaling_long_factor=None,
+        sliding_window=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -45,6 +46,7 @@ class Phi3Decoder(keras.layers.Layer):
         self.rope_scaling_type = rope_scaling_type
         self.rope_scaling_short_factor = rope_scaling_short_factor
         self.rope_scaling_long_factor = rope_scaling_long_factor
+        self.sliding_window = sliding_window
 
         self.dropout = dropout
 
@@ -212,6 +214,12 @@ class Phi3Decoder(keras.layers.Layer):
             batch_size, input_length, output_length, cache_update_index
         )
 
+        if self.sliding_window is not None:
+            i = ops.arange(output_length)[:, None] + cache_update_index
+            j = ops.arange(input_length)[None, :]
+            causal_mask_upper = ops.cast(i < j + self.sliding_window, "int32")
+            causal_mask = ops.minimum(causal_mask, causal_mask_upper)
+
         return (
             ops.minimum(decoder_mask, causal_mask)
             if decoder_mask is not None
@@ -241,6 +249,7 @@ class Phi3Decoder(keras.layers.Layer):
                 "rope_scaling_type": self.rope_scaling_type,
                 "rope_scaling_short_factor": self.rope_scaling_short_factor,
                 "rope_scaling_long_factor": self.rope_scaling_long_factor,
+                "sliding_window": self.sliding_window,
             }
         )
         return config
