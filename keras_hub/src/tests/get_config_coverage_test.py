@@ -244,9 +244,6 @@ KNOWN_GAPS = {
         "SAM3MaskDecoder": ["data_format"],
         "SAM3PixelDecoder": ["data_format"],
     },
-    "keras_hub.src.models.sam3.sam3_pc_image_segmenter_preprocessor": {
-        "SAM3PromptableConceptImageSegmenterPreprocessor": ["point_pad_value"],
-    },
     "keras_hub.src.models.seq_2_seq_lm_preprocessor": {
         "Seq2SeqLMPreprocessor": [
             "encoder_sequence_length",

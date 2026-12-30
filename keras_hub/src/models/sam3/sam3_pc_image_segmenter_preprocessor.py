@@ -1,4 +1,6 @@
 import keras
+import numpy as np
+from keras import ops
 
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
@@ -8,14 +10,151 @@ from keras_hub.src.models.sam3.sam3_pc_backbone import (
     SAM3PromptableConceptBackbone,
 )
 from keras_hub.src.models.sam3.sam3_tokenizer import SAM3Tokenizer
-from keras_hub.src.utils.tensor_utils import assert_tf_installed
+from keras_hub.src.utils.tensor_utils import (
+    convert_preprocessing_outputs_python,
+)
 from keras_hub.src.utils.tensor_utils import convert_to_numpy
+from keras_hub.src.utils.tensor_utils import normalize_python_strings
 from keras_hub.src.utils.tensor_utils import preprocessing_function
+from keras_hub.src.utils.tensor_utils import tf
 
-try:
-    import tensorflow as tf
-except ImportError:
-    tf = None
+
+def _to_cpu_if_torch(x):
+    if keras.config.backend() == "torch" and ops.is_tensor(x):
+        return x.cpu()
+    return x
+
+
+def _is_unbatched_boxes(boxes):
+    if hasattr(boxes, "shape"):
+        return len(boxes.shape) == 2
+    if isinstance(boxes, (list, tuple)):
+        if len(boxes) == 0:
+            return True
+        first = boxes[0]
+        if hasattr(first, "shape"):
+            return len(first.shape) == 1
+        if isinstance(first, (list, tuple)):
+            if len(first) == 0:
+                return False
+            return not (
+                isinstance(first[0], (list, tuple))
+                or hasattr(first[0], "shape")
+            )
+    return False
+
+
+def _convert_boxes_and_labels_to_numpy(boxes, box_labels, point_pad_value):
+    if box_labels is None:
+        raise ValueError(
+            "`box_labels` must be provided when `boxes` are provided."
+        )
+
+    def _is_dense_array(x):
+        return (
+            isinstance(x, np.ndarray)
+            or ops.is_tensor(x)
+            or (tf is not None and isinstance(x, tf.Tensor))
+        )
+
+    def _has_explicit_dtype(x):
+        if _is_dense_array(x):
+            return True
+        if tf is not None and isinstance(x, tf.RaggedTensor):
+            return True
+        if isinstance(x, (list, tuple)):
+            return any(_has_explicit_dtype(item) for item in x)
+        return False
+
+    def _cast_default_python_dtype(dtype):
+        dtype = np.dtype(dtype)
+        if dtype == np.int64:
+            return np.int32
+        if dtype == np.float64:
+            return np.float32
+        return dtype
+
+    def _convert_sequence_to_numpy(
+        value,
+        default_dtype,
+        trailing_shape,
+        max_num_boxes=None,
+        preserve_uniform_shape=False,
+    ):
+        if tf is not None and isinstance(value, tf.RaggedTensor):
+            dtype = np.dtype(keras.backend.standardize_dtype(value.dtype))
+            rows = []
+            for row in value.to_list():
+                if len(row) == 0:
+                    rows.append(None)
+                else:
+                    arr = np.asarray(row, dtype=dtype)
+                    if trailing_shape:
+                        arr = arr[..., : trailing_shape[0]]
+                    rows.append(arr)
+        elif _is_dense_array(value):
+            return convert_to_numpy(value)
+        else:
+            explicit_dtype = _has_explicit_dtype(value)
+            rows = []
+            row_dtypes = []
+            for row in value:
+                if _is_dense_array(row):
+                    arr = convert_to_numpy(row)
+                    row_dtypes.append(arr.dtype)
+                    rows.append(arr)
+                elif len(row) == 0:
+                    rows.append(None)
+                else:
+                    arr = np.asarray(row)
+                    row_dtypes.append(arr.dtype)
+                    rows.append(arr)
+            if row_dtypes:
+                dtype = np.result_type(*row_dtypes)
+                if not explicit_dtype:
+                    dtype = _cast_default_python_dtype(dtype)
+            else:
+                dtype = default_dtype
+
+            if (
+                preserve_uniform_shape
+                and rows
+                and all(row is not None for row in rows)
+                and len({row.shape for row in rows}) == 1
+            ):
+                return np.stack(
+                    [row.astype(dtype, copy=False) for row in rows], axis=0
+                )
+
+        if max_num_boxes is None:
+            max_num_boxes = max(
+                (len(row) for row in rows if row is not None), default=0
+            )
+        result = np.full(
+            (len(rows), max_num_boxes, *trailing_shape),
+            point_pad_value,
+            dtype=dtype,
+        )
+        for i, row in enumerate(rows):
+            if row is not None and len(row) > 0:
+                if trailing_shape:
+                    row = row[..., : trailing_shape[0]]
+                result[i, : len(row)] = row.astype(dtype, copy=False)
+        return result
+
+    boxes_np = _convert_sequence_to_numpy(
+        boxes,
+        default_dtype=np.float32,
+        trailing_shape=(4,),
+        preserve_uniform_shape=True,
+    )
+    labels_np = _convert_sequence_to_numpy(
+        box_labels,
+        default_dtype=np.int32,
+        trailing_shape=(),
+        max_num_boxes=boxes_np.shape[1],
+    )
+    return boxes_np, labels_np
 
 
 @keras_hub_export(
@@ -155,8 +294,6 @@ class SAM3PromptableConceptImageSegmenterPreprocessor(Preprocessor):
         point_pad_value=-10,
         **kwargs,
     ):
-        # `call` is implemented with TensorFlow ops only.
-        assert_tf_installed("SAM3PromptableConceptImageSegmenterPreprocessor")
         super().__init__(**kwargs)
         self.tokenizer = tokenizer
         self.packer = None
@@ -178,7 +315,7 @@ class SAM3PromptableConceptImageSegmenterPreprocessor(Preprocessor):
         )
         self.built = True
 
-    def _preprocess_boxes(self, boxes, box_labels, height, width):
+    def _preprocess_boxes_tf(self, boxes, box_labels, height, width):
         def to_tf(x):
             if isinstance(x, (tf.Tensor, tf.RaggedTensor)):
                 return x
@@ -231,8 +368,50 @@ class SAM3PromptableConceptImageSegmenterPreprocessor(Preprocessor):
         boxes = tf.concat([batch_indices, boxes], axis=-1)
         return boxes, box_labels
 
-    @preprocessing_function
-    def call(
+    def _preprocess_boxes_python(self, boxes, box_labels, height, width):
+        boxes, box_labels = _convert_boxes_and_labels_to_numpy(
+            boxes, box_labels, self.point_pad_value
+        )
+        width_val = np.asarray(width, dtype=boxes.dtype)
+        height_val = np.asarray(height, dtype=boxes.dtype)
+        normalized_boxes = np.stack(
+            [
+                boxes[..., 0] / width_val,
+                boxes[..., 1] / height_val,
+                boxes[..., 2] / width_val,
+                boxes[..., 3] / height_val,
+            ],
+            axis=-1,
+        )
+        pad_value = np.asarray(
+            self.point_pad_value, dtype=normalized_boxes.dtype
+        )
+        boxes = np.where(
+            box_labels[..., None] == self.point_pad_value,
+            pad_value,
+            normalized_boxes,
+        )
+        # XYXY to CXCYWH.
+        two = np.asarray(2.0, dtype=boxes.dtype)
+        boxes = np.stack(
+            [
+                (boxes[..., 0] + boxes[..., 2]) / two,
+                (boxes[..., 1] + boxes[..., 3]) / two,
+                boxes[..., 2] - boxes[..., 0],
+                boxes[..., 3] - boxes[..., 1],
+            ],
+            axis=-1,
+        )
+        # Add batch indices.
+        batch_size = boxes.shape[0]
+        batch_indices = np.arange(batch_size, dtype=boxes.dtype)
+        batch_indices = np.broadcast_to(
+            batch_indices[:, None, None], (batch_size, boxes.shape[1], 1)
+        )
+        boxes = np.concatenate([batch_indices, boxes], axis=-1)
+        return boxes, box_labels
+
+    def _call_python(
         self,
         x,
         y=None,
@@ -244,6 +423,112 @@ class SAM3PromptableConceptImageSegmenterPreprocessor(Preprocessor):
         images = x["images"]
         prompts = x.get("prompts", None)
         boxes, box_labels = x.get("boxes", None), x.get("box_labels", None)
+
+        if isinstance(images, (list, tuple)):
+            images = np.asarray([convert_to_numpy(img) for img in images])
+        elif tf is not None and isinstance(images, tf.Tensor):
+            images = convert_to_numpy(images)
+
+        if prompts is not None:
+            prompts = normalize_python_strings(prompts)
+
+        # Convert to batched inputs.
+        if len(images.shape) == 3:
+            is_batched = False
+            if isinstance(images, np.ndarray):
+                images = np.expand_dims(images, axis=0)
+            else:
+                images = ops.expand_dims(images, axis=0)
+            if prompts is not None and isinstance(prompts, str):
+                prompts = [prompts]
+            if boxes is not None:
+                if box_labels is None:
+                    raise ValueError(
+                        "`box_labels` must be provided when `boxes` are "
+                        "provided."
+                    )
+                if _is_unbatched_boxes(boxes):
+                    boxes = [boxes]
+                    box_labels = [box_labels]
+        else:
+            is_batched = True
+
+        batch_size = images.shape[0]
+        height = images.shape[1]
+        width = images.shape[2]
+
+        # Add placeholders if not provided.
+        if prompts is None:
+            prompts = ["visual"] * batch_size
+        if boxes is None:
+            boxes = np.zeros((batch_size, 0, 4), dtype="float32")
+            box_labels = np.zeros((batch_size, 0), dtype="int32")
+
+        # Tokenise the prompts and resize/normalize the images.
+        if batch_size == 0:
+            token_ids = np.zeros((0, sequence_length + 1), dtype="int32")
+            padding_mask = np.zeros((0, sequence_length + 1), dtype="bool")
+            with keras.device("cpu"):
+                pixel_values = self.image_converter(_to_cpu_if_torch(images))
+        else:
+            prompts = self.tokenizer(prompts)
+            token_ids, padding_mask = self.packer(
+                prompts,
+                sequence_length=sequence_length + 1,
+                add_start_value=self.add_start_token,
+                add_end_value=self.add_end_token,
+            )
+            pixel_values = self.image_converter(images)
+
+        # Normalize the boxes.
+        boxes, box_labels = self._preprocess_boxes_python(
+            boxes, box_labels, height, width
+        )
+
+        if not is_batched:
+
+            def _squeeze_batch_axis(v):
+                if v.shape[0] != 1:
+                    raise ValueError(
+                        "Cannot squeeze batch axis of size "
+                        f"{v.shape[0]} for unbatched input."
+                    )
+                if isinstance(v, np.ndarray):
+                    return np.squeeze(v, axis=0)
+                return ops.squeeze(v, axis=0)
+
+            token_ids = _squeeze_batch_axis(token_ids)
+            padding_mask = _squeeze_batch_axis(padding_mask)
+            pixel_values = _squeeze_batch_axis(pixel_values)
+            boxes = _squeeze_batch_axis(boxes)
+            box_labels = _squeeze_batch_axis(box_labels)
+
+        x = {
+            "pixel_values": pixel_values,
+            "token_ids": token_ids[..., :-1],
+            "padding_mask": padding_mask[..., :-1],
+            "boxes": boxes,
+            "box_labels": box_labels,
+        }
+        x = convert_preprocessing_outputs_python(x)
+        return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
+
+    @preprocessing_function
+    def _call_tf(
+        self,
+        x,
+        y=None,
+        sample_weight=None,
+        sequence_length=None,
+    ):
+        sequence_length = sequence_length or self.sequence_length
+
+        images = x["images"]
+        prompts = x.get("prompts", None)
+        boxes, box_labels = x.get("boxes", None), x.get("box_labels", None)
+
+        if isinstance(prompts, tuple):
+            prompts = tf.convert_to_tensor(list(prompts))
 
         # Convert to batched inputs.
         if len(images.shape) == 3:
@@ -282,14 +567,14 @@ class SAM3PromptableConceptImageSegmenterPreprocessor(Preprocessor):
         pixel_values = self.image_converter(images)
 
         # Normalize the boxes.
-        boxes, box_labels = self._preprocess_boxes(
+        boxes, box_labels = self._preprocess_boxes_tf(
             boxes, box_labels, height, width
         )
 
         if not is_batched:
-            token_ids = tf.squeeze(token_ids, axis=0)
-            padding_mask = tf.squeeze(padding_mask, axis=0)
-            pixel_values = tf.squeeze(pixel_values, axis=0)
+            token_ids = tf.squeeze(_to_cpu_if_torch(token_ids), axis=0)
+            padding_mask = tf.squeeze(_to_cpu_if_torch(padding_mask), axis=0)
+            pixel_values = tf.squeeze(_to_cpu_if_torch(pixel_values), axis=0)
             boxes = tf.squeeze(boxes, axis=0)
             box_labels = tf.squeeze(box_labels, axis=0)
 
@@ -302,6 +587,27 @@ class SAM3PromptableConceptImageSegmenterPreprocessor(Preprocessor):
         }
         return keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
 
+    def call(
+        self,
+        x,
+        y=None,
+        sample_weight=None,
+        sequence_length=None,
+    ):
+        if self._use_tf_workflow():
+            return self._call_tf(
+                x,
+                y=y,
+                sample_weight=sample_weight,
+                sequence_length=sequence_length,
+            )
+        return self._call_python(
+            x,
+            y=y,
+            sample_weight=sample_weight,
+            sequence_length=sequence_length,
+        )
+
     def get_config(self):
         config = super().get_config()
         config.update(
@@ -309,6 +615,7 @@ class SAM3PromptableConceptImageSegmenterPreprocessor(Preprocessor):
                 "sequence_length": self.sequence_length,
                 "add_start_token": self.add_start_token,
                 "add_end_token": self.add_end_token,
+                "point_pad_value": self.point_pad_value,
             }
         )
         return config
