@@ -138,6 +138,9 @@ from keras_hub.src.models.gemma4.gemma4_image_converter import (
 from keras_hub.src.models.gemma4.gemma4_video_converter import (
     Gemma4VideoConverter as Gemma4VideoConverter,
 )
+from keras_hub.src.models.glm_ocr.glm_ocr_image_converter import (
+    GlmOcrImageConverter as GlmOcrImageConverter,
+)
 from keras_hub.src.models.hgnetv2.hgnetv2_image_converter import (
     HGNetV2ImageConverter as HGNetV2ImageConverter,
 )

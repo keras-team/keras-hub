@@ -59,6 +59,9 @@ from keras_hub.src.models.gemma3n.gemma3n_tokenizer import (
 from keras_hub.src.models.gemma4.gemma4_tokenizer import (
     Gemma4Tokenizer as Gemma4Tokenizer,
 )
+from keras_hub.src.models.glm_ocr.glm_ocr_tokenizer import (
+    GlmOcrTokenizer as GlmOcrTokenizer,
+)
 from keras_hub.src.models.gpt2.gpt2_tokenizer import (
     GPT2Tokenizer as GPT2Tokenizer,
 )

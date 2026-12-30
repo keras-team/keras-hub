@@ -438,6 +438,21 @@ from keras_hub.src.models.gemma4.gemma4_tokenizer import (
 from keras_hub.src.models.gemma4.gemma4_vision_encoder import (
     Gemma4VisionEncoder as Gemma4VisionEncoder,
 )
+from keras_hub.src.models.glm_ocr.glm_ocr_backbone import (
+    GlmOcrBackbone as GlmOcrBackbone,
+)
+from keras_hub.src.models.glm_ocr.glm_ocr_causal_lm import (
+    GlmOcrCausalLM as GlmOcrCausalLM,
+)
+from keras_hub.src.models.glm_ocr.glm_ocr_causal_lm_preprocessor import (
+    GlmOcrCausalLMPreprocessor as GlmOcrCausalLMPreprocessor,
+)
+from keras_hub.src.models.glm_ocr.glm_ocr_tokenizer import (
+    GlmOcrTokenizer as GlmOcrTokenizer,
+)
+from keras_hub.src.models.glm_ocr.glm_ocr_vision_encoder import (
+    GlmOcrVisionEncoder as GlmOcrVisionEncoder,
+)
 from keras_hub.src.models.gpt2.gpt2_backbone import GPT2Backbone as GPT2Backbone
 from keras_hub.src.models.gpt2.gpt2_causal_lm import (
     GPT2CausalLM as GPT2CausalLM,

@@ -28,6 +28,29 @@ def _cubic(x):
     return np.where(x < 1.0, near, np.where(x < 2.0, far, 0.0))
 
 
+def bicubic_weights(in_size, out_size, dtype):
+    scale = dtype(in_size / out_size)
+    support = 2.0 * scale if scale >= 1.0 else 2.0
+    inv_scale = dtype(1.0) / scale if scale >= 1.0 else dtype(1.0)
+    center = scale * (np.arange(out_size, dtype=dtype) + 0.5)
+    start = np.maximum(np.trunc(center - support + 0.5), 0).astype("int32")
+    stop = np.minimum(np.trunc(center + support + 0.5), in_size)
+    stop = stop.astype("int32")
+    taps = int((stop - start).max())
+    indices = start[:, None] + np.arange(taps, dtype="int32")
+    weights = _cubic(
+        (indices.astype(dtype) - center[:, None] + 0.5) * inv_scale
+    )
+    weights = np.where(indices < stop[:, None], weights, 0.0)
+    # Sum the taps in order, as torch does, so the normalized weights round
+    # to the same integers.
+    total = np.zeros(out_size, dtype=dtype)
+    for k in range(taps):
+        total = total + weights[:, k]
+    weights = weights / np.where(total == 0.0, 1.0, total)[:, None]
+    return np.minimum(indices, in_size - 1), weights
+
+
 def _bicubic_taps(in_size, out_size):
     """Integer taps of torch's antialiased bicubic resize along one axis.
 
@@ -36,23 +59,7 @@ def _bicubic_taps(in_size, out_size):
         `(out_size, taps)` int32 arrays. Output `i` is
         `sum(x[indices[i]] * weights[i]) >> precision`, rounded and clipped.
     """
-    scale = in_size / out_size
-    support = 2.0 * scale if scale >= 1.0 else 2.0
-    inv_scale = 1.0 / scale if scale >= 1.0 else 1.0
-    center = scale * (np.arange(out_size) + 0.5)
-    start = np.maximum(np.trunc(center - support + 0.5), 0).astype("int32")
-    stop = np.minimum(np.trunc(center + support + 0.5), in_size)
-    stop = stop.astype("int32")
-    taps = int((stop - start).max())
-    indices = start[:, None] + np.arange(taps, dtype="int32")
-    weights = _cubic((indices - center[:, None] + 0.5) * inv_scale)
-    weights = np.where(indices < stop[:, None], weights, 0.0)
-    # Sum the taps in order, as torch does, so the normalized weights round
-    # to the same integers.
-    total = np.zeros(out_size)
-    for k in range(taps):
-        total = total + weights[:, k]
-    weights = weights / np.where(total == 0.0, 1.0, total)[:, None]
+    indices, weights = bicubic_weights(in_size, out_size, np.float64)
     max_weight = weights.max()
     precision = 0
     while precision < _MAX_PRECISION:
@@ -61,7 +68,6 @@ def _bicubic_taps(in_size, out_size):
         precision += 1
     weights = weights * (1 << precision)
     weights = np.trunc(np.where(weights < 0, weights - 0.5, weights + 0.5))
-    indices = np.minimum(indices, in_size - 1)
     return indices, weights.astype("int32"), precision
 
 
@@ -117,33 +123,36 @@ def _cubic_tf(x):
     return tf.where(x < 1.0, near, tf.where(x < 2.0, far, zeros))
 
 
+def bicubic_weights_tf(in_size, out_size, dtype):
+    scale = tf.cast(in_size, dtype) / tf.cast(out_size, dtype)
+    support = tf.where(scale >= 1.0, 2.0 * scale, 2.0)
+    inv_scale = tf.where(scale >= 1.0, 1.0 / scale, 1.0)
+    center = scale * (tf.range(out_size, dtype=dtype) + 0.5)
+    start = tf.maximum(tf.cast(center - support + 0.5, "int32"), 0)
+    stop = tf.minimum(tf.cast(center + support + 0.5, "int32"), in_size)
+    taps = tf.reduce_max(stop - start)
+    indices = start[:, None] + tf.range(taps)[None, :]
+    offsets = tf.cast(indices, dtype) - center[:, None] + 0.5
+    weights = _cubic_tf(offsets * inv_scale)
+    weights = tf.where(indices < stop[:, None], weights, tf.zeros_like(weights))
+    # `scan` sums the taps in order, like `_bicubic_taps`.
+    total = tf.scan(
+        lambda acc, w: acc + w,
+        tf.transpose(weights),
+        initializer=tf.zeros([out_size], dtype),
+    )[-1]
+    total = tf.where(total == 0.0, tf.ones_like(total), total)
+    weights = weights / total[:, None]
+    return tf.minimum(indices, in_size - 1), weights
+
+
 def _resize_axis_tf(x, size, axis):
     """`_resize_axis` on int32 tensors, for sizes known only in the graph."""
     in_size = tf.shape(x)[axis]
 
     def resize():
         f64 = "float64"
-        scale = tf.cast(in_size, f64) / tf.cast(size, f64)
-        support = tf.where(scale >= 1.0, 2.0 * scale, 2.0)
-        inv_scale = tf.where(scale >= 1.0, 1.0 / scale, 1.0)
-        center = scale * (tf.range(size, dtype=f64) + 0.5)
-        start = tf.maximum(tf.cast(center - support + 0.5, "int32"), 0)
-        stop = tf.minimum(tf.cast(center + support + 0.5, "int32"), in_size)
-        taps = tf.reduce_max(stop - start)
-        indices = start[:, None] + tf.range(taps)[None, :]
-        offsets = tf.cast(indices, f64) - center[:, None] + 0.5
-        weights = _cubic_tf(offsets * inv_scale)
-        weights = tf.where(
-            indices < stop[:, None], weights, tf.zeros_like(weights)
-        )
-        # `scan` sums the taps in order, like `_bicubic_taps`.
-        total = tf.scan(
-            lambda acc, w: acc + w,
-            tf.transpose(weights),
-            initializer=tf.zeros([size], f64),
-        )[-1]
-        total = tf.where(total == 0.0, tf.ones_like(total), total)
-        weights = weights / total[:, None]
+        indices, weights = bicubic_weights_tf(in_size, size, f64)
         # The largest precision below the cap whose weights fit in int16.
         steps = tf.range(_MAX_PRECISION, dtype=f64)
         fits = tf.floor(0.5 + tf.reduce_max(weights) * 2.0 ** (steps + 1))
@@ -151,7 +160,6 @@ def _resize_axis_tf(x, size, axis):
         weights = weights * tf.cast(tf.bitwise.left_shift(1, precision), f64)
         weights = tf.where(weights < 0, weights - 0.5, weights + 0.5)
         weights = tf.cast(weights, "int32")
-        indices = tf.minimum(indices, in_size - 1)
 
         perm = list(range(4))
         perm[axis], perm[3] = 3, axis
@@ -165,7 +173,7 @@ def _resize_axis_tf(x, size, axis):
             return k + 1, total + pixels * weights[:, k]
 
         _, total = tf.while_loop(
-            lambda k, _: k < taps, step, [tf.constant(0), init]
+            lambda k, _: k < tf.shape(indices)[1], step, [tf.constant(0), init]
         )
         out = tf.clip_by_value(tf.bitwise.right_shift(total, precision), 0, 255)
         return tf.transpose(out, perm)
@@ -483,11 +491,19 @@ class Qwen3VLImageConverter(ImageConverter):
             return convert_preprocessing_outputs_grain(outputs)
         return outputs
 
-    def _grid_thw(self, height, width):
-        """The `grid_thw` of an image, computed on the host."""
-        target_h, target_w = smart_resize(
+    def _target_size(self, height, width):
+        return smart_resize(
             height, width, self._factor, self.min_pixels, self.max_pixels
         )
+
+    def _target_size_tf(self, height, width):
+        return _smart_resize_tf(
+            height, width, self._factor, self.min_pixels, self.max_pixels
+        )
+
+    def _grid_thw(self, height, width):
+        """The `grid_thw` of an image, computed on the host."""
+        target_h, target_w = self._target_size(height, width)
         return [1, target_h // self.patch_size, target_w // self.patch_size]
 
     def _normalize(self, image):
@@ -501,15 +517,28 @@ class Qwen3VLImageConverter(ImageConverter):
             image = image + offset
         return image
 
+    def _resize_float(self, image, height, width):
+        image = ops.image.resize(
+            image,
+            size=(height, width),
+            interpolation=self.interpolation,
+            antialias=self.antialias,
+        )
+        return ops.clip(image, 0.0, 255.0)
+
+    def _resize_float_tf(self, image, height, width):
+        image = tf.image.resize(
+            image,
+            (height, width),
+            method=self.interpolation,
+            antialias=self.antialias,
+        )
+        return tf.clip_by_value(image, 0.0, 255.0)
+
     def _call_tf(self, inputs, repeat_frames=True):
         image = tf.cast(inputs, "float32")
-        target_h, target_w = _smart_resize_tf(
-            tf.shape(image)[0],
-            tf.shape(image)[1],
-            self._factor,
-            self.min_pixels,
-            self.max_pixels,
-        )
+        height, width = tf.shape(image)[0], tf.shape(image)[1]
+        target_h, target_w = self._target_size_tf(height, width)
         if inputs.dtype.is_integer:
             image = resize_integer_pixels_tf(
                 image[tf.newaxis],
@@ -518,14 +547,11 @@ class Qwen3VLImageConverter(ImageConverter):
                 self.interpolation,
                 self.antialias,
             )[0]
+            image = tf.clip_by_value(image, 0.0, 255.0)
         else:
-            image = tf.image.resize(
-                image[tf.newaxis],
-                (target_h, target_w),
-                method=self.interpolation,
-                antialias=self.antialias,
+            image = self._resize_float_tf(
+                image[tf.newaxis], target_h, target_w
             )[0]
-        image = tf.clip_by_value(image, 0.0, 255.0)
         # Normalize with TF constants. `_normalize` uses backend ops, which
         # on JAX would copy the image to the device and back.
         if self.scale is not None:
@@ -551,22 +577,16 @@ class Qwen3VLImageConverter(ImageConverter):
         is_int = is_int_dtype(inputs.dtype)
         image = ops.cast(inputs, "float32")
         height, width = (int(d) for d in ops.shape(image)[:2])
-        target_h, target_w = smart_resize(
-            height, width, self._factor, self.min_pixels, self.max_pixels
-        )
+        target_h, target_w = self._target_size(height, width)
         image = ops.expand_dims(image, 0)
         if is_int:
             image = resize_integer_pixels(
                 image, target_h, target_w, self.interpolation, self.antialias
             )
+            image = ops.clip(image, 0.0, 255.0)
         else:
-            image = ops.image.resize(
-                image,
-                size=(target_h, target_w),
-                interpolation=self.interpolation,
-                antialias=self.antialias,
-            )
-        image = self._normalize(ops.clip(image[0], 0.0, 255.0))
+            image = self._resize_float(image, target_h, target_w)
+        image = self._normalize(image[0])
         p, m = self.patch_size, self.spatial_merge_size
         grid_h = target_h // p
         grid_w = target_w // p
