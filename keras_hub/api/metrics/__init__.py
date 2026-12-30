@@ -5,6 +5,7 @@ since your modifications would be overwritten.
 """
 
 from keras_hub.src.metrics.bleu import Bleu as Bleu
+from keras_hub.src.metrics.clip_score import CLIPScore as CLIPScore
 from keras_hub.src.metrics.edit_distance import EditDistance as EditDistance
 from keras_hub.src.metrics.perplexity import Perplexity as Perplexity
 from keras_hub.src.metrics.rouge_l import RougeL as RougeL

@@ -69,6 +69,36 @@ class NoTensorflow(unittest.TestCase):
         self.assertIn("pixel_values", outputs)
         self.assertIn("pixel_position_ids", outputs)
 
+    def test_clip_score_works(self):
+        backbone = keras_hub.models.CLIPBackbone(
+            vision_encoder=keras_hub.models.CLIPVisionEncoder(
+                8, 16, 1, 2, 32, image_shape=(16, 16, 3), name="vision_encoder"
+            ),
+            text_encoder=keras_hub.models.CLIPTextEncoder(
+                16, 16, 16, 1, 2, 32, name="text_encoder"
+            ),
+            projection_dim=16,
+        )
+        tokenizer = keras_hub.models.CLIPTokenizer(
+            vocabulary={
+                "<|startoftext|>": 0,
+                "<|endoftext|>": 1,
+                "a": 2,
+                "t</w>": 3,
+                "at</w>": 4,
+            },
+            merges=["a t</w>"],
+        )
+        preprocessor = keras_hub.models.CLIPPreprocessor(
+            tokenizer=tokenizer,
+            image_converter=keras_hub.layers.CLIPImageConverter((16, 16)),
+            sequence_length=8,
+        )
+        metric = keras_hub.metrics.CLIPScore(backbone, preprocessor)
+        images = np.ones((2, 16, 16, 3), dtype="uint8")
+        metric.update_state(images, images)
+        self.assertAlmostEqual(float(metric.result()), 100.0, places=4)
+
     def test_muse_glimmer_generate_preprocess_works(self):
         # The `generate()` path of the MuseGlimmer preprocessor builds the
         # vision inputs without TensorFlow.
