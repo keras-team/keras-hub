@@ -1,5 +1,7 @@
 import random
 
+import keras
+
 from keras_hub.src.api_export import keras_hub_export
 from keras_hub.src.layers.preprocessing.preprocessing_layer import (
     PreprocessingLayer,
@@ -371,6 +373,15 @@ class RandomDeletion(PreprocessingLayer):
             }
         )
         return config
+
+    @classmethod
+    def from_config(cls, config):
+        config = dict(config)
+        for key in ("skip_fn", "skip_py_fn"):
+            value = config.get(key)
+            if isinstance(value, dict):
+                config[key] = keras.saving.deserialize_keras_object(value)
+        return super().from_config(config)
 
     def compute_output_shape(self, inputs_shape):
         inputs_shape = list(inputs_shape)

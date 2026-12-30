@@ -13,6 +13,16 @@ from keras_hub.src.utils import tensor_utils
 from keras_hub.src.utils.tensor_utils import tf
 
 
+@keras.saving.register_keras_serializable(package="random_swap_test")
+def _skip_zero(token):
+    return token == 0
+
+
+@keras.saving.register_keras_serializable(package="random_swap_test")
+def _skip_zero_tf(token):
+    return tf.equal(token, 0)
+
+
 class RandomSwapTest(TestCase):
     def test_layer_basics(self):
         # `rate=0.0` never swaps, so the result doesn't depend on the
@@ -298,3 +308,53 @@ class RandomSwapTest(TestCase):
                 ImportError, "skip_py_fn.*requires `tensorflow`"
             ):
                 RandomSwap(rate=0.5, max_swaps=1, skip_fn=skip_fn)
+
+    def test_skip_py_fn_serialization_roundtrip(self):
+        layer = RandomSwap(rate=0.9, max_swaps=3, seed=3, skip_py_fn=_skip_zero)
+        x = [1, 0, 2, 3, 4]
+        before = layer(x)
+
+        serialized = keras.layers.serialize(layer)
+        restored = keras.layers.deserialize(serialized)
+        self.assertIs(restored.skip_py_fn, _skip_zero)
+        self.assertIsInstance(serialized["config"]["skip_py_fn"], dict)
+        after = restored(x)
+        self.assertIsNone(restored._generator)
+        self.assertEqual(after, before)
+        self.assertNotEqual(after, x)
+        self.assertEqual(after[1], 0)
+        self.assertEqual(sorted(after), sorted(x))
+        self.assertEqual(
+            restored(x, rng=np.random.default_rng(0)),
+            layer(x, rng=np.random.default_rng(0)),
+        )
+
+        # Direct `from_config(layer.get_config())` keeps raw callables intact.
+        from_cfg = RandomSwap.from_config(layer.get_config())
+        self.assertIs(from_cfg.skip_py_fn, _skip_zero)
+        self.assertEqual(from_cfg(x), before)
+
+        # Direct `from_config` with a serialized callback does not mutate `cfg`.
+        cfg = dict(serialized["config"])
+        from_serialized = RandomSwap.from_config(cfg)
+        self.assertIs(from_serialized.skip_py_fn, _skip_zero)
+        self.assertIsInstance(cfg["skip_py_fn"], dict)
+
+    @pytest.mark.requires_tf
+    def test_skip_fn_serialization_roundtrip(self):
+        layer = RandomSwap(rate=0.9, max_swaps=3, seed=3, skip_fn=_skip_zero_tf)
+        x = [1, 0, 2, 3, 4]
+        before = keras.ops.convert_to_numpy(layer(x)).tolist()
+
+        restored = keras.layers.deserialize(keras.layers.serialize(layer))
+        self.assertIs(restored.skip_fn, _skip_zero_tf)
+        after = keras.ops.convert_to_numpy(restored(x)).tolist()
+        self.assertEqual(after, before)
+        self.assertNotEqual(after, x)
+        self.assertEqual(after[1], 0)
+        self.assertEqual(sorted(after), sorted(x))
+        with self.assertRaisesRegex(ValueError, "`rng` is only supported"):
+            restored(x, rng=np.random.default_rng(0))
+
+        from_cfg = RandomSwap.from_config(layer.get_config())
+        self.assertIs(from_cfg.skip_fn, _skip_zero_tf)
