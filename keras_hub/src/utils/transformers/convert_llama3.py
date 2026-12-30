@@ -21,6 +21,7 @@ def convert_backbone_config(transformers_config):
         "num_key_value_heads": transformers_config["num_key_value_heads"],
         "tie_word_embeddings": transformers_config["tie_word_embeddings"],
         "rope_max_wavelength": rope_theta,
+        "layer_norm_epsilon": transformers_config.get("rms_norm_eps", 1e-6),
     }
 
     if transformers_config.get("rope_scaling", None) is not None:
