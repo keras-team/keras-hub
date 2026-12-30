@@ -11,14 +11,15 @@ from keras_hub.src.models.gemma3.gemma3_image_converter import (
     Gemma3ImageConverter,
 )
 from keras_hub.src.models.gemma3.gemma3_tokenizer import Gemma3Tokenizer
-from keras_hub.src.utils.tensor_utils import assert_tf_installed
+from keras_hub.src.utils.tensor_utils import canonicalize_python_string_inputs
+from keras_hub.src.utils.tensor_utils import (
+    convert_preprocessing_outputs_python,
+)
+from keras_hub.src.utils.tensor_utils import convert_to_numpy
 from keras_hub.src.utils.tensor_utils import preprocessing_function
 from keras_hub.src.utils.tensor_utils import strip_to_ragged
-
-try:
-    import tensorflow as tf
-except ImportError:
-    tf = None
+from keras_hub.src.utils.tensor_utils import strip_to_ragged_python
+from keras_hub.src.utils.tensor_utils import tf
 
 
 @keras_hub_export("keras_hub.models.Gemma3CausalLMPreprocessor")
@@ -65,7 +66,8 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             per image. Defaults to 256.
 
     Call arguments:
-        x: A string, `tf.Tensor` or list of python strings.
+        x: A dict with `"prompts"`, `"responses"`, and optional `"images"`
+            (accepting strings, lists, NumPy arrays, or tensors).
         y: Label data. Should always be `None` as the layer generates labels.
         sample_weight: Label weights. Should always be `None` as the layer
             generates label weights.
@@ -256,7 +258,6 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         num_vision_tokens_per_image=256,
         **kwargs,
     ):
-        assert_tf_installed("Gemma3CausalLMPreprocessor")
         super().__init__(
             tokenizer=tokenizer,
             sequence_length=sequence_length,
@@ -310,7 +311,87 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         )
         self.built = True
 
-    def _get_vision_indices(self, vision_mask):
+    def _image_token_replacement(self):
+        return (
+            f"\n\n{self.start_of_image_token}"
+            + self.image_placeholder * self.num_vision_tokens_per_image
+            + f"{self.end_of_image_token}\n\n"
+        )
+
+    def _ids_to_strip(self):
+        # We do not want to strip SoI token because it is provided by the user.
+        return [
+            token_id
+            for token_id in self.tokenizer.special_token_ids
+            if token_id != self.tokenizer.start_of_image_token_id
+        ]
+
+    def _canonicalize_text_python(self, text, name="prompts"):
+        texts, batched, outer_shape = canonicalize_python_string_inputs(text)
+        if outer_shape is not None:
+            raise ValueError(
+                "Expected rank-0 or rank-1 string inputs. "
+                f"Received outer shape: {outer_shape}"
+            )
+        if batched and len(texts) == 0:
+            raise ValueError(f"`{name}` cannot be empty.")
+        return texts, batched
+
+    def _validate_text_pair_python(self, prompts, responses):
+        prompts, batched = self._canonicalize_text_python(
+            prompts, name="prompts"
+        )
+        responses, responses_batched = self._canonicalize_text_python(
+            responses, name="responses"
+        )
+        if batched != responses_batched:
+            raise ValueError(
+                "`prompts` and `responses` must have the same rank "
+                "(both batched or both unbatched)."
+            )
+        if len(prompts) != len(responses):
+            raise ValueError(
+                "`prompts` and `responses` must have the same length. "
+                f"Received: len(prompts)={len(prompts)}, "
+                f"len(responses)={len(responses)}."
+            )
+        return prompts, responses, batched
+
+    def _check_non_empty_prompts_tf(self, prompts):
+        if (isinstance(prompts, (list, tuple)) and len(prompts) == 0) or (
+            hasattr(prompts, "shape")
+            and len(prompts.shape) == 1
+            and prompts.shape[0] == 0
+        ):
+            raise ValueError("`prompts` cannot be empty.")
+        if (
+            isinstance(prompts, tf.Tensor)
+            and prompts.shape.rank == 1
+            and prompts.shape[0] is None
+        ):
+            with tf.control_dependencies(
+                [
+                    tf.debugging.assert_positive(
+                        tf.shape(prompts)[0],
+                        message="`prompts` cannot be empty.",
+                    )
+                ]
+            ):
+                prompts = tf.identity(prompts)
+        return prompts
+
+    def _get_vision_indices_python(self, vision_mask):
+        mask = convert_to_numpy(vision_mask).astype(bool)
+        max_tokens = (
+            self.max_images_per_prompt * self.num_vision_tokens_per_image
+        )
+        indices = np.zeros((mask.shape[0], max_tokens), dtype="int32")
+        for i in range(mask.shape[0]):
+            pos = np.flatnonzero(mask[i])[:max_tokens]
+            indices[i, : len(pos)] = pos
+        return indices
+
+    def _get_vision_indices_tf(self, vision_mask):
         """Computes indices given vision mask, and pads with 0.
 
         If `vision_mask` is
@@ -371,7 +452,70 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         )
         return batched_vision_indices
 
-    def _format_output(
+    def _format_output_python(
+        self,
+        images,
+        token_ids,
+        vision_mask,
+        response_mask,
+        padding_mask,
+        return_labels=False,
+        text_only_input=False,
+        batched=False,
+    ):
+        if return_labels:
+            # Target `y` will be the next token.
+            y = token_ids[..., 1:]
+            # Only compute the loss for labels in the response.
+            sample_weight = response_mask[..., 1:]
+
+            # The last token does not have a next token. So, remove it.
+            token_ids = token_ids[..., :-1]
+            vision_mask = vision_mask[..., :-1]
+            response_mask = response_mask[..., :-1]
+            padding_mask = padding_mask[..., :-1]
+
+        batch_size = vision_mask.shape[0]
+
+        if text_only_input:
+            vision_indices = np.ones((batch_size, 0), dtype="int32")
+        else:
+            vision_indices = self._get_vision_indices_python(
+                vision_mask=vision_mask
+            )
+
+        x = {
+            # Image
+            "images": images if batched else np.squeeze(images, axis=0),
+            # Text
+            "token_ids": (
+                token_ids if batched else np.squeeze(token_ids, axis=0)
+            ),
+            "vision_indices": (
+                vision_indices
+                if batched
+                else np.squeeze(vision_indices, axis=0)
+            ),
+            "vision_mask": (
+                vision_mask if batched else np.squeeze(vision_mask, axis=0)
+            ),
+            "padding_mask": (
+                padding_mask if batched else np.squeeze(padding_mask, axis=0)
+            ),
+        }
+
+        if return_labels:
+            if not batched:
+                y = np.squeeze(y, axis=0)
+                sample_weight = np.squeeze(sample_weight, axis=0)
+
+            return convert_preprocessing_outputs_python(
+                keras.utils.pack_x_y_sample_weight(x, y, sample_weight)
+            )
+        else:
+            return convert_preprocessing_outputs_python(x)
+
+    def _format_output_tf(
         self,
         images,
         token_ids,
@@ -405,7 +549,9 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
                 dtype=tf.int32,
             )
         else:
-            vision_indices = self._get_vision_indices(vision_mask=vision_mask)
+            vision_indices = self._get_vision_indices_tf(
+                vision_mask=vision_mask
+            )
 
         x = {
             # Image
@@ -438,30 +584,259 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         else:
             return x
 
-    def _preprocess_images(self, images, batched):
+    def _run_image_converter_tf(self, batch):
+        images = self.image_converter(batch)
+        # Inside a Grain pipeline the image converter returns NumPy arrays,
+        # otherwise torch tensors which may live on an accelerator.
+        if keras.config.backend() == "torch" and keras.ops.is_tensor(images):
+            images = images.cpu()
+        return tf.convert_to_tensor(images)
+
+    def _unpack_images_python(self, images, batched):
+        def _is_array_or_tensor(x):
+            return (
+                isinstance(x, np.ndarray)
+                or keras.ops.is_tensor(x)
+                or (tf is not None and isinstance(x, tf.Tensor))
+            )
+
+        def _is_image_item(x):
+            if _is_array_or_tensor(x):
+                return len(x.shape) == 3
+            cur = x
+            for _ in range(3):
+                if not isinstance(cur, (list, tuple)) or len(cur) == 0:
+                    return False
+                cur = cur[0]
+            return isinstance(cur, (int, float, np.number))
+
+        def _unpack_dense(x, batched):
+            if isinstance(x, (list, tuple)):
+                x = keras.tree.map_structure(convert_to_numpy, x)
+            arr = convert_to_numpy(x)
+            if not batched:
+                if arr.ndim == 3:
+                    return [[arr]]
+                if arr.ndim == 4:
+                    return [list(arr)]
+                raise ValueError(
+                    "Unbatched `images` must have rank 3 or 4. "
+                    f"Received shape: {arr.shape}"
+                )
+            if arr.ndim == 4:
+                return [[img] for img in arr]
+            if arr.ndim == 5:
+                return [list(row) for row in arr]
+            raise ValueError(
+                "Batched `images` must have rank 4 or 5. "
+                f"Received shape: {arr.shape}"
+            )
+
+        if tf is not None and isinstance(images, tf.RaggedTensor):
+            rank = images.shape.rank
+            if not batched:
+                if rank == 3:
+                    return [[images.to_tensor().numpy()]]
+                if rank == 4:
+                    return [
+                        [
+                            img.to_tensor().numpy()
+                            if isinstance(img, tf.RaggedTensor)
+                            else img.numpy()
+                            for img in images
+                        ]
+                    ]
+                raise ValueError(
+                    "Unbatched `images` must have rank 3 or 4. "
+                    f"Received shape: {images.shape}"
+                )
+            if rank == 4:
+                return [
+                    [
+                        img.to_tensor().numpy()
+                        if isinstance(img, tf.RaggedTensor)
+                        else img.numpy()
+                    ]
+                    for img in images
+                ]
+            if rank == 5:
+                return [
+                    [
+                        img.to_tensor().numpy()
+                        if isinstance(img, tf.RaggedTensor)
+                        else img.numpy()
+                        for img in row
+                    ]
+                    for row in images
+                ]
+            raise ValueError(
+                "Batched `images` must have rank 4 or 5. "
+                f"Received shape: {images.shape}"
+            )
+
+        if _is_array_or_tensor(images):
+            return _unpack_dense(images, batched)
+
+        if isinstance(images, (list, tuple)):
+            if len(images) == 0:
+                raise ValueError("`images` cannot be empty.")
+            if not batched:
+                if _is_image_item(images[0]):
+                    return [list(images)]
+                return _unpack_dense(images, batched=False)
+            if _is_image_item(images[0]):
+                return [[img] for img in images]
+            if (
+                isinstance(images[0], (list, tuple))
+                and (len(images[0]) == 0 or _is_image_item(images[0][0]))
+            ) or (_is_array_or_tensor(images[0]) and len(images[0].shape) == 4):
+                return [
+                    list(convert_to_numpy(row))
+                    if _is_array_or_tensor(row)
+                    else list(row)
+                    for row in images
+                ]
+            return _unpack_dense(images, batched=True)
+
+        raise ValueError(
+            "`images` should be a list, ragged tensor, dense tensor."
+            f"Received: `type(images)` = {type(images)}"
+        )
+
+    def _preprocess_images_python(self, images, batched, batch_size):
+        desired_height, desired_width = self.image_converter.image_size
+        rows = self._unpack_images_python(images, batched)
+        if len(rows) != batch_size:
+            raise ValueError(
+                "`images` batch size must match `prompts` batch size. "
+                f"Received: {len(rows)} image rows for {batch_size} prompts."
+            )
+
+        # Convert every leaf to CPU NumPy before checking shapes or resizing.
+        np_rows = []
+        for row in rows:
+            np_row = []
+            for img in row:
+                img = convert_to_numpy(img)
+                if img.ndim != 3 or img.shape[-1] != 3:
+                    raise ValueError(
+                        "Each image must have shape (H, W, 3). "
+                        f"Received shape: {img.shape}"
+                    )
+                np_row.append(img)
+            np_rows.append(np_row)
+
+        # Detect jagged Python lists and determine the common input dtype
+        # across all rows and images BEFORE slicing to `max_images_per_prompt`,
+        # matching `tf.ragged.constant`'s dtype inference.
+        is_list_input = isinstance(images, (list, tuple))
+        is_jagged_list = False
+        if is_list_input:
+            row_lengths = {len(row) for row in np_rows}
+            shapes = {img.shape for row in np_rows for img in row}
+            is_jagged_list = len(row_lengths) > 1 or len(shapes) > 1
+
+        all_dtypes = [img.dtype for row in np_rows for img in row]
+        if not all_dtypes:
+            common_in_dtype = np.dtype("float32")
+        elif any(keras.backend.is_float_dtype(d) for d in all_dtypes):
+            common_in_dtype = np.dtype("float32")
+        elif is_list_input and (
+            any(d == np.int64 for d in all_dtypes)
+            or is_jagged_list
+            or len(set(all_dtypes)) > 1
+        ):
+            common_in_dtype = np.dtype("int32")
+        else:
+            common_in_dtype = all_dtypes[0]
+
+        sliced_rows = [row[: self.max_images_per_prompt] for row in np_rows]
+        flat_imgs = [
+            img.astype(common_in_dtype) if img.dtype != common_in_dtype else img
+            for row in sliced_rows
+            for img in row
+        ]
+        needs_padding = any(
+            len(row) < self.max_images_per_prompt for row in sliced_rows
+        )
+        out_shape = (
+            len(sliced_rows),
+            self.max_images_per_prompt,
+            desired_height,
+            desired_width,
+            3,
+        )
+        if flat_imgs and len({img.shape for img in flat_imgs}) == 1:
+            converted_flat = convert_to_numpy(
+                self.image_converter(np.stack(flat_imgs, axis=0))
+            )
+            if not needs_padding:
+                return converted_flat.reshape(out_shape)
+        else:
+            converted_flat = [
+                convert_to_numpy(
+                    self.image_converter(np.expand_dims(img, axis=0))
+                )[0]
+                for img in flat_imgs
+            ]
+
+        if needs_padding:
+            empty_slot = convert_to_numpy(
+                self.image_converter(
+                    np.zeros((1, 1, 1, 3), dtype=common_in_dtype)
+                )
+            )[0]
+            out = np.broadcast_to(empty_slot, out_shape).copy()
+        else:
+            out_dtype = (
+                converted_flat[0].dtype
+                if len(converted_flat) > 0
+                else self.image_converter.compute_dtype
+            )
+            out = np.empty(out_shape, dtype=out_dtype)
+
+        idx = 0
+        for i, row in enumerate(sliced_rows):
+            for j in range(len(row)):
+                out[i, j] = converted_flat[idx]
+                idx += 1
+        return out
+
+    def _preprocess_images_tf(self, images, batched, batch_size):
         desired_height = self.image_converter.image_size[0]
         desired_width = self.image_converter.image_size[1]
 
         # Images can be lists/ragged tensors. We need to pad them/truncate them.
-        if isinstance(images, (list, np.ndarray)):
+        if isinstance(images, list):
             images = tf.ragged.constant(images)
         elif isinstance(images, tf.RaggedTensor):
             pass
-        elif isinstance(images, tf.Tensor):
-            images = tf.RaggedTensor.from_tensor(images)
+        elif isinstance(images, (np.ndarray, tf.Tensor)):
+            images = tf.convert_to_tensor(images)
         else:
             # Attempt to convert anyway. This handles the case where
             # the inputs might be `jax.Array`, `torch.Tensor`. To check the
             # type, we will have to import all three frameworks, which is
             # undesirable.
             try:
-                images = tf.RaggedTensor.from_tensor(images)
+                if keras.ops.is_tensor(images):
+                    images = tf.convert_to_tensor(convert_to_numpy(images))
+                else:
+                    images = tf.RaggedTensor.from_tensor(images)
             except:  # noqa: E722
                 raise ValueError(
                     "`images` should be a list, ragged tensor, dense tensor."
                     f"Received: `type(images)` = {type(images)}"
                 )
 
+        is_ragged = isinstance(images, tf.RaggedTensor)
+        if batched and images.shape.rank == 3:
+            raise ValueError(
+                "Batched `images` must have rank 4 or 5. "
+                f"Received shape: {images.shape}"
+            )
+        if not is_ragged:
+            images = tf.RaggedTensor.from_tensor(images)
         if not batched:
             images = tf.expand_dims(images, axis=0)
 
@@ -469,48 +844,228 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         if len(images.shape) == 4:
             images = tf.expand_dims(images, axis=1)
 
-        # Convert to dense tensor.
-        images = images.to_tensor(
-            shape=[None, self.max_images_per_prompt, None, None, 3],
-            default_value=0,
+        static_image_batch = images.shape[0]
+        static_prompt_batch = tf.get_static_value(batch_size)
+        if static_image_batch is not None and static_prompt_batch is not None:
+            if int(static_image_batch) != int(static_prompt_batch):
+                raise ValueError(
+                    "`images` batch size must match `prompts` batch size. "
+                    f"Received: {int(static_image_batch)} image rows for "
+                    f"{int(static_prompt_batch)} prompts."
+                )
+        else:
+            with tf.control_dependencies(
+                [
+                    tf.debugging.assert_equal(
+                        images.nrows(out_type=tf.int32),
+                        tf.cast(batch_size, tf.int32),
+                        message=(
+                            "`images` batch size must match `prompts` "
+                            "batch size."
+                        ),
+                    )
+                ]
+            ):
+                images = images.with_values(tf.identity(images.values))
+
+        if not is_ragged:
+            # Convert to dense tensor.
+            images = images.to_tensor(
+                shape=[None, self.max_images_per_prompt, None, None, 3],
+                default_value=0,
+            )
+
+            # Resize, rescale, etc. the images.
+            original_images_shape = tf.shape(images)
+
+            # Before passing through image converter, we need to collapse the
+            # first two dimensions (`batch_size`, `max_images_per_prompt`) into
+            # one.
+            images = tf.reshape(
+                images,
+                [
+                    -1,
+                    original_images_shape[-3],
+                    original_images_shape[-2],
+                    original_images_shape[-1],
+                ],
+            )
+            images = self._run_image_converter_tf(images)
+
+            # Recover the rank.
+            images = tf.reshape(
+                images,
+                [
+                    original_images_shape[0],
+                    self.max_images_per_prompt,
+                    desired_height,
+                    desired_width,
+                    original_images_shape[-1],
+                ],
+            )
+            return images
+
+        if len(images.shape) != 5:
+            # Let `to_tensor` raise TensorFlow's shape-mismatch error for
+            # malformed empty nested lists such as `[[]]` / `[[], []]`.
+            images.to_tensor(
+                shape=[None, self.max_images_per_prompt, None, None, 3],
+                default_value=0,
+            )
+
+        empty_slot = self._run_image_converter_tf(
+            tf.zeros([1, 1, 1, 3], dtype=images.dtype)
+        )[0]
+        images = images[:, : self.max_images_per_prompt]
+        row_lengths = images.row_lengths()
+        flat_images = images.values
+
+        def convert_one(img):
+            if isinstance(img, tf.RaggedTensor):
+                img = img.to_tensor()
+            converted = self._run_image_converter_tf(tf.expand_dims(img, 0))
+            return tf.squeeze(converted, axis=0)
+
+        converted = tf.map_fn(
+            convert_one,
+            flat_images,
+            fn_output_signature=tf.TensorSpec(
+                shape=[desired_height, desired_width, 3],
+                dtype=empty_slot.dtype,
+            ),
         )
-
-        # Resize, rescale, etc. the images.
-        original_images_shape = tf.shape(images)
-
-        # Before passing through image converter, we need to collapse the
-        # first two dimensions (`batch_size`, `max_images_per_prompt`) into one.
-        images = tf.reshape(
-            images,
-            [
-                -1,
-                original_images_shape[-3],
-                original_images_shape[-2],
-                original_images_shape[-1],
-            ],
+        batched_images = tf.RaggedTensor.from_row_lengths(
+            values=converted,
+            row_lengths=row_lengths,
         )
-        images = self.image_converter(images)
-
-        # Inside a Grain pipeline the image converter returns NumPy arrays,
-        # otherwise torch tensors which may live on an accelerator.
-        if keras.config.backend() == "torch" and keras.ops.is_tensor(images):
-            images = images.cpu()
-
-        # Recover the rank.
-        images = tf.reshape(
-            images,
-            [
-                original_images_shape[0],
+        return batched_images.to_tensor(
+            shape=[
+                None,
                 self.max_images_per_prompt,
                 desired_height,
                 desired_width,
-                original_images_shape[-1],
+                3,
             ],
+            default_value=empty_slot,
         )
-        return images
+
+    def _format_multimodal_output_python(
+        self,
+        images,
+        token_ids,
+        response_mask,
+        padding_mask,
+        batched,
+        return_labels,
+    ):
+        batch_size = token_ids.shape[0]
+        desired_height = self.image_converter.image_size[0]
+        desired_width = self.image_converter.image_size[1]
+        if images is None:
+            images = np.ones(
+                (batch_size, 0, desired_height, desired_width, 3),
+                dtype="float32",
+            )
+            vision_mask = np.zeros_like(token_ids, dtype=bool)
+            return self._format_output_python(
+                images=images,
+                token_ids=token_ids,
+                vision_mask=vision_mask,
+                response_mask=response_mask,
+                padding_mask=padding_mask,
+                return_labels=return_labels,
+                text_only_input=True,
+                batched=batched,
+            )
+
+        images = self._preprocess_images_python(
+            images=images, batched=batched, batch_size=batch_size
+        )
+        vision_mask = token_ids == self.tokenizer.image_placeholder_id
+        return self._format_output_python(
+            images=images,
+            token_ids=token_ids,
+            vision_mask=vision_mask,
+            response_mask=response_mask,
+            padding_mask=padding_mask,
+            return_labels=return_labels,
+            text_only_input=False,
+            batched=batched,
+        )
+
+    def _call_python(
+        self,
+        x,
+        y=None,
+        sample_weight=None,
+        sequence_length=None,
+    ):
+        sequence_length = sequence_length or self.sequence_length
+
+        # Extract text part of the input.
+        prompts, responses, batched = self._validate_text_pair_python(
+            x["prompts"], x["responses"]
+        )
+
+        images = x.get("images", None)
+        if self.text_only_model and images is not None:
+            raise ValueError(
+                "The initialized preprocessor/model is text-only, but "
+                " `images` is not `None`."
+            )
+
+        if not self.text_only_model:
+            replacement = self._image_token_replacement()
+            prompts = [
+                p.replace(self.start_of_image_token, replacement)
+                for p in prompts
+            ]
+
+        prompts = self.tokenizer(prompts)
+        responses = self.tokenizer(responses)
+
+        token_ids, segment_ids = self.packer(
+            (prompts, responses),
+            sequence_length=sequence_length + 1,
+            add_start_value=self.add_start_token,
+            add_end_value=self.add_end_token,
+        )
+        token_ids = convert_to_numpy(token_ids)
+        segment_ids = convert_to_numpy(segment_ids)
+        response_mask = segment_ids == 1
+        padding_mask = token_ids != self.tokenizer.pad_token_id
+
+        if self.text_only_model:
+            x_out = {
+                "token_ids": token_ids[..., :-1],
+                "padding_mask": padding_mask[..., :-1],
+            }
+            y_out = token_ids[..., 1:]
+            sw_out = response_mask[..., 1:]
+
+            if not batched:
+                x_out["token_ids"] = np.squeeze(x_out["token_ids"], axis=0)
+                x_out["padding_mask"] = np.squeeze(
+                    x_out["padding_mask"], axis=0
+                )
+                y_out = np.squeeze(y_out, axis=0)
+                sw_out = np.squeeze(sw_out, axis=0)
+
+            return convert_preprocessing_outputs_python(
+                keras.utils.pack_x_y_sample_weight(x_out, y_out, sw_out)
+            )
+
+        return self._format_multimodal_output_python(
+            images=images,
+            token_ids=token_ids,
+            response_mask=response_mask,
+            padding_mask=padding_mask,
+            batched=batched,
+            return_labels=True,
+        )
 
     @preprocessing_function
-    def call(
+    def _call_tf(
         self,
         x,
         y=None,
@@ -523,6 +1078,7 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
 
         # Extract text part of the input.
         prompts, responses = x["prompts"], x["responses"]
+        prompts = self._check_non_empty_prompts_tf(prompts)
         tf.debugging.assert_shapes([(prompts, ("N",)), (responses, ("N",))])
 
         # Find out if the input is batched/not batched. Uprank if not batched.
@@ -566,9 +1122,7 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             prompts = tf.strings.regex_replace(
                 prompts,
                 self.start_of_image_token,
-                f"\n\n{self.start_of_image_token}"
-                + self.image_placeholder * self.num_vision_tokens_per_image
-                + f"{self.end_of_image_token}\n\n",
+                self._image_token_replacement(),
             )
 
         # === Tokenization, padding, etc. ===
@@ -635,7 +1189,7 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
 
             vision_mask = tf.zeros_like(token_ids, dtype=bool)
 
-            return self._format_output(
+            return self._format_output_tf(
                 images=images,
                 token_ids=token_ids,
                 vision_mask=vision_mask,
@@ -648,11 +1202,13 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
 
         # == Branch: vision model, with non-`None` value for `images` ==
 
-        images = self._preprocess_images(images=images, batched=batched)
+        images = self._preprocess_images_tf(
+            images=images, batched=batched, batch_size=batch_size
+        )
 
         vision_mask = token_ids == self.tokenizer.image_placeholder_id
 
-        return self._format_output(
+        return self._format_output_tf(
             images=images,
             token_ids=token_ids,
             vision_mask=vision_mask,
@@ -663,24 +1219,93 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             batched=batched,
         )
 
-    @preprocessing_function
-    def generate_preprocess(
+    def _generate_preprocess_python(
         self,
         x,
         sequence_length=None,
     ):
-        """Convert strings to integer token input for generation.
+        if not self.built:
+            self.build(None)
 
-        Similar to calling the layer for training, this method takes in strings
-        or tensor strings, tokenizes and packs the input, and computes a padding
-        mask masking all inputs not filled in with a padded value.
+        if isinstance(x, dict):
+            images = x.get("images", None)
+            responses = x.get("responses", None)
+            prompts = x["prompts"]
+        else:
+            images = None
+            responses = None
+            prompts = x
 
-        Unlike calling the layer for training, this method does not compute
-        labels and will never append a `tokenizer.end_token_id` to the end of
-        the sequence (as generation is expected to continue at the end of the
-        inputted prompt).
-        """
+        if responses is not None:
+            prompts, responses, batched = self._validate_text_pair_python(
+                prompts, responses
+            )
+        else:
+            prompts, batched = self._canonicalize_text_python(
+                prompts, name="prompts"
+            )
 
+        if self.text_only_model and images is not None:
+            raise ValueError(
+                "The initialized preprocessor/model is text-only, but "
+                " `images` is not `None`."
+            )
+
+        if not self.text_only_model:
+            replacement = self._image_token_replacement()
+            prompts = [
+                p.replace(self.start_of_image_token, replacement)
+                for p in prompts
+            ]
+
+        prompts = self.tokenizer(prompts)
+
+        if responses is not None:
+            responses = self.tokenizer(responses)
+            segments = (prompts, responses)
+        else:
+            segments = (prompts,)
+
+        token_ids, segment_ids = self.packer(
+            segments,
+            sequence_length=sequence_length,
+            add_start_value=self.add_start_token,
+            add_end_value=False,
+        )
+        token_ids = convert_to_numpy(token_ids)
+        segment_ids = convert_to_numpy(segment_ids)
+        response_mask = segment_ids == 1
+        padding_mask = token_ids != self.tokenizer.pad_token_id
+
+        if self.text_only_model:
+            return convert_preprocessing_outputs_python(
+                {
+                    "token_ids": (
+                        token_ids if batched else np.squeeze(token_ids, axis=0)
+                    ),
+                    "padding_mask": (
+                        padding_mask
+                        if batched
+                        else np.squeeze(padding_mask, axis=0)
+                    ),
+                }
+            )
+
+        return self._format_multimodal_output_python(
+            images=images,
+            token_ids=token_ids,
+            response_mask=response_mask,
+            padding_mask=padding_mask,
+            batched=batched,
+            return_labels=False,
+        )
+
+    @preprocessing_function
+    def _generate_preprocess_tf(
+        self,
+        x,
+        sequence_length=None,
+    ):
         if not self.built:
             self.build(None)
 
@@ -696,6 +1321,8 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             images = None
             responses = None
             prompts = x
+
+        prompts = self._check_non_empty_prompts_tf(prompts)
 
         # Find out if the input is batched/not batched. Uprank if not batched.
         # In other preprocessors, we don't have to do this, but here, all
@@ -727,9 +1354,7 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             prompts = tf.strings.regex_replace(
                 prompts,
                 self.start_of_image_token,
-                f"\n\n{self.start_of_image_token}"
-                + self.image_placeholder * self.num_vision_tokens_per_image
-                + f"{self.end_of_image_token}\n\n",
+                self._image_token_replacement(),
             )
 
         # === Tokenization, padding, etc. ===
@@ -790,7 +1415,7 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
 
             vision_mask = tf.zeros_like(token_ids, dtype=bool)
 
-            return self._format_output(
+            return self._format_output_tf(
                 images=images,
                 token_ids=token_ids,
                 vision_mask=vision_mask,
@@ -802,11 +1427,13 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             )
 
         # == Branch: vision model, with non-`None` value for `images` ==
-        images = self._preprocess_images(images=images, batched=batched)
+        images = self._preprocess_images_tf(
+            images=images, batched=batched, batch_size=batch_size
+        )
 
         vision_mask = token_ids == self.tokenizer.image_placeholder_id
 
-        return self._format_output(
+        return self._format_output_tf(
             images=images,
             token_ids=token_ids,
             vision_mask=vision_mask,
@@ -828,28 +1455,25 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         )
         return config
 
-    @preprocessing_function
-    def generate_postprocess(
-        self,
-        x,
-    ):
-        """Convert integer token output to strings for generation.
-
-        This method reverses `generate_preprocess()`, by first removing all
-        padding and start/end tokens, and then converting the integer sequence
-        back to a string.
-        """
+    def _generate_postprocess_python(self, x):
         if not self.built:
             self.build(None)
 
         token_ids, padding_mask = x["token_ids"], x["padding_mask"]
-        ids_to_strip = self.tokenizer.special_token_ids
+        token_ids = strip_to_ragged_python(
+            token_ids, padding_mask, self._ids_to_strip()
+        )
+        return self.tokenizer.detokenize(token_ids)
 
-        # We do not want to strip SoI token because it is provided by the user.
-        if self.tokenizer.start_of_image_token_id in ids_to_strip:
-            ids_to_strip.remove(self.tokenizer.start_of_image_token_id)
+    @preprocessing_function
+    def _generate_postprocess_tf(self, x):
+        if not self.built:
+            self.build(None)
 
-        token_ids = strip_to_ragged(token_ids, padding_mask, ids_to_strip)
+        token_ids, padding_mask = x["token_ids"], x["padding_mask"]
+        token_ids = strip_to_ragged(
+            token_ids, padding_mask, self._ids_to_strip()
+        )
         return self.tokenizer.detokenize(token_ids)
 
     @property

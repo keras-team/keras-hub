@@ -26,7 +26,6 @@ from keras_hub.src.utils.keras_utils import gpu_supports_fused_attention_op
 from keras_hub.src.utils.tensor_utils import tf
 
 
-@pytest.mark.requires_tf
 class Gemma3CausalLMTest(TestCase, parameterized.TestCase):
     def setUp(self):
         self.tokenizer = MockGemma3Tokenizer()
@@ -111,19 +110,21 @@ class Gemma3CausalLMTest(TestCase, parameterized.TestCase):
 
         self.train_data = (
             {
-                "prompts": tf.constant(
-                    [
-                        "the quick brown fox <start_of_image>",
-                        "the quick brown fox",
-                    ]
-                ),
-                "responses": tf.constant(
-                    ["the earth is round", "the earth is round"]
-                ),
-                "images": tf.ragged.constant([[np.ones((8, 8, 3))], []]),
+                "prompts": [
+                    "the quick brown fox <start_of_image>",
+                    "the quick brown fox",
+                ],
+                "responses": ["the earth is round", "the earth is round"],
+                "images": np.ones((2, 1, 8, 8, 3), dtype="float32"),
             },
         )
-        self.input_data = self.preprocessor(*self.train_data)[0]
+        self.input_data = self.preprocessor(
+            {
+                "prompts": self.train_data[0]["prompts"],
+                "responses": self.train_data[0]["responses"],
+                "images": [[np.ones((8, 8, 3), dtype="float32")], []],
+            }
+        )[0]
 
     @parameterized.named_parameters(
         ("text_and_vision", "text_and_vision"), ("text_only", "text_only")
@@ -284,3 +285,26 @@ class Gemma3CausalLMTest(TestCase, parameterized.TestCase):
                 preset=preset,
                 input_data=self.text_input_data,
             )
+
+    @pytest.mark.requires_tf
+    def test_causal_lm_ragged_images_tf(self):
+        ragged_train_data = (
+            {
+                "prompts": tf.constant(
+                    [
+                        "the quick brown fox <start_of_image>",
+                        "the quick brown fox",
+                    ]
+                ),
+                "responses": tf.constant(
+                    ["the earth is round", "the earth is round"]
+                ),
+                "images": tf.ragged.constant([[np.ones((8, 8, 3))], []]),
+            },
+        )
+        self.run_task_test(
+            cls=Gemma3CausalLM,
+            init_kwargs=self.init_kwargs,
+            train_data=ragged_train_data,
+            expected_output_shape=(2, 20, 17),
+        )
