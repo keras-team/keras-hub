@@ -116,9 +116,25 @@ class BeamSampler(Sampler):
             logits, _, cache = next(prompt, cache, index)
             vocab_size = ops.shape(logits)[-1]
             probs = self.compute_probabilities(logits)
+            token_log_probs = ops.log(probs)
+            # Where `mask` is True (e.g. the rest of a longer prompt in a
+            # ragged batch), the next token is fixed. Only extend each beam
+            # with that token, so the beams stay distinct and their scores
+            # are the log-likelihood of the tokens they actually contain.
+            is_fixed_token = ops.equal(
+                ops.arange(vocab_size, dtype=prompt.dtype)[None, :],
+                prompt[:, index][:, None],
+            )
+            token_log_probs = ops.where(
+                ops.logical_and(
+                    mask[:, index][:, None], ops.logical_not(is_fixed_token)
+                ),
+                ops.cast(-1e9, token_log_probs.dtype),
+                token_log_probs,
+            )
 
             # Compute the running log-likelihood of each new candidate.
-            next_log_probs = ops.log(probs) + log_probs[..., None]
+            next_log_probs = token_log_probs + log_probs[..., None]
             # Reshape `preds` to shape `(batch_size, num_beams * vocab_size)`.
             next_log_probs = ops.reshape(
                 next_log_probs, [-1, self.num_beams * vocab_size]
