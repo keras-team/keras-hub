@@ -1,3 +1,4 @@
+import copy
 import os
 import pathlib
 
@@ -6,6 +7,7 @@ import numpy as np
 import pytest
 from absl.testing import parameterized
 
+from keras_hub.src.models.bert.bert_backbone import BertBackbone
 from keras_hub.src.models.bert.bert_text_classifier import BertTextClassifier
 from keras_hub.src.models.causal_lm import CausalLM
 from keras_hub.src.models.gemma.gemma_backbone import GemmaBackbone
@@ -60,6 +62,23 @@ class VariableTask(Task):
 
 
 class TestTask(TestCase):
+    def test_from_config_does_not_modify_config(self):
+        backbone = BertBackbone(
+            vocabulary_size=6,
+            num_layers=1,
+            num_heads=2,
+            hidden_dim=4,
+            intermediate_dim=8,
+            max_sequence_length=8,
+        )
+        task = BertTextClassifier(backbone=backbone, num_classes=2)
+        config = task.get_config()
+        original = copy.deepcopy(config)
+        first = BertTextClassifier.from_config(config)
+        second = BertTextClassifier.from_config(config)
+        self.assertEqual(config, original)
+        self.assertIsNot(first.backbone, second.backbone)
+
     def test_preset_accessors(self):
         bert_presets = set(BertTextClassifier.presets.keys())
         gpt2_presets = set(GPT2CausalLM.presets.keys())

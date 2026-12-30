@@ -186,6 +186,7 @@ class MaskedLMHead(keras.layers.Layer):
 
     @classmethod
     def from_config(cls, config):
+        config = config.copy()
         embedding = config.get("token_embedding")
         if embedding:
             config["token_embedding"] = keras.layers.deserialize(embedding)

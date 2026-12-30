@@ -1,3 +1,4 @@
+import copy
 import os
 import pathlib
 
@@ -13,6 +14,7 @@ from keras_hub.src.models.bert.bert_masked_lm_preprocessor import (
 from keras_hub.src.models.bert.bert_text_classifier_preprocessor import (
     BertTextClassifierPreprocessor,
 )
+from keras_hub.src.models.bert.bert_tokenizer import BertTokenizer
 from keras_hub.src.models.gpt2.gpt2_preprocessor import GPT2Preprocessor
 from keras_hub.src.models.preprocessor import Preprocessor
 from keras_hub.src.models.roberta.roberta_text_classifier_preprocessor import (
@@ -27,6 +29,17 @@ from keras_hub.src.utils.preset_utils import TOKENIZER_ASSET_DIR
 
 
 class TestPreprocessor(TestCase):
+    def test_from_config_does_not_modify_config(self):
+        preprocessor = BertTextClassifierPreprocessor(
+            BertTokenizer(["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "a"])
+        )
+        config = preprocessor.get_config()
+        original = copy.deepcopy(config)
+        first = BertTextClassifierPreprocessor.from_config(config)
+        second = BertTextClassifierPreprocessor.from_config(config)
+        self.assertEqual(config, original)
+        self.assertIsNot(first.tokenizer, second.tokenizer)
+
     def test_preset_accessors(self):
         bert_presets = set(BertTextClassifierPreprocessor.presets.keys())
         gpt2_presets = set(GPT2Preprocessor.presets.keys())
