@@ -3,6 +3,7 @@ import os
 from unittest import mock
 
 import keras
+import ml_dtypes
 import numpy as np
 import pytest
 
@@ -226,6 +227,7 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
                 "_preprocess_images_python",
                 "_get_vision_indices_python",
                 "_format_output_python",
+                "_format_multimodal_output_python",
             )
             msg = "Python path must not run"
         stack = contextlib.ExitStack()
@@ -313,6 +315,36 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
             mm.generate_preprocess(
                 {"prompts": ["the <start_of_image>"], "images": 123}
             )
+        # Mismatched prompt / image batch counts raise ValueError before
+        # running the image converter.
+        img = np.ones((8, 8, 3), dtype="float32")
+        two_prompts = ["the <start_of_image>", "quick <start_of_image>"]
+        with mock.patch.object(
+            mm.image_converter, "call", wraps=mm.image_converter.call
+        ) as spy:
+            for prompts, bad_images in (
+                (["the", "quick"], [[]]),
+                (["the"], [[], []]),
+                (two_prompts, [img]),
+                (two_prompts, img[None]),
+                (two_prompts, [[img]]),
+                (two_prompts, img[None, None]),
+                (two_prompts, [[img], [img], [img]]),
+            ):
+                with self.assertRaisesRegex(ValueError, "batch size"):
+                    mm.generate_preprocess(
+                        {"prompts": prompts, "images": bad_images}
+                    )
+            for bad_images in ([[]], [img]):
+                with self.assertRaisesRegex(ValueError, "batch size"):
+                    mm(
+                        {
+                            "prompts": ["the", "quick"],
+                            "responses": ["a", "b"],
+                            "images": bad_images,
+                        }
+                    )
+            self.assertEqual(spy.call_count, 0)
 
     def test_generate_preprocess_with_python_only_tokenizer(self):
         proto_path = os.path.join(
@@ -468,6 +500,57 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
                 tf_preprocessor({"prompts": [], "responses": []})
             with self.assertRaises(ValueError):
                 tf_preprocessor.generate_preprocess([])
+            # Unbatched TF path inputs remain valid.
+            x_u, _, _ = tf_preprocessor(
+                {
+                    "prompts": "the quick brown fox <start_of_image>",
+                    "responses": "round",
+                    "images": img,
+                }
+            )
+            self.assertEqual(keras.ops.shape(x_u["images"]), (2, 4, 4, 3))
+            gen_u = tf_preprocessor.generate_preprocess(
+                {
+                    "prompts": "the quick brown fox <start_of_image>",
+                    "images": img,
+                }
+            )
+            self.assertEqual(keras.ops.shape(gen_u["images"]), (2, 4, 4, 3))
+            # Eager TF path rejects mismatched prompt / image batch counts.
+            for bad_images in ([[]], [img], img[None]):
+                with self.assertRaisesRegex(ValueError, "batch size"):
+                    tf_preprocessor.generate_preprocess(
+                        {
+                            "prompts": [
+                                "the <start_of_image>",
+                                "quick <start_of_image>",
+                            ],
+                            "images": bad_images,
+                        }
+                    )
+            for bad_images in ([[]], [img]):
+                with self.assertRaisesRegex(ValueError, "batch size"):
+                    tf_preprocessor(
+                        {
+                            "prompts": [
+                                "the <start_of_image>",
+                                "quick <start_of_image>",
+                            ],
+                            "responses": ["a", "b"],
+                            "images": bad_images,
+                        }
+                    )
+            # Dense or ragged rank-3 image with batched prompts reports a rank
+            # error consistently with the Python path.
+            for rank3_img in (img, tf.ragged.constant(img)):
+                for n_prompts in (1, 8):
+                    with self.assertRaisesRegex(ValueError, "rank 4 or 5"):
+                        tf_preprocessor.generate_preprocess(
+                            {
+                                "prompts": ["the <start_of_image>"] * n_prompts,
+                                "images": rank3_img,
+                            }
+                        )
 
         default_mm = Gemma3CausalLMPreprocessor(**self.init_kwargs)
         with self._patch_workflow(default_mm, "python"):
@@ -516,6 +599,50 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
 
             with self.assertRaises(tf.errors.InvalidArgumentError):
                 gen_dynamic(tf.constant([], dtype=tf.string))
+
+            # Dynamic unknown-batch dense and ragged mismatches raise at
+            # runtime in graph mode.
+            @tf.function(
+                input_signature=[
+                    {
+                        "prompts": tf.TensorSpec([None], tf.string),
+                        "images": tf.TensorSpec([None, 8, 8, 3], tf.float32),
+                    }
+                ]
+            )
+            def gen_dynamic_dense(inputs):
+                return default_mm.generate_preprocess(inputs)
+
+            with self.assertRaises(tf.errors.InvalidArgumentError):
+                gen_dynamic_dense(
+                    {
+                        "prompts": tf.constant(
+                            ["the <start_of_image>", "quick <start_of_image>"]
+                        ),
+                        "images": tf.constant(img[None]),
+                    }
+                )
+
+            @tf.function(
+                input_signature=[
+                    {
+                        "prompts": tf.TensorSpec([None], tf.string),
+                        "images": tf.RaggedTensorSpec(
+                            [None, None, None, None, 3], tf.float32
+                        ),
+                    }
+                ]
+            )
+            def gen_dynamic_ragged(inputs):
+                return default_mm.generate_preprocess(inputs)
+
+            with self.assertRaises(tf.errors.InvalidArgumentError):
+                gen_dynamic_ragged(
+                    {
+                        "prompts": tf.constant(["the <start_of_image>"]),
+                        "images": tf.ragged.constant([[img], []]),
+                    }
+                )
 
     def test_mixed_image_sizes(self):
         img8 = np.ones((8, 8, 3), dtype="float32")
@@ -584,6 +711,38 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
         self.assertAllClose(imgs_4d[0, 0].mean(), 1.0)
         self.assertAllClose(imgs_4d[0, 1].mean(), -1.0)
 
+        # Uniform-shape batch uses one batched converter call; mixed sizes keep
+        # the per-image loop.
+        seen_shapes = []
+        orig_call = preprocessor.image_converter.call
+
+        def record_converter(x, *args, **kwargs):
+            seen_shapes.append(tuple(x.shape))
+            return orig_call(x, *args, **kwargs)
+
+        with mock.patch.object(
+            preprocessor.image_converter, "call", side_effect=record_converter
+        ):
+            preprocessor.generate_preprocess(
+                {
+                    "prompts": ["<start_of_image> <start_of_image>"] * 2,
+                    "images": np.ones((2, 2, 8, 8, 3), dtype="float32"),
+                }
+            )
+            self.assertEqual(seen_shapes, [(4, 8, 8, 3)])
+
+            seen_shapes.clear()
+            preprocessor.generate_preprocess(
+                {
+                    "prompts": ["<start_of_image> <start_of_image>"] * 2,
+                    "images": [[img8, img12], [img8, img8]],
+                }
+            )
+            self.assertEqual(
+                seen_shapes,
+                [(1, 8, 8, 3), (1, 12, 12, 3), (1, 8, 8, 3), (1, 8, 8, 3)],
+            )
+
     def test_image_dtype_parity(self):
         preprocessor = Gemma3CausalLMPreprocessor(**self.init_kwargs)
         u8_8 = np.full((8, 8, 3), 255, dtype="uint8")
@@ -617,15 +776,16 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
             keras.ops.convert_to_numpy(out_i64_list["images"]).dtype,
             np.int32,
         )
+        dense_i64 = np.full((1, 8, 8, 3), 255, dtype="int64")
         out_i64_dense = preprocessor.generate_preprocess(
             {
                 "prompts": ["the <start_of_image>"],
-                "images": np.full((1, 8, 8, 3), 255, dtype="int64"),
+                "images": dense_i64,
             }
         )
-        expected_i64_dtype = (
-            np.int64 if keras.config.backend() == "tensorflow" else np.int32
-        )
+        expected_i64_dtype = keras.ops.convert_to_numpy(
+            preprocessor.image_converter(dense_i64)
+        ).dtype
         self.assertEqual(
             keras.ops.convert_to_numpy(out_i64_dense["images"]).dtype,
             expected_i64_dtype,
@@ -650,6 +810,29 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
             self.assertEqual(imgs.dtype, np.float32)
             self.assertAllClose(imgs[0, 0].mean(), expected_means[0])
             self.assertAllClose(imgs[0, 1].mean(), expected_means[1])
+
+        # Non-integer bfloat16 promotes to float32 (jagged and mixed uint8).
+        bf16_half = np.full((8, 8, 3), 0.5, dtype=ml_dtypes.bfloat16)
+        out_bf16_jag = preprocessor.generate_preprocess(
+            {
+                "prompts": ["the <start_of_image>", "the"],
+                "images": [[bf16_half], []],
+            }
+        )
+        imgs_bf16_jag = keras.ops.convert_to_numpy(out_bf16_jag["images"])
+        self.assertEqual(imgs_bf16_jag.dtype, np.float32)
+        self.assertAllClose(imgs_bf16_jag[0, 0].mean(), 0.5)
+
+        out_bf16_mixed = preprocessor.generate_preprocess(
+            {
+                "prompts": ["<start_of_image> <start_of_image>"],
+                "images": [[u8_1, bf16_half]],
+            }
+        )
+        imgs_bf16_mixed = keras.ops.convert_to_numpy(out_bf16_mixed["images"])
+        self.assertEqual(imgs_bf16_mixed.dtype, np.float32)
+        self.assertAllClose(imgs_bf16_mixed[0, 0].mean(), 1.0)
+        self.assertAllClose(imgs_bf16_mixed[0, 1].mean(), 0.5)
 
     def test_image_containers_python(self):
         preprocessor = Gemma3CausalLMPreprocessor(**self.init_kwargs)
@@ -738,6 +921,31 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
         imgs_rj = keras.ops.convert_to_numpy(out_raw_jag["images"])
         self.assertAllClose(imgs_rj[0, 0].mean(), 1.0)
         self.assertAllClose(imgs_rj[1, 0].mean(), 0.0)
+
+        # Mixed row containers (4-D dense array + nested list / empty row)
+        # unpack each row by its own type in either order.
+        dense4 = np.stack(
+            [
+                np.full((8, 8, 3), 3.0, dtype="float32"),
+                np.full((8, 8, 3), 4.0, dtype="float32"),
+            ]
+        )
+        two_prompts = ["<start_of_image> <start_of_image>"] * 2
+        for mixed_row_imgs, expected_means in (
+            ([[a, b], dense4], [[1.0, 2.0], [3.0, 4.0]]),
+            ([dense4, [a, b]], [[3.0, 4.0], [1.0, 2.0]]),
+            ([dense4, []], [[3.0, 4.0], [0.0, 0.0]]),
+        ):
+            out_mixed_rows = preprocessor.generate_preprocess(
+                {"prompts": two_prompts, "images": mixed_row_imgs}
+            )
+            imgs_mr = keras.ops.convert_to_numpy(out_mixed_rows["images"])
+            self.assertEqual(imgs_mr.shape, (2, 2, 4, 4, 3))
+            for i in range(2):
+                for j in range(2):
+                    self.assertAllClose(
+                        imgs_mr[i, j].mean(), expected_means[i][j]
+                    )
 
     @pytest.mark.requires_tf
     def test_mixed_image_sizes_tf_data(self):
@@ -834,15 +1042,16 @@ class Gemma3CausalLMPreprocessorTest(TestCase):
         plain_tf = Gemma3CausalLMPreprocessor(
             **self.init_kwargs, _allow_python_workflow=False
         )
+        dense_i64 = np.full((1, 8, 8, 3), 255, dtype="int64")
         out_i64 = plain_tf.generate_preprocess(
             {
                 "prompts": ["the <start_of_image>"],
-                "images": np.full((1, 8, 8, 3), 255, dtype="int64"),
+                "images": dense_i64,
             }
         )
-        expected_i64_dtype = (
-            np.int64 if keras.config.backend() == "tensorflow" else np.int32
-        )
+        expected_i64_dtype = keras.ops.convert_to_numpy(
+            plain_tf.image_converter(dense_i64)
+        ).dtype
         self.assertEqual(
             keras.ops.convert_to_numpy(out_i64["images"]).dtype,
             expected_i64_dtype,

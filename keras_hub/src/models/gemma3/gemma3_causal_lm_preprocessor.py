@@ -686,12 +686,16 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
                 return _unpack_dense(images, batched=False)
             if _is_image_item(images[0]):
                 return [[img] for img in images]
-            if isinstance(images[0], (list, tuple)) and (
-                len(images[0]) == 0 or _is_image_item(images[0][0])
-            ):
-                return [list(row) for row in images]
-            if _is_array_or_tensor(images[0]) and len(images[0].shape) == 4:
-                return [list(convert_to_numpy(row)) for row in images]
+            if (
+                isinstance(images[0], (list, tuple))
+                and (len(images[0]) == 0 or _is_image_item(images[0][0]))
+            ) or (_is_array_or_tensor(images[0]) and len(images[0].shape) == 4):
+                return [
+                    list(convert_to_numpy(row))
+                    if _is_array_or_tensor(row)
+                    else list(row)
+                    for row in images
+                ]
             return _unpack_dense(images, batched=True)
 
         raise ValueError(
@@ -699,9 +703,14 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             f"Received: `type(images)` = {type(images)}"
         )
 
-    def _preprocess_images_python(self, images, batched):
+    def _preprocess_images_python(self, images, batched, batch_size):
         desired_height, desired_width = self.image_converter.image_size
         rows = self._unpack_images_python(images, batched)
+        if len(rows) != batch_size:
+            raise ValueError(
+                "`images` batch size must match `prompts` batch size. "
+                f"Received: {len(rows)} image rows for {batch_size} prompts."
+            )
 
         # Convert every leaf to CPU NumPy before checking shapes or resizing.
         np_rows = []
@@ -730,7 +739,7 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         all_dtypes = [img.dtype for row in np_rows for img in row]
         if not all_dtypes:
             common_in_dtype = np.dtype("float32")
-        elif any(np.issubdtype(d, np.floating) for d in all_dtypes):
+        elif any(keras.backend.is_float_dtype(d) for d in all_dtypes):
             common_in_dtype = np.dtype("float32")
         elif is_list_input and (
             any(d == np.int64 for d in all_dtypes)
@@ -741,31 +750,36 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         else:
             common_in_dtype = all_dtypes[0]
 
-        converted_rows = []
-        out_dtype = None
-        for row in np_rows:
-            converted_row = []
-            for img in row[: self.max_images_per_prompt]:
-                if img.dtype != common_in_dtype:
-                    img = img.astype(common_in_dtype)
-                converted = convert_to_numpy(
-                    self.image_converter(np.expand_dims(img, axis=0))
-                )[0]
-                if out_dtype is None:
-                    out_dtype = converted.dtype
-                converted_row.append(converted)
-            converted_rows.append(converted_row)
-
+        sliced_rows = [row[: self.max_images_per_prompt] for row in np_rows]
+        flat_imgs = [
+            img.astype(common_in_dtype) if img.dtype != common_in_dtype else img
+            for row in sliced_rows
+            for img in row
+        ]
         needs_padding = any(
-            len(row) < self.max_images_per_prompt for row in converted_rows
+            len(row) < self.max_images_per_prompt for row in sliced_rows
         )
         out_shape = (
-            len(converted_rows),
+            len(sliced_rows),
             self.max_images_per_prompt,
             desired_height,
             desired_width,
             3,
         )
+        if flat_imgs and len({img.shape for img in flat_imgs}) == 1:
+            converted_flat = convert_to_numpy(
+                self.image_converter(np.stack(flat_imgs, axis=0))
+            )
+            if not needs_padding:
+                return converted_flat.reshape(out_shape)
+        else:
+            converted_flat = [
+                convert_to_numpy(
+                    self.image_converter(np.expand_dims(img, axis=0))
+                )[0]
+                for img in flat_imgs
+            ]
+
         if needs_padding:
             empty_slot = convert_to_numpy(
                 self.image_converter(
@@ -774,17 +788,21 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             )[0]
             out = np.broadcast_to(empty_slot, out_shape).copy()
         else:
-            out = np.empty(
-                out_shape,
-                dtype=out_dtype or self.image_converter.compute_dtype,
+            out_dtype = (
+                converted_flat[0].dtype
+                if len(converted_flat) > 0
+                else self.image_converter.compute_dtype
             )
+            out = np.empty(out_shape, dtype=out_dtype)
 
-        for i, row in enumerate(converted_rows):
-            for j, img in enumerate(row):
-                out[i, j] = img
+        idx = 0
+        for i, row in enumerate(sliced_rows):
+            for j in range(len(row)):
+                out[i, j] = converted_flat[idx]
+                idx += 1
         return out
 
-    def _preprocess_images_tf(self, images, batched):
+    def _preprocess_images_tf(self, images, batched, batch_size):
         desired_height = self.image_converter.image_size[0]
         desired_width = self.image_converter.image_size[1]
 
@@ -812,6 +830,11 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
                 )
 
         is_ragged = isinstance(images, tf.RaggedTensor)
+        if batched and images.shape.rank == 3:
+            raise ValueError(
+                "Batched `images` must have rank 4 or 5. "
+                f"Received shape: {images.shape}"
+            )
         if not is_ragged:
             images = tf.RaggedTensor.from_tensor(images)
         if not batched:
@@ -820,6 +843,30 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
         # If the input is a list of images, instead of list of lists of images.
         if len(images.shape) == 4:
             images = tf.expand_dims(images, axis=1)
+
+        static_image_batch = images.shape[0]
+        static_prompt_batch = tf.get_static_value(batch_size)
+        if static_image_batch is not None and static_prompt_batch is not None:
+            if int(static_image_batch) != int(static_prompt_batch):
+                raise ValueError(
+                    "`images` batch size must match `prompts` batch size. "
+                    f"Received: {int(static_image_batch)} image rows for "
+                    f"{int(static_prompt_batch)} prompts."
+                )
+        else:
+            with tf.control_dependencies(
+                [
+                    tf.debugging.assert_equal(
+                        images.nrows(out_type=tf.int32),
+                        tf.cast(batch_size, tf.int32),
+                        message=(
+                            "`images` batch size must match `prompts` "
+                            "batch size."
+                        ),
+                    )
+                ]
+            ):
+                images = images.with_values(tf.identity(images.values))
 
         if not is_ragged:
             # Convert to dense tensor.
@@ -902,6 +949,50 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             default_value=empty_slot,
         )
 
+    def _format_multimodal_output_python(
+        self,
+        images,
+        token_ids,
+        response_mask,
+        padding_mask,
+        batched,
+        return_labels,
+    ):
+        batch_size = token_ids.shape[0]
+        desired_height = self.image_converter.image_size[0]
+        desired_width = self.image_converter.image_size[1]
+        if images is None:
+            images = np.ones(
+                (batch_size, 0, desired_height, desired_width, 3),
+                dtype="float32",
+            )
+            vision_mask = np.zeros_like(token_ids, dtype=bool)
+            return self._format_output_python(
+                images=images,
+                token_ids=token_ids,
+                vision_mask=vision_mask,
+                response_mask=response_mask,
+                padding_mask=padding_mask,
+                return_labels=return_labels,
+                text_only_input=True,
+                batched=batched,
+            )
+
+        images = self._preprocess_images_python(
+            images=images, batched=batched, batch_size=batch_size
+        )
+        vision_mask = token_ids == self.tokenizer.image_placeholder_id
+        return self._format_output_python(
+            images=images,
+            token_ids=token_ids,
+            vision_mask=vision_mask,
+            response_mask=response_mask,
+            padding_mask=padding_mask,
+            return_labels=return_labels,
+            text_only_input=False,
+            batched=batched,
+        )
+
     def _call_python(
         self,
         x,
@@ -964,37 +1055,13 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
                 keras.utils.pack_x_y_sample_weight(x_out, y_out, sw_out)
             )
 
-        batch_size = token_ids.shape[0]
-        desired_height = self.image_converter.image_size[0]
-        desired_width = self.image_converter.image_size[1]
-        if images is None:
-            images = np.ones(
-                (batch_size, 0, desired_height, desired_width, 3),
-                dtype="float32",
-            )
-            vision_mask = np.zeros_like(token_ids, dtype=bool)
-            return self._format_output_python(
-                images=images,
-                token_ids=token_ids,
-                vision_mask=vision_mask,
-                response_mask=response_mask,
-                padding_mask=padding_mask,
-                return_labels=True,
-                text_only_input=True,
-                batched=batched,
-            )
-
-        images = self._preprocess_images_python(images=images, batched=batched)
-        vision_mask = token_ids == self.tokenizer.image_placeholder_id
-        return self._format_output_python(
+        return self._format_multimodal_output_python(
             images=images,
             token_ids=token_ids,
-            vision_mask=vision_mask,
             response_mask=response_mask,
             padding_mask=padding_mask,
-            return_labels=True,
-            text_only_input=False,
             batched=batched,
+            return_labels=True,
         )
 
     @preprocessing_function
@@ -1135,7 +1202,9 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
 
         # == Branch: vision model, with non-`None` value for `images` ==
 
-        images = self._preprocess_images_tf(images=images, batched=batched)
+        images = self._preprocess_images_tf(
+            images=images, batched=batched, batch_size=batch_size
+        )
 
         vision_mask = token_ids == self.tokenizer.image_placeholder_id
 
@@ -1222,37 +1291,13 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
                 }
             )
 
-        batch_size = token_ids.shape[0]
-        desired_height = self.image_converter.image_size[0]
-        desired_width = self.image_converter.image_size[1]
-        if images is None:
-            images = np.ones(
-                (batch_size, 0, desired_height, desired_width, 3),
-                dtype="float32",
-            )
-            vision_mask = np.zeros_like(token_ids, dtype=bool)
-            return self._format_output_python(
-                images=images,
-                token_ids=token_ids,
-                vision_mask=vision_mask,
-                response_mask=response_mask,
-                padding_mask=padding_mask,
-                return_labels=False,
-                text_only_input=True,
-                batched=batched,
-            )
-
-        images = self._preprocess_images_python(images=images, batched=batched)
-        vision_mask = token_ids == self.tokenizer.image_placeholder_id
-        return self._format_output_python(
+        return self._format_multimodal_output_python(
             images=images,
             token_ids=token_ids,
-            vision_mask=vision_mask,
             response_mask=response_mask,
             padding_mask=padding_mask,
-            return_labels=False,
-            text_only_input=False,
             batched=batched,
+            return_labels=False,
         )
 
     @preprocessing_function
@@ -1382,7 +1427,9 @@ class Gemma3CausalLMPreprocessor(CausalLMPreprocessor):
             )
 
         # == Branch: vision model, with non-`None` value for `images` ==
-        images = self._preprocess_images_tf(images=images, batched=batched)
+        images = self._preprocess_images_tf(
+            images=images, batched=batched, batch_size=batch_size
+        )
 
         vision_mask = token_ids == self.tokenizer.image_placeholder_id
 
