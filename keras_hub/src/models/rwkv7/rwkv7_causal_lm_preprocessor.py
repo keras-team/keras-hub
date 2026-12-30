@@ -6,9 +6,11 @@ from keras_hub.src.layers.preprocessing.start_end_packer import StartEndPacker
 from keras_hub.src.models.causal_lm_preprocessor import CausalLMPreprocessor
 from keras_hub.src.models.rwkv7.rwkv7_backbone import RWKV7Backbone
 from keras_hub.src.models.rwkv7.rwkv7_tokenizer import RWKVTokenizer
-from keras_hub.src.utils.tensor_utils import assert_tf_installed
-from keras_hub.src.utils.tensor_utils import preprocessing_function
-from keras_hub.src.utils.tensor_utils import tf
+from keras_hub.src.utils.tensor_utils import canonicalize_python_string_inputs
+from keras_hub.src.utils.tensor_utils import (
+    convert_preprocessing_outputs_python,
+)
+from keras_hub.src.utils.tensor_utils import convert_to_numpy
 
 
 @keras_hub_export("keras_hub.models.RWKV7CausalLMPreprocessor")
@@ -34,7 +36,7 @@ class RWKV7CausalLMPreprocessor(CausalLMPreprocessor):
             start token to each input sequence. Default is `False`.
 
     Call arguments:
-        x: A string, `tf.Tensor` or list of python strings.
+        x: A string, a list of strings, or a tensor/array of strings.
         y: Label data. Should always be `None` as the layer generates labels.
         sample_weight: Label weights. Should always be `None` as the layer
             generates label weights.
@@ -81,8 +83,7 @@ class RWKV7CausalLMPreprocessor(CausalLMPreprocessor):
             tokenizer=tokenizer, add_start_token=add_start_token, **kwargs
         )
 
-    @preprocessing_function
-    def call(
+    def _call_python(
         self,
         x,
         y=None,
@@ -100,8 +101,6 @@ class RWKV7CausalLMPreprocessor(CausalLMPreprocessor):
         Returns:
             Preprocessed data tuple (x, y, sample_weight).
         """
-        if isinstance(x, str):
-            x = [x]
         sequence_length = sequence_length or self.sequence_length
         # Pad length to multiples of 16 to meet kernel requirements
         if sequence_length is None:
@@ -141,8 +140,7 @@ class RWKV7CausalLMPreprocessor(CausalLMPreprocessor):
         )
         self.built = True
 
-    @preprocessing_function
-    def generate_preprocess(
+    def _generate_preprocess_python(
         self,
         x,
         sequence_length=None,
@@ -156,11 +154,6 @@ class RWKV7CausalLMPreprocessor(CausalLMPreprocessor):
         Returns:
             Dictionary with preprocessed inputs for generation.
         """
-        if isinstance(x, str):
-            x = [x]
-
-        # This method is implemented with TensorFlow ops only.
-        assert_tf_installed("RWKV7CausalLMPreprocessor.generate_preprocess()")
         if not self.built:
             self.build(None)
         # Align with Keras API
@@ -169,49 +162,50 @@ class RWKV7CausalLMPreprocessor(CausalLMPreprocessor):
         generate_length = sequence_length
         if sequence_length is None:
             raise ValueError("`sequence_length` must be specified.")
+        if generate_length < 0:
+            raise ValueError(
+                "`sequence_length` must be non-negative. "
+                f"Received: sequence_length={generate_length}"
+            )
         sequence_length = self.sequence_length
 
-        x = [t[-sequence_length:] for t in self.tokenizer(x)]
-        y = tf.zeros((len(x), generate_length), "int32")
+        x, _, outer_shape = canonicalize_python_string_inputs(
+            x, errors="ignore"
+        )
+        if outer_shape is not None:
+            raise ValueError(
+                "Input to `generate_preprocess` must be a scalar string or a "
+                f"1-D batch of strings. Received outer shape: {outer_shape}"
+            )
+        if not x:
+            raise ValueError(
+                "Input to `generate_preprocess` cannot be an empty batch."
+            )
+
+        tokens = [
+            t if isinstance(t, list) else convert_to_numpy(t).tolist()
+            for t in self.tokenizer(x)
+        ]
+        x = [t[-sequence_length:] for t in tokens]
+        if any(len(t) == 0 for t in x):
+            raise ValueError(
+                "Input prompt cannot be empty or tokenize to empty tokens."
+            )
         # Utilize RNN characteristics where prefill and decode are two sequences
         # But the first token of decode should be the last token of prefill
-        start_token = [[t[-1]] for t in x]
-        x = [np.array(t[:-1]) if len(t) > 1 else [0] for t in x]
-        x = tf.ragged.constant(x)
+        y = np.zeros((len(x), generate_length + 1), dtype="int32")
+        y[:, 0] = [t[-1] for t in x]
+        x = [t[:-1] if len(t) > 1 else [0] for t in x]
         token_ids, input_padding_mask = self.packer(
             x, sequence_length=sequence_length, add_end_value=False
         )
-        start_token = tf.convert_to_tensor(start_token, "int32")
+        padding_mask = np.not_equal(y, 0)
 
-        y = tf.concat([start_token, y], axis=1)
-        padding_mask = tf.not_equal(y, 0)
-
-        return {
-            "token_ids": token_ids,
-            "input_padding_mask": input_padding_mask,
-            "padding_mask": padding_mask,
-            "predict_token_ids": y,
-        }
-
-    @preprocessing_function
-    def generate_postprocess(
-        self,
-        x,
-    ):
-        """Convert integer token output to strings for generation.
-
-        This method reverses `generate_preprocess()`, by first removing all
-        padding and start/end tokens, and then converting the integer sequence
-        back to a string.
-
-        Args:
-            x: Dictionary containing token_ids and padding_mask.
-
-        Returns:
-            Detokenized string output.
-        """
-        if not self.built:
-            self.build(None)
-
-        token_ids, padding_mask = x["token_ids"], x["padding_mask"]
-        return self.tokenizer.detokenize(token_ids * padding_mask)
+        return convert_preprocessing_outputs_python(
+            {
+                "token_ids": token_ids,
+                "input_padding_mask": input_padding_mask,
+                "padding_mask": padding_mask,
+                "predict_token_ids": y,
+            }
+        )
