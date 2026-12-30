@@ -1,9 +1,7 @@
-import contextlib
 import json
 import os
 import tempfile
 
-import keras
 import numpy as np
 import pytest
 from keras import ops
@@ -13,7 +11,7 @@ from keras_hub.src.models.qwen3_asr.qwen3_asr_backbone import Qwen3ASRBackbone
 from keras_hub.src.models.qwen3_asr.qwen3_asr_causal_lm import Qwen3ASRCausalLM
 from keras_hub.src.models.qwen3_asr.qwen3_asr_tokenizer import Qwen3ASRTokenizer
 from keras_hub.src.tests.test_case import TestCase
-from keras_hub.src.utils.tensor_utils import tf
+from keras_hub.src.tests.test_utils import full_precision_matmul
 from keras_hub.src.utils.transformers.convert_qwen3_asr import (
     convert_backbone_config,
 )
@@ -21,42 +19,6 @@ from keras_hub.src.utils.transformers.convert_qwen3_asr import convert_tokenizer
 from keras_hub.src.utils.transformers.convert_qwen3_asr import (
     load_audio_converter_config,
 )
-
-
-@contextlib.contextmanager
-def _full_precision_matmul():
-    """Disable TF32 on GPU so parity tests compare float32 math accurately.
-
-    Without disabling TF32, A100 JAX shows ~2.016e-3 drift vs PyTorch; with
-    full-precision matmul, drift drops to <= 1.27e-6.
-    """
-    backend = keras.config.backend()
-    if backend == "jax":
-        import jax
-
-        with jax.default_matmul_precision("highest"):
-            yield
-    elif backend == "tensorflow":
-        enabled = tf.config.experimental.tensor_float_32_execution_enabled()
-        tf.config.experimental.enable_tensor_float_32_execution(False)
-        try:
-            yield
-        finally:
-            tf.config.experimental.enable_tensor_float_32_execution(enabled)
-    elif backend == "torch":
-        import torch
-
-        matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
-        cudnn_tf32 = torch.backends.cudnn.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        try:
-            yield
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
-            torch.backends.cudnn.allow_tf32 = cudnn_tf32
-    else:
-        yield
 
 
 def _write_tiny_hf_tokenizer_and_processor(preset_dir, vocab_size=100):
@@ -327,7 +289,7 @@ class TestQwen3ASRConverter(TestCase):
             "audio_mel": audio_mel_keras,
             "audio_mask": audio_mask,
         }
-        with _full_precision_matmul():
+        with full_precision_matmul():
             with tempfile.TemporaryDirectory() as preset_dir:
                 hf_model.save_pretrained(preset_dir)
                 keras_model = Qwen3ASRBackbone.from_preset(preset_dir)

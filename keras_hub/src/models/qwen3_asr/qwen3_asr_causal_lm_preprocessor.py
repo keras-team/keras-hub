@@ -10,6 +10,9 @@ from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_converter import (
     Qwen3ASRAudioConverter,
 )
 from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_converter import _to_host
+from keras_hub.src.models.qwen3_asr.qwen3_asr_audio_encoder import (
+    _cnn_output_length,
+)
 from keras_hub.src.models.qwen3_asr.qwen3_asr_backbone import Qwen3ASRBackbone
 from keras_hub.src.models.qwen3_asr.qwen3_asr_tokenizer import Qwen3ASRTokenizer
 from keras_hub.src.utils.tensor_utils import (
@@ -37,21 +40,15 @@ def _decode_prompt(prompt):
 
 
 def _get_audio_chunk_token_length(n_window):
-    chunk_token_length = n_window * 2
-    for _ in range(3):
-        chunk_token_length = (chunk_token_length - 1) // 2 + 1
-    return chunk_token_length
+    return _cnn_output_length(n_window * 2)
 
 
 def _get_audio_token_length(audio_lengths, n_window=50):
     chunk_len = n_window * 2
     chunk_token_length = _get_audio_chunk_token_length(n_window)
     remainder = audio_lengths % chunk_len
-    feat_lengths = (remainder - 1) // 2 + 1
-    per_chunk_tokens = (feat_lengths - 1) // 2 + 1
     token_lengths = (
-        (per_chunk_tokens - 1) // 2
-        + 1
+        _cnn_output_length(remainder)
         + (audio_lengths // chunk_len) * chunk_token_length
     )
     return token_lengths

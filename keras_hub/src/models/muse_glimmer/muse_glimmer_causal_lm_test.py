@@ -1,4 +1,3 @@
-import contextlib
 import gc
 import weakref
 from unittest.mock import patch
@@ -31,37 +30,14 @@ from keras_hub.src.models.muse_glimmer.muse_glimmer_vision_encoder import (
 )
 from keras_hub.src.samplers.top_k_sampler import TopKSampler
 from keras_hub.src.tests.test_case import TestCase
+from keras_hub.src.tests.test_utils import full_precision_matmul
 from keras_hub.src.utils.keras_utils import running_on_gpu
 from keras_hub.src.utils.tensor_utils import convert_to_numpy
-from keras_hub.src.utils.tensor_utils import tf
 
 # TF32 matmuls on GPU drift by up to 1e-3 between cached and full passes.
 _CACHE_TOL = 5e-3 if running_on_gpu() else 1e-4
 # TF32 matmuls on GPU drift by up to 1.3e-3 between drafter calls.
 _DRAFT_TOL = 5e-3 if running_on_gpu() else 1e-4
-
-
-@contextlib.contextmanager
-def _full_precision_matmul():
-    """Turn off TF32 matmuls on the JAX and TensorFlow backends.
-
-    PyTorch keeps TF32 matmuls off by default.
-    """
-    backend = keras.config.backend()
-    if backend == "jax":
-        import jax
-
-        with jax.default_matmul_precision("highest"):
-            yield
-    elif backend == "tensorflow":
-        enabled = tf.config.experimental.tensor_float_32_execution_enabled()
-        tf.config.experimental.enable_tensor_float_32_execution(False)
-        try:
-            yield
-        finally:
-            tf.config.experimental.enable_tensor_float_32_execution(enabled)
-    else:
-        yield
 
 
 class MuseGlimmerCausalLMTest(TestCase, parameterized.TestCase):
@@ -529,7 +505,7 @@ class MuseGlimmerCausalLMTest(TestCase, parameterized.TestCase):
         float_assisted_function = self.causal_lm._assisted_generate_cache[3]
         # TF32 drift flips int8 rounding and makes the two compiled
         # functions pick different tokens from near-tied logits.
-        with _full_precision_matmul():
+        with full_precision_matmul():
             self.causal_lm.quantize("int8")
             # The compiled assisted function holds the old target variables.
             self.assertIsNone(self.causal_lm._assisted_generate_cache)
