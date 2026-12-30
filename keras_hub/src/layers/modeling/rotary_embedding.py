@@ -27,14 +27,16 @@ class RotaryEmbedding(keras.layers.Layer):
         scaling_factor: float. The scaling factor used to scale positions of
             the tokens.
         rope_type: str. The type of RoPE scaling to apply. Supported types:
-            "linear", "dynamic", "yarn". Defaults to "linear".
+            "linear", "dynamic", "yarn". "dynamic" is dynamic NTK scaling:
+            the wavelength is stretched only for sequences longer than
+            `original_max_position_embeddings`. Defaults to "linear".
         beta_fast: float. Beta fast parameter for YaRN scaling. Only used
             when rope_type="yarn". Defaults to 32.0.
         beta_slow: float. Beta slow parameter for YaRN scaling. Only used
             when rope_type="yarn". Defaults to 1.0.
         original_max_position_embeddings: int. Original maximum position
-            embeddings for YaRN scaling. Only used when rope_type="yarn".
-            Defaults to 4096.
+            embeddings for YaRN and dynamic scaling. Only used when
+            rope_type="yarn" or rope_type="dynamic". Defaults to 4096.
         truncate: bool. Whether to round the YaRN correction range to whole
             dimensions. Only used when rope_type="yarn". Defaults to True,
             matching the reference YaRN implementation.
@@ -193,7 +195,6 @@ class RotaryEmbedding(keras.layers.Layer):
         feature_axis = len(inputs.shape) - 1
 
         rotary_dim = ops.shape(inputs)[feature_axis]
-        inverse_freq = self._get_inverse_freq(rotary_dim)
 
         if positions is None:
             positions = self._compute_positions(inputs, start_index)
@@ -204,6 +205,15 @@ class RotaryEmbedding(keras.layers.Layer):
             positions = ops.cast(positions, "float32")
             if len(ops.shape(positions)) == 1:
                 positions = ops.expand_dims(positions, axis=batch_axis)
+
+        if self.rope_type == "dynamic":
+            # Dynamic NTK scaling depends on the length of the sequence that
+            # is being embedded, so it needs the positions.
+            inverse_freq = self._get_dynamic_inverse_freq(
+                rotary_dim, ops.max(positions) + 1
+            )
+        else:
+            inverse_freq = self._get_inverse_freq(rotary_dim)
 
         freq = ops.einsum("bi,j->bij", positions, inverse_freq)
 
@@ -258,16 +268,40 @@ class RotaryEmbedding(keras.layers.Layer):
         if self.rope_type == "linear":
             return inv / ops.cast(self.scaling_factor, "float32")
         elif self.rope_type == "dynamic":
-            exponent = ops.cast(rotary_dim, "float32") / ops.cast(
-                max(1, rotary_dim - 2), "float32"
-            )
-            return inv / ops.power(
-                ops.cast(self.scaling_factor, "float32"), exponent
-            )
+            return self._get_dynamic_inverse_freq(rotary_dim)
         elif self.rope_type == "yarn":
             return self._get_yarn_inverse_freq(rotary_dim)
         else:
             return inv
+
+    def _get_dynamic_inverse_freq(self, rotary_dim, seq_len=None):
+        """Return inverse frequencies for dynamic NTK scaling.
+
+        Follows the "dynamic" RoPE type in `transformers`: the base is only
+        stretched once `seq_len` exceeds `original_max_position_embeddings`,
+        so shorter sequences get plain RoPE. `seq_len=None` means a sequence
+        within the original context length.
+        """
+        idx = ops.arange(0, rotary_dim, 2, dtype="float32")
+        dim = ops.cast(
+            self.denominator_dim
+            if self.denominator_dim is not None
+            else rotary_dim,
+            "float32",
+        )
+        original_max = ops.cast(
+            self.original_max_position_embeddings, "float32"
+        )
+        if seq_len is None:
+            seq_len = original_max
+        seq_len = ops.maximum(ops.cast(seq_len, "float32"), original_max)
+        factor = ops.cast(self.scaling_factor, "float32")
+        # Clamp `dim - 2` so that a dimension of 2 does not divide by zero.
+        base = ops.cast(self.max_wavelength, "float32") * ops.power(
+            factor * seq_len / original_max - (factor - 1),
+            dim / ops.maximum(dim - 2.0, 1.0),
+        )
+        return 1.0 / ops.power(base, idx / dim)
 
     def _get_yarn_inverse_freq(self, rotary_dim):
         # Get the base (rope_theta equivalent) from max_wavelength
