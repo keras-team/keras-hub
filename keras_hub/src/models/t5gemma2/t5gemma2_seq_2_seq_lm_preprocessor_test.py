@@ -122,7 +122,7 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
             "decoder_token_ids": np.ones((2, 8), dtype="int32"),
             "decoder_padding_mask": np.ones((2, 8), dtype="int32"),
         }
-        result = preprocessor._add_vision_inputs(x, batch_size=2)
+        result = preprocessor._add_vision_inputs(x)
 
         # Should add dummy images and vision indices.
         self.assertIn("images", result)
@@ -150,7 +150,7 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
             "encoder_token_ids": np.ones((1, 8), dtype="int32"),
             "images": existing_images,
         }
-        result = preprocessor._add_vision_inputs(x, batch_size=1)
+        result = preprocessor._add_vision_inputs(x)
         np.testing.assert_array_equal(result["images"], existing_images)
 
     def test_serialization(self):
@@ -232,6 +232,16 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
         gen_ov = preprocessor.generate_preprocess(batch, sequence_length=5)
         self.assertEqual(keras.ops.shape(gen_ov["decoder_token_ids"]), (2, 5))
 
+        # Unbatched scalar strings produce unbatched dummy vision inputs.
+        x_scalar, _, _ = preprocessor(
+            {
+                "encoder_text": "the quick brown fox",
+                "decoder_text": "the earth is round",
+            }
+        )
+        self.assertEqual(keras.ops.shape(x_scalar["images"]), (1, 8, 8, 3))
+        self.assertEqual(keras.ops.shape(x_scalar["vision_indices"]), (4,))
+
     def test_generate_preprocess_multimodal(self):
         preprocessor = self._make_multimodal_preprocessor(
             encoder_sequence_length=32,
@@ -248,8 +258,8 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
 
         # Unbatched str and batched list of str without images.
         out_str = preprocessor.generate_preprocess("the quick brown fox")
-        self.assertIn("images", out_str)
-        self.assertIn("vision_indices", out_str)
+        self.assertEqual(keras.ops.shape(out_str["images"]), (1, 8, 8, 3))
+        self.assertEqual(keras.ops.shape(out_str["vision_indices"]), (4,))
         out_list = preprocessor.generate_preprocess(
             ["the quick brown fox", "the earth is round"]
         )
@@ -358,18 +368,48 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
             all_row0[:4],
         )
 
-        # Partial padding with 0 when fewer than num_vision_tokens_per_image
-        # True entries exist in the vision mask, and rank validation.
-        mask = np.array(
-            [
-                [False, True, False, True, False],
-                [False, False, False, False, False],
-            ]
+        # Non-uniform uint8 image preserves integer dtype through
+        # image_converter and returns float32.
+        img_uint8 = np.random.default_rng(0).integers(
+            0, 256, size=(12, 12, 3), dtype="uint8"
         )
-        indices = preprocessor._get_vision_indices(mask)
-        self.assertAllEqual(indices, np.array([[1, 3, 0, 0], [0, 0, 0, 0]]))
-        with self.assertRaisesRegex(ValueError, "2-D"):
-            preprocessor._get_vision_indices(np.array([False, True, False]))
+        out_uint8 = preprocessor.generate_preprocess(
+            {
+                "encoder_text": "the <start_of_image> fox",
+                "decoder_text": "",
+                "images": img_uint8,
+            }
+        )
+        out_uint8_np = keras.ops.convert_to_numpy(out_uint8["images"])
+        self.assertEqual(out_uint8_np.dtype, np.float32)
+        expected_uint8 = keras.ops.convert_to_numpy(
+            preprocessor.image_converter(img_uint8[None])
+        )[:, None].astype("float32")
+        self.assertAllClose(out_uint8_np, expected_uint8)
+
+        # Partial padding with 0 when fewer than num_vision_tokens_per_image
+        # soft tokens exist in the encoder sequence.
+        out_partial = preprocessor.generate_preprocess(
+            {
+                "encoder_text": [
+                    "the <image_soft_token> quick <image_soft_token> fox",
+                    "the quick brown fox",
+                ],
+                "decoder_text": ["", ""],
+                "images": img_4d,
+            }
+        )
+        enc_partial = keras.ops.convert_to_numpy(
+            out_partial["encoder_token_ids"]
+        )
+        expected_partial = np.flatnonzero(enc_partial[0] == image_soft_token_id)
+        self.assertEqual(len(expected_partial), 2)
+        vis_partial = keras.ops.convert_to_numpy(out_partial["vision_indices"])
+        self.assertAllEqual(
+            vis_partial[0],
+            np.concatenate([expected_partial, np.zeros((2,), dtype="int32")]),
+        )
+        self.assertAllEqual(vis_partial[1], np.zeros((4,), dtype="int32"))
 
     def test_python_workflow_dispatch(self):
         preprocessor = self._make_multimodal_preprocessor()
@@ -403,10 +443,6 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
                     "decoder_text": [""],
                     "images": img_4d,
                 }
-            )
-            preprocessor._preprocess_images(img_4d)
-            preprocessor._get_vision_indices(
-                np.array([[False, True, False, False]])
             )
 
     @pytest.mark.requires_tf
@@ -445,10 +481,6 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
                     "images": img_4d,
                 }
             )
-            preprocessor._preprocess_images(img_4d)
-            preprocessor._get_vision_indices(
-                tf.constant([[False, True, False, False]])
-            )
 
         # Inside tf.data.Dataset.map and @tf.function, default-constructed
         # preprocessors must also route strictly to TF twins (including
@@ -485,6 +517,57 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
             (x_ds, _, _) = next(iter(ds))
             self.assertEqual(tuple(x_ds["images"].shape), (1, 1, 8, 8, 3))
             self.assertEqual(tuple(x_ds["vision_indices"].shape), (1, 4))
+
+            ds_scalar = (
+                tf.data.Dataset.from_tensor_slices(
+                    {
+                        "encoder_text": ["the quick brown fox"],
+                        "decoder_text": ["the earth is round"],
+                    }
+                )
+                .map(default_mm)
+                .batch(1)
+            )
+            (x_scalar, _, _) = next(iter(ds_scalar))
+            self.assertEqual(
+                tuple(x_scalar["encoder_token_ids"].shape), (1, 32)
+            )
+            self.assertEqual(tuple(x_scalar["images"].shape), (1, 1, 8, 8, 3))
+            self.assertEqual(tuple(x_scalar["vision_indices"].shape), (1, 4))
+
+            ds_gen_scalar = (
+                tf.data.Dataset.from_tensor_slices(
+                    {
+                        "encoder_text": ["the quick brown fox"],
+                        "decoder_text": ["the earth is round"],
+                    }
+                )
+                .map(default_mm.generate_preprocess)
+                .batch(1)
+            )
+            gen_scalar = next(iter(ds_gen_scalar))
+            self.assertEqual(tuple(gen_scalar["images"].shape), (1, 1, 8, 8, 3))
+            self.assertEqual(tuple(gen_scalar["vision_indices"].shape), (1, 4))
+
+            ds_dynamic = (
+                tf.data.Dataset.from_tensor_slices(
+                    {
+                        "encoder_text": [
+                            "the quick brown fox",
+                            "the earth is round",
+                        ],
+                        "decoder_text": [
+                            "the earth is round",
+                            "the quick brown fox",
+                        ],
+                    }
+                )
+                .batch(2)
+                .map(default_mm)
+            )
+            (x_dynamic, _, _) = next(iter(ds_dynamic))
+            self.assertEqual(tuple(x_dynamic["images"].shape), (2, 1, 8, 8, 3))
+            self.assertEqual(tuple(x_dynamic["vision_indices"].shape), (2, 4))
 
             @tf.function
             def gen_fn(x):
@@ -540,6 +623,26 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
                 keras.ops.convert_to_numpy(a), keras.ops.convert_to_numpy(b)
             )
 
+        scalar_call_input = {
+            "encoder_text": "the quick brown fox",
+            "decoder_text": "the earth is round",
+        }
+        py_scalar_call = mm_py(scalar_call_input)
+        tf_scalar_call = mm_tf(scalar_call_input)
+        self.assertEqual(
+            keras.ops.shape(py_scalar_call[0]["images"]), (1, 8, 8, 3)
+        )
+        self.assertEqual(
+            keras.ops.shape(py_scalar_call[0]["vision_indices"]), (4,)
+        )
+        for a, b in zip(
+            keras.tree.flatten(py_scalar_call),
+            keras.tree.flatten(tf_scalar_call),
+        ):
+            self.assertAllEqual(
+                keras.ops.convert_to_numpy(a), keras.ops.convert_to_numpy(b)
+            )
+
         cases = [
             "the quick brown fox",
             ["the quick brown fox", "the earth is round"],
@@ -565,6 +668,13 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
                 ).reshape(2, 12, 12, 3),
             },
             {
+                "encoder_text": "the <start_of_image> fox",
+                "decoder_text": "",
+                "images": np.random.default_rng(0).integers(
+                    0, 256, size=(12, 12, 3), dtype="uint8"
+                ),
+            },
+            {
                 "encoder_text": [
                     "the <start_of_image> <start_of_image> fox",
                     "the <start_of_image> fox",
@@ -583,6 +693,8 @@ class T5Gemma2Seq2SeqLMPreprocessorTest(TestCase):
                 v_py = keras.ops.convert_to_numpy(out_py[k])
                 v_tf = keras.ops.convert_to_numpy(out_tf[k])
                 if k == "images":
+                    self.assertEqual(v_py.dtype, np.float32)
+                    self.assertEqual(v_tf.dtype, np.float32)
                     self.assertAllClose(v_py, v_tf)
                 else:
                     self.assertAllEqual(v_py, v_tf)
