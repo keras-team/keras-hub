@@ -600,6 +600,17 @@ def _test_numerics(label, backbone, keras_hub_inputs, hf_logits, strict=True):
             backbone.token_embedding(kh_output, reverse=True)
         ).astype(np.float32)
 
+    # NumPy broadcasting can hide a missing batch or sequence dimension.
+    if kh_logits.shape != hf_logits.shape:
+        message = (
+            f"[{label}] Logits shape mismatch: KerasHub={kh_logits.shape}, "
+            f"Hugging Face={hf_logits.shape}."
+        )
+        if strict:
+            raise AssertionError(message)
+        print(f"⚠️  {message} Skipping numerical comparison.")
+        return
+
     abs_diff = np.abs(kh_logits - hf_logits)
     max_diff = float(np.max(abs_diff))
     mean_diff = float(np.mean(abs_diff))
