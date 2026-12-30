@@ -1744,28 +1744,42 @@ class TestCase(KerasTestCase):
             task.fit(x, y, sample_weight=sw)
 
     def run_generate_test(self, cls, init_kwargs, prompt):
-        """Check `generate` on raw strings and on preprocessed token ids."""
-        causal_lm = cls(**init_kwargs)
-        output = causal_lm.generate(prompt)
-        self.assertIn(prompt, output)
-        # Without a preprocessor, the prompt tokens must be passed through.
-        prompt_ids = causal_lm.preprocessor.generate_preprocess([prompt])
-        num_prompt_tokens = int(
-            ops.convert_to_numpy(
-                ops.sum(ops.cast(prompt_ids["padding_mask"], "int32"))
+        """Check that generation preserves text and preprocessed prompts.
+
+        `prompt` is a string or a dict with scalar strings and optional
+        batched arrays. For seq2seq tasks, check the decoder prompt.
+        """
+        task = cls(**init_kwargs)
+        output = task.generate(prompt)
+        if isinstance(prompt, dict):
+            prompt_text = prompt.get("decoder_text", prompt.get("text"))
+            batched_prompt = {
+                key: [value] if isinstance(value, str) else value
+                for key, value in prompt.items()
+            }
+        else:
+            prompt_text = prompt
+            batched_prompt = [prompt]
+        for text in output if isinstance(output, list) else [output]:
+            self.assertIn(prompt_text, text)
+
+        prompt_ids = task.preprocessor.generate_preprocess(batched_prompt)
+        prefix = "decoder_" if "decoder_token_ids" in prompt_ids else ""
+        ids_key = prefix + "token_ids"
+        mask_key = prefix + "padding_mask"
+        prompt_lengths = ops.convert_to_numpy(
+            ops.sum(ops.cast(prompt_ids[mask_key], "int32"), axis=-1)
+        )
+        task.preprocessor = None
+        outputs = task.generate(prompt_ids, stop_token_ids=None)
+        for i, length in enumerate(prompt_lengths):
+            self.assertGreater(length, 0)
+            self.assertAllEqual(
+                outputs[ids_key][i, :length], prompt_ids[ids_key][i, :length]
             )
-        )
-        self.assertGreater(num_prompt_tokens, 0)
-        causal_lm.preprocessor = None
-        outputs = causal_lm.generate(prompt_ids, stop_token_ids=None)
-        self.assertAllEqual(
-            outputs["token_ids"][:, :num_prompt_tokens],
-            prompt_ids["token_ids"][:, :num_prompt_tokens],
-        )
-        self.assertAllEqual(
-            outputs["padding_mask"][:, :num_prompt_tokens],
-            prompt_ids["padding_mask"][:, :num_prompt_tokens],
-        )
+            self.assertAllEqual(
+                outputs[mask_key][i, :length], prompt_ids[mask_key][i, :length]
+            )
 
     def assert_generate_does_not_mutate_inputs(
         self, task, inputs, **generate_kwargs
@@ -1811,33 +1825,41 @@ class TestCase(KerasTestCase):
     ):
         """Check generation stops once every sequence has hit a stop token.
 
-        `prompt` is a list of strings; a single string is wrapped into a
-        list. `stop_token_ids="auto"` resolves to the tokenizer's
-        `end_token_id`. The first stop token is the one forced into the
-        logits.
+        `prompt` is a string, a list of strings, or a dict of batched
+        inputs. Seq2seq tasks are checked on their decoder outputs.
+        `stop_token_ids="auto"` resolves to the tokenizer's `end_token_id`.
+        The first stop token is forced into the logits.
         """
-        causal_lm = cls(**init_kwargs)
-        preprocessor = causal_lm.preprocessor
+        task = cls(**init_kwargs)
+        preprocessor = task.preprocessor
         if stop_token_ids == "auto":
             stop_token_ids = (preprocessor.tokenizer.end_token_id,)
         # Always favor a stop token, so each sequence stops at its first
         # generated position.
         forced_id = stop_token_ids[0]
-        call_with_cache = causal_lm.call_with_cache
+        cache_method = (
+            "call_decoder_with_cache"
+            if hasattr(task, "call_decoder_with_cache")
+            else "call_with_cache"
+        )
+        call_with_cache = getattr(task, cache_method)
 
         def wrapper(*args, **kwargs):
             """Modify output logits to always favor `forced_id`"""
-            logits, hidden_states, cache = call_with_cache(*args, **kwargs)
+            logits, *rest = call_with_cache(*args, **kwargs)
             update = ops.ones_like(logits[..., :1]) * 1.0e9
             logits = ops.slice_update(logits, (0, 0, forced_id), update)
-            return logits, hidden_states, cache
+            return logits, *rest
 
         if isinstance(prompt, str):
             prompt = [prompt]
         prompt_ids = preprocessor.generate_preprocess(prompt)
-        token_ids = ops.convert_to_numpy(prompt_ids["token_ids"])
+        prefix = "decoder_" if "decoder_token_ids" in prompt_ids else ""
+        ids_key = prefix + "token_ids"
+        mask_key = prefix + "padding_mask"
+        token_ids = ops.convert_to_numpy(prompt_ids[ids_key])
         prompt_lengths = ops.convert_to_numpy(
-            ops.sum(ops.cast(prompt_ids["padding_mask"], "int32"), -1)
+            ops.sum(ops.cast(prompt_ids[mask_key], "int32"), -1)
         )
         longest_prompt = int(prompt_lengths.max())
         # The tail past the longest prompt's stop token must exist, and must
@@ -1845,13 +1867,11 @@ class TestCase(KerasTestCase):
         self.assertLess(longest_prompt + 1, token_ids.shape[1])
         self.assertNotEqual(forced_id, token_ids[0, -1])
 
-        causal_lm.preprocessor = None
-        with patch.object(causal_lm, "call_with_cache", wraps=wrapper):
-            outputs = causal_lm.generate(
-                prompt_ids, stop_token_ids=stop_token_ids
-            )
-        output_ids = ops.convert_to_numpy(outputs["token_ids"])
-        output_mask = ops.convert_to_numpy(outputs["padding_mask"])
+        task.preprocessor = None
+        with patch.object(task, cache_method, wraps=wrapper):
+            outputs = task.generate(prompt_ids, stop_token_ids=stop_token_ids)
+        output_ids = ops.convert_to_numpy(outputs[ids_key])
+        output_mask = ops.convert_to_numpy(outputs[mask_key])
         # Each row emits the forced token right after its prompt and masks
         # everything past it.
         for i, n in enumerate(prompt_lengths):

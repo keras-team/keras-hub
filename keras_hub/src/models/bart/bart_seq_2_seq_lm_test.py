@@ -1,7 +1,4 @@
-from unittest.mock import patch
-
 import pytest
-from keras import ops
 
 from keras_hub.src.models.bart.bart_backbone import BartBackbone
 from keras_hub.src.models.bart.bart_seq_2_seq_lm import BartSeq2SeqLM
@@ -62,73 +59,29 @@ class BartSeq2SeqLMTest(TestCase):
         )
 
     def test_generate(self):
-        # String input.
         inputs = {
             "encoder_text": " airplane at airport",
             "decoder_text": " airplane at",
         }
-        seq_2_seq_lm = BartSeq2SeqLM(**self.init_kwargs)
-        output = self.assert_generate_does_not_mutate_inputs(
-            seq_2_seq_lm, inputs
+        self.run_generate_test(
+            cls=BartSeq2SeqLM, init_kwargs=self.init_kwargs, prompt=inputs
         )
-        self.assertTrue(" airplane at" in output)
-        # String tensor input.
+
+        seq_2_seq_lm = BartSeq2SeqLM(**self.init_kwargs)
+        self.assert_generate_does_not_mutate_inputs(seq_2_seq_lm, inputs)
         self.assertIsInstance(
             seq_2_seq_lm.generate(" airplane at airport"), str
         )
 
-        # Int tensor input.
-        seq_2_seq_lm.preprocessor = None
-        preprocessed_batch = self.preprocessor.generate_preprocess(
-            {k: [v] for k, v in inputs.items()}
-        )
-        outputs = seq_2_seq_lm.generate(preprocessed_batch, stop_token_ids=None)
-        # Assert prompt is in output in token id space.
-        self.assertAllEqual(
-            outputs["decoder_token_ids"][:, :5],
-            preprocessed_batch["decoder_token_ids"][:, :5],
-        )
-        self.assertAllEqual(
-            outputs["decoder_padding_mask"][:, :5],
-            preprocessed_batch["decoder_padding_mask"][:, :5],
-        )
-
     def test_early_stopping(self):
-        seq_2_seq_lm = BartSeq2SeqLM(**self.init_kwargs)
-        call_decoder_with_cache = seq_2_seq_lm.call_decoder_with_cache
-
-        def wrapper(*args, **kwargs):
-            """Modify output logits to always favor end_token_id"""
-            (
-                logits,
-                hidden_states,
-                self_attention_cache,
-                cross_attention_cache,
-            ) = call_decoder_with_cache(*args, **kwargs)
-            index = self.preprocessor.tokenizer.end_token_id
-            update = ops.ones_like(logits)[:, :, index] * 1.0e9
-            update = ops.expand_dims(update, axis=-1)
-            logits = ops.slice_update(logits, (0, 0, index), update)
-            return (
-                logits,
-                hidden_states,
-                self_attention_cache,
-                cross_attention_cache,
-            )
-
-        with patch.object(
-            seq_2_seq_lm, "call_decoder_with_cache", wraps=wrapper
-        ):
-            inputs = {
-                "encoder_text": [
-                    " airplane at airport",
-                    " airplane at airport",
-                ],
+        self.run_early_stopping_test(
+            cls=BartSeq2SeqLM,
+            init_kwargs=self.init_kwargs,
+            prompt={
+                "encoder_text": [" airplane at airport"] * 2,
                 "decoder_text": [" airplane at", " airplane"],
-            }
-            output = seq_2_seq_lm.generate(inputs)
-            # We should immediately abort and output the prompt.
-            self.assertAllEqual(inputs["decoder_text"], output)
+            },
+        )
 
     def test_generate_compilation(self):
         self.run_generate_compilation_test(

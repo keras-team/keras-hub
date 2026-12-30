@@ -259,29 +259,16 @@ class WhisperAudioToTextTest(TestCase):
         self.assertAllEqual(token_ids[1, 3:], [boosted] * 5)
 
     def test_early_stopping(self):
-        seq_2_seq_lm = WhisperAudioToText(**self.init_kwargs)
-        call_decoder_with_cache = seq_2_seq_lm.call_decoder_with_cache
-
-        def wrapper(*args, **kwargs):
-            logits, hidden_states, self_cache, cross_cache = (
-                call_decoder_with_cache(*args, **kwargs)
-            )
-            index = self.preprocessor.tokenizer.eos_token_id
-            update = ops.ones_like(logits)[:, :, index] * 1.0e9
-            update = ops.expand_dims(update, axis=-1)
-            logits = ops.slice_update(logits, (0, 0, index), update)
-            return logits, hidden_states, self_cache, cross_cache
-
-        with patch.object(
-            seq_2_seq_lm, "call_decoder_with_cache", wraps=wrapper
-        ):
-            inputs = {
+        # Whisper uses the same token for EOS and padding.
+        self.run_early_stopping_test(
+            cls=WhisperAudioToText,
+            init_kwargs=self.init_kwargs,
+            prompt={
                 "audio": mock_audio((2, 16000)),
                 "text": [" air", " airport"],
-            }
-            output = seq_2_seq_lm.generate(inputs)
-            # With eos forced, no additional tokens are appended.
-            self.assertAllEqual(output, inputs["text"])
+            },
+            stop_token_ids=(self.tokenizer.token_to_id("!"),),
+        )
 
     def test_generate_compilation(self):
         self.run_generate_compilation_test(

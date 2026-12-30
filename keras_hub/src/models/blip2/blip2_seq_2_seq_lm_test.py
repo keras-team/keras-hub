@@ -149,14 +149,24 @@ class BLIP2Seq2SeqLMTest(TestCase):
             )
 
     def test_generate_compilation(self):
-        seq_2_seq_lm = BLIP2Seq2SeqLM(**self.init_kwargs)
         prompt = {
             "images": np.ones((2, 32, 32, 3), dtype="float32"),
             "encoder_text": ["a photo of", "a photo of"],
         }
-        seq_2_seq_lm.generate(prompt, max_length=8)
+        self.run_generate_compilation_test(
+            cls=BLIP2Seq2SeqLM, init_kwargs=self.init_kwargs, prompt=prompt
+        )
+
+    def test_generate_with_top_k(self):
+        seq_2_seq_lm = BLIP2Seq2SeqLM(**self.init_kwargs)
         seq_2_seq_lm.compile(sampler="top_k")
-        seq_2_seq_lm.generate(prompt, max_length=8)
+        seq_2_seq_lm.generate(
+            {
+                "images": np.ones((2, 32, 32, 3), dtype="float32"),
+                "encoder_text": ["a photo of", "a photo of"],
+            },
+            max_length=8,
+        )
 
     def test_beam_search(self):
         seq_2_seq_lm = BLIP2Seq2SeqLM(**self.init_kwargs)
