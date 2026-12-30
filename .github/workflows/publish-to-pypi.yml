@@ -4,8 +4,11 @@ on:
   release:
     types: [published]
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-publish:
@@ -40,14 +43,123 @@ jobs:
       - name: Build a binary wheel and a source tarball
         run: >-
           python pip_build.py
-      - name: Publish KerasHub to PyPI
+      - name: Extract package versions
+        if: startsWith(github.ref, 'refs/tags')
+        id: pkg_version
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import email, glob, tarfile, zipfile
+          def get_ver(folder):
+            files = sorted(glob.glob(f"{folder}/*.whl") + glob.glob(f"{folder}/*.tar.gz"))
+            assert files, f"No distributions found in {folder}/"
+            versions = set()
+            for f in files:
+              if f.endswith(".whl"):
+                with zipfile.ZipFile(f) as zf:
+                  meta = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")][0]
+                  raw = zf.read(meta).decode("utf-8")
+              else:
+                with tarfile.open(f) as tf:
+                  info = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO") or m.name == "PKG-INFO"][0]
+                  raw = tf.extractfile(info).read().decode("utf-8")
+              ver = email.message_from_string(raw)["Version"].strip()
+              assert ver, f"Empty package version in {f}"
+              versions.add(ver)
+            assert len(versions) == 1, f"Mismatched versions in {folder}/: {versions}"
+            return next(iter(versions))
+          print(f"hub_ver={get_ver('dist')}")
+          print(f"nlp_ver={get_ver('keras_nlp/dist')}")
+          PY
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        if: startsWith(github.ref, 'refs/tags')
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+      - name: Set up Cloud SDK
+        if: startsWith(github.ref, 'refs/tags')
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Prepare OSS Exit Gate staging
+        if: startsWith(github.ref, 'refs/tags')
+        id: ar_prep
+        env:
+          HUB_VER: ${{ steps.pkg_version.outputs.hub_ver }}
+          NLP_VER: ${{ steps.pkg_version.outputs.nlp_ver }}
+        run: |
+          set -euo pipefail
+          umask 077
+          describe_err="$(mktemp "${RUNNER_TEMP}/ar-describe.XXXXXX.err")"
+          trap 'rm -f "${describe_err}"' EXIT INT TERM
+          cleanup_pkg() {
+            local pkg="$1" ver="$2"
+            set +e
+            gcloud artifacts versions describe "${ver}" \
+              --package="${pkg}" \
+              --project="oss-exit-gate-prod" \
+              --location="us" \
+              --repository="keras-hub--pypi" >/dev/null 2>"${describe_err}"
+            local rc=$?
+            set -e
+            if [ "${rc}" -eq 0 ]; then
+              gcloud artifacts versions delete "${ver}" \
+                --package="${pkg}" \
+                --project="oss-exit-gate-prod" \
+                --location="us" \
+                --repository="keras-hub--pypi" \
+                --quiet
+            elif ! grep -Eqi "NOT_FOUND|not.found|404" "${describe_err}"; then
+              cat "${describe_err}" >&2
+              exit "${rc}"
+            fi
+          }
+          cleanup_pkg "keras-hub" "${HUB_VER}"
+          cleanup_pkg "keras-nlp" "${NLP_VER}"
+          ACCESS_TOKEN="$(gcloud auth print-access-token)"
+          echo "::add-mask::${ACCESS_TOKEN}"
+          echo "oauth_token=${ACCESS_TOKEN}" >> "${GITHUB_OUTPUT}"
+      - name: Stage KerasHub to OSS Exit Gate
         if: startsWith(github.ref, 'refs/tags')
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
+          packages-dir: dist/
+          repository-url: https://us-python.pkg.dev/oss-exit-gate-prod/keras-hub--pypi/
+          user: oauth2accesstoken
+          password: ${{ steps.ar_prep.outputs.oauth_token }}
+          attestations: false
+          skip-existing: false
           verbose: true
-      - name: Publish KerasNLP to PyPI
+      - name: Stage KerasNLP to OSS Exit Gate
         if: startsWith(github.ref, 'refs/tags')
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: keras_nlp/dist/
+          repository-url: https://us-python.pkg.dev/oss-exit-gate-prod/keras-hub--pypi/
+          user: oauth2accesstoken
+          password: ${{ steps.ar_prep.outputs.oauth_token }}
+          attestations: false
+          skip-existing: false
           verbose: true
+      - name: Upload OSS Exit Gate manifest
+        if: startsWith(github.ref, 'refs/tags')
+        env:
+          HUB_VER: ${{ steps.pkg_version.outputs.hub_ver }}
+          NLP_VER: ${{ steps.pkg_version.outputs.nlp_ver }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          manifest_path="$(mktemp "${RUNNER_TEMP}/exit-gate-manifest.XXXXXX.json")"
+          trap 'rm -f "${manifest_path}"' EXIT INT TERM
+          jq -n --arg hver "${HUB_VER}" --arg nver "${NLP_VER}" '{
+            publish_all: false,
+            publishing_groups: [{
+              packages: [
+                {name: "keras-hub", version: $hver},
+                {name: "keras-nlp", version: $nver}
+              ]
+            }]
+          }' > "${manifest_path}"
+          gcloud storage cp --if-generation-match=0 "${manifest_path}" \
+            "gs://oss-exit-gate-prod-projects-bucket/keras-hub/pypi/manifests/manifest-${HUB_VER}-${RUN_ID}-${RUN_ATTEMPT}.json"
