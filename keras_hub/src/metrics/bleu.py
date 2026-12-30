@@ -223,7 +223,13 @@ class Bleu(keras.metrics.Metric):
         for references, translation in zip(
             reference_corpus, translation_corpus
         ):
-            reference_length += min(len(r) for r in references)
+            # The effective reference length is that of the reference
+            # closest in length to the translation, preferring the shorter
+            # one on ties (Papineni et al., 2002; SacreBLEU).
+            reference_length += min(
+                (len(r) for r in references),
+                key=lambda r_len: (abs(r_len - len(translation)), r_len),
+            )
             translation_length += len(translation)
 
             merged_ref_ngram_counts = collections.Counter()
