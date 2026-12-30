@@ -19,6 +19,11 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    ignore:
+      # `BytePairTokenizer` fails on tokenizers 1.0 and `transformers` requires
+      # `tokenizers<0.24`. Remove once KerasHub supports tokenizers 1.0.
+      - dependency-name: "tokenizers"
+        versions: [">=1.0.0"]
     groups:
       python:
         patterns:
