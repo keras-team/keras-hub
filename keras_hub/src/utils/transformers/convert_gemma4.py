@@ -53,7 +53,7 @@ def _compute_scale_offset(proc_cfg, section_name):
 
 def load_image_converter_config(preset, transformers_config):
     """Return kwargs for Gemma4ImageConverter, or None for text-only models."""
-    if "vision_config" not in transformers_config:
+    if transformers_config.get("vision_config") is None:
         return None
 
     processor_config = load_json(preset, "processor_config.json")
@@ -105,11 +105,10 @@ def load_audio_converter_config(preset, transformers_config):
 def _load_video_processor_section(preset, transformers_config):
     """Return the `video_processor` section of processor_config.json, or None.
 
-    Text-only (`gemma4_text`) checkpoints have no `vision_config` and ship no
-    processor_config.json, so like `load_image_converter_config` this must
-    return None instead of raising `FileNotFoundError`.
+    Checkpoints without a vision encoder may omit `vision_config` or set it
+    to null. Neither case requires a `processor_config.json` file.
     """
-    if "vision_config" not in transformers_config:
+    if transformers_config.get("vision_config") is None:
         return None
     processor_config = load_json(preset, "processor_config.json")
     return processor_config.get("video_processor")
@@ -242,8 +241,8 @@ def convert_backbone_config(transformers_config):
         image_size = 896
 
         # Vision encoder.
-        if "vision_config" in transformers_config:
-            vis_cfg = transformers_config["vision_config"]
+        vis_cfg = transformers_config.get("vision_config")
+        if vis_cfg is not None:
             vision_encoder = Gemma4VisionEncoder(
                 image_size=image_size,
                 patch_size=vis_cfg["patch_size"],
