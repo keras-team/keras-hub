@@ -54,6 +54,12 @@ class Phi3CausalLMTest(TestCase):
             prompt="the fox",
         )
 
+    def test_generate_strip_prompt(self):
+        causal_lm = Phi3CausalLM(**self.init_kwargs)
+        prompt = "the fox"
+        output = causal_lm.generate(prompt, strip_prompt=True)
+        self.assertFalse(output.startswith(prompt))
+
     def test_early_stopping(self):
         self.run_early_stopping_test(
             cls=Phi3CausalLM,
