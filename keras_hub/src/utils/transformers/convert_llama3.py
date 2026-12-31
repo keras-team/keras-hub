@@ -23,23 +23,28 @@ def convert_backbone_config(transformers_config):
         "rope_max_wavelength": rope_theta,
     }
 
-    if transformers_config.get("rope_scaling", None) is not None:
-        if transformers_config["rope_scaling"]["rope_type"] != "llama3":
+    # Newer `transformers` versions store the RoPE settings under
+    # `rope_parameters`, older checkpoints under `rope_scaling`.
+    rope_scaling = transformers_config.get("rope_scaling", None)
+    if rope_scaling is None:
+        rope_parameters = transformers_config.get("rope_parameters") or {}
+        if rope_parameters.get("rope_type", "default") != "default":
+            rope_scaling = rope_parameters
+    if rope_scaling is not None:
+        if rope_scaling["rope_type"] != "llama3":
             raise ValueError("The config should be a valid llama3 config.")
-        backbone_config["rope_frequency_adjustment_factor"] = (
-            transformers_config["rope_scaling"]["factor"]
-        )
-        backbone_config["rope_low_freq_factor"] = transformers_config[
-            "rope_scaling"
-        ]["low_freq_factor"]
-        backbone_config["rope_high_freq_factor"] = transformers_config[
-            "rope_scaling"
-        ]["high_freq_factor"]
-        backbone_config["rope_pretraining_sequence_length"] = (
-            transformers_config["rope_scaling"][
-                "original_max_position_embeddings"
-            ]
-        )
+        backbone_config["rope_frequency_adjustment_factor"] = rope_scaling[
+            "factor"
+        ]
+        backbone_config["rope_low_freq_factor"] = rope_scaling[
+            "low_freq_factor"
+        ]
+        backbone_config["rope_high_freq_factor"] = rope_scaling[
+            "high_freq_factor"
+        ]
+        backbone_config["rope_pretraining_sequence_length"] = rope_scaling[
+            "original_max_position_embeddings"
+        ]
     return backbone_config
 
 
