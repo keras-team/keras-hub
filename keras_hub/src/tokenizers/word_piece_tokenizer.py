@@ -33,6 +33,9 @@ VOCAB_FILENAME = "vocabulary.txt"
 WHITESPACE_REGEX = r"|".join(
     [
         r"\s",
+        # Unicode space separators (no-break space, ideographic space, etc.),
+        # which BERT treats as whitespace. RE2's `\s` is ASCII only.
+        r"\p{Z}",
         # Invisible control characters
         r"\p{Cc}",
         r"\p{Cf}",
@@ -99,6 +102,7 @@ WHITESPACE_PUNCTUATION_AND_CJK_REGEX = r"|".join(
 PY_WHITESPACE_REGEX = r"|".join(
     [
         r"[ \t\n\r\f]",
+        r"\p{Z}",
         r"\p{Cc}",
         r"\p{Cf}",
     ]
