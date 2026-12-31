@@ -31,26 +31,26 @@ def convert_weights(backbone, loader, transformers_config):
     # Embeddings
     loader.port_weight(
         keras_variable=backbone.token_embedding.embeddings,
-        hf_weight_key="roberta.embeddings.word_embeddings.weight",
+        hf_weight_key="embeddings.word_embeddings.weight",
     )
     loader.port_weight(
         keras_variable=backbone.embeddings.position_embedding.position_embeddings,
-        hf_weight_key="roberta.embeddings.position_embeddings.weight",
+        hf_weight_key="embeddings.position_embeddings.weight",
         hook_fn=lambda x, _: x[_POSITION_OFFSET:, :],
     )
     loader.port_weight(
         keras_variable=backbone.embeddings_layer_norm.gamma,
-        hf_weight_key="roberta.embeddings.LayerNorm.weight",
+        hf_weight_key="embeddings.LayerNorm.weight",
     )
     loader.port_weight(
         keras_variable=backbone.embeddings_layer_norm.beta,
-        hf_weight_key="roberta.embeddings.LayerNorm.bias",
+        hf_weight_key="embeddings.LayerNorm.bias",
     )
 
     # Attention blocks
     for index in range(backbone.num_layers):
         encoder_layer = backbone.transformer_layers[index]
-        hf_prefix = f"roberta.encoder.layer.{index}"
+        hf_prefix = f"encoder.layer.{index}"
 
         # Attention layers
         loader.port_weight(
