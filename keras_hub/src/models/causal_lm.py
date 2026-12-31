@@ -124,6 +124,40 @@ class CausalLM(Task):
         """Run generation on a single batch of input."""
         raise NotImplementedError
 
+    def _seed_cache(self, token_ids, cache, padding_mask=None):
+        """Fill an empty `cache` with a forward pass over the prompt.
+
+        Generation starts at the end of the shortest prompt in the batch, so
+        later positions are skipped on backends that run `generate_step()`
+        eagerly. Compiled backends need a static length and use `max_length`.
+
+        Args:
+            token_ids: tensor. The padded prompts, with shape
+                `(batch_size, max_length)`.
+            cache: tensor. The empty cache of key and value.
+            padding_mask: tensor. True at the prompt tokens, with the shape of
+                `token_ids`. If `None`, all of `token_ids` is used.
+
+        Returns:
+            A `(hidden_states, cache)` tuple. `hidden_states` has length
+            `max_length` and is zero at the skipped positions.
+        """
+        max_length = token_ids.shape[1]
+        eager = keras.config.backend() in ("mlx", "numpy", "torch")
+        if eager and padding_mask is not None:
+            row_lengths = ops.sum(ops.cast(padding_mask, "int32"), axis=-1)
+            # An empty prompt has no last token to start from.
+            prompt_length = int(ops.min(row_lengths)) or max_length
+            token_ids = token_ids[:, :prompt_length]
+        _, hidden_states, cache = self.call_with_cache(token_ids, cache, 0)
+        if token_ids.shape[1] != max_length:
+            # `ContrastiveSampler` indexes the hidden states by position.
+            skipped = max_length - token_ids.shape[1]
+            hidden_states = ops.pad(
+                hidden_states, [[0, 0], [0, skipped], [0, 0]]
+            )
+        return hidden_states, cache
+
     def make_generate_function(self):
         """Create or return the compiled generation function."""
         if self.generate_function is not None:

@@ -1,6 +1,8 @@
 import os
 
+import keras
 import pytest
+from absl.testing import parameterized
 from keras import ops
 
 from keras_hub.src.models.llama.llama_backbone import LlamaBackbone
@@ -52,6 +54,36 @@ class LlamaCausalLMTest(TestCase):
             init_kwargs=self.init_kwargs,
             prompt="the quick brown fox",
         )
+
+    @parameterized.named_parameters(
+        ("greedy", "greedy"), ("beam", "beam"), ("contrastive", "contrastive")
+    )
+    def test_generate_from_prompt_tokens(self, sampler):
+        causal_lm = LlamaCausalLM(backbone=self.backbone, preprocessor=None)
+        causal_lm.compile(sampler=sampler)
+        # The prompts have different lengths.
+        prompts = ["the quick brown fox", "the earth"]
+        inputs = self.preprocessor.generate_preprocess(prompts)
+        padding_mask = ops.convert_to_numpy(inputs["padding_mask"])
+        shortest = padding_mask.sum(axis=-1).min()
+        lengths = []
+        call_with_cache = causal_lm.call_with_cache
+
+        def record(token_ids, cache, cache_update_index):
+            lengths.append(token_ids.shape[1])
+            return call_with_cache(token_ids, cache, cache_update_index)
+
+        causal_lm.call_with_cache = record
+        output = causal_lm.generate(dict(inputs), stop_token_ids=None)
+        eager = keras.config.backend() in ("mlx", "numpy", "torch")
+        self.assertEqual(lengths[0], shortest if eager else 8)
+
+        # The same generation with a pass over the padded prompts.
+        seed_cache = causal_lm._seed_cache
+        causal_lm._seed_cache = lambda x, cache, mask: seed_cache(x, cache)
+        causal_lm.compile(sampler=sampler)
+        expected = causal_lm.generate(dict(inputs), stop_token_ids=None)
+        self.assertAllEqual(output["token_ids"], expected["token_ids"])
 
     def test_early_stopping(self):
         self.run_early_stopping_test(
