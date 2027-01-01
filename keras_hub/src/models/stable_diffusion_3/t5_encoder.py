@@ -1,11 +1,18 @@
 import keras
 from keras.layers import ReversibleEmbedding
 
+from keras_hub.src.models.backbone import Backbone
 from keras_hub.src.models.t5.t5_layer_norm import T5LayerNorm
 from keras_hub.src.models.t5.t5_transformer_layer import T5TransformerLayer
 
 
-class T5Encoder(keras.Model):
+# A `Backbone`, so that it can be built on the torch backend (which does not
+# allow setting layers before `keras.Model.__init__()`) and handles `dtype`
+# like the other text encoders. Registered so that the backbones holding it
+# (`StableDiffusion3Backbone`, `FluxBackbone`) can deserialize it from their
+# configs.
+@keras.saving.register_keras_serializable(package="keras_hub")
+class T5Encoder(Backbone):
     def __init__(
         self,
         vocabulary_size,
@@ -93,6 +100,7 @@ class T5Encoder(keras.Model):
                 "padding_mask": encoder_padding_mask_input,
             },
             outputs=sequence_output,
+            dtype=dtype,
             **kwargs,
         )
 
@@ -108,15 +116,6 @@ class T5Encoder(keras.Model):
         self.use_gated_activation = use_gated_activation
         self.layer_norm_epsilon = layer_norm_epsilon
         self.tie_embedding_weights = tie_embedding_weights
-
-        if dtype is not None:
-            try:
-                self.dtype_policy = keras.dtype_policies.get(dtype)
-            # Before Keras 3.2, there is no `keras.dtype_policies.get`.
-            except AttributeError:
-                if isinstance(dtype, keras.DTypePolicy):
-                    dtype = dtype.name
-                self.dtype_policy = keras.DTypePolicy(dtype)
 
     def get_config(self):
         config = super().get_config()
