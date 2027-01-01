@@ -1,0 +1,50 @@
+name: macOS Install Check
+
+# `pyproject.toml` lists macOS as a supported OS and `requirements.txt` has a
+# macOS-only TensorFlow pin, but every other workflow runs on Linux. This job
+# installs the pinned requirements on macOS and imports `keras_hub` on each
+# backend, so a pin that does not resolve on macOS (for example a `+cpu` torch
+# wheel) fails here before it is merged. It does not run the test suite.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'requirements*.txt'
+      - 'pyproject.toml'
+      - '.github/workflows/macos_install.yml'
+  pull_request:
+    paths:
+      - 'requirements*.txt'
+      - 'pyproject.toml'
+      - '.github/workflows/macos_install.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  macos_install:
+    name: Install and import on macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt --progress-bar off
+          pip install --no-deps -e "." --progress-bar off
+      - name: Import keras_hub on each backend
+        run: |
+          for backend in tensorflow jax torch; do
+            KERAS_BACKEND="$backend" python -c "import keras, keras_hub; assert keras.backend.backend() == '$backend'; print(keras.backend.backend(), keras_hub.__version__)"
+          done
